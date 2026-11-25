@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased — local workspace changes
+
+- Normalize typography across non-Home TV pages, including Downloads and Settings, with fluid page-title, heading, body, supporting, metadata, and action sizes. Home and phone sizing stay unchanged.
+- Add profile-scoped **Resume/Play** actions to movie and series title pages. Resume the saved episode, advance to the next playable episode at 90% completion, and offer **Start Over** from a long press without jumping to S1E1.
+- Keep the episode card caption on the current Play/Resume target. Watched, unwatched, and watched-through actions update the target while preserving a manually selected playable episode.
+- Match the TV episode preview columns in height, use square-corner artwork, and show available rating/runtime/air-date metadata between the episode title and synopsis with more spacious type and a gold rating star while keeping actions remote-accessible.
+- Show six Home posters across on TV with larger readable captions, simplify the Home header, and improve remote focus visibility for Home controls and list/category selectors.
+- Normalize TV navigation-rail sizing across destinations so items such as Downloads keep consistent sizing and remain readable.
+- Use Home's separate artwork and caption layout for TV Similar Titles. Use teal focus underlines on episode artwork and Similar Titles, red below cast captions and on actor-filmography artwork; keep the selected episode cue separate from D-pad focus.
+- Refine the TV Home hero carousel with aligned controls and 30-second auto-advance that pauses while focused or while the app window is unfocused; update the hero in place and wrap to the first item.
+- Improve TV hero and title-page artwork presentation. Size title-page artwork responsively, replace repeated movie/series title text with the provider logo when it loads successfully, retain the text fallback, and add space below the provider line to lower the logo-through-actions group.
+- Add breathing room below Home poster captions on phone and TV; phone visual follow-up remains pending.
+- Remove the duplicate movie runtime/“Feature presentation” line and the pre-play source-check prompt from title pages. Phone visual follow-up is tracked in the feature todo.
+- Keep TV Similar Titles on one line and use responsive text roles for title-page sections, subtitles, and cast. Phone typography remains a separate follow-up in the feature todo.
+- Close the TV title-page hero-to-supporting-section gap to 8dp when no body content intervenes; retain a 12dp gap after episode content.
+- Keep the TV hero image's left text scrim and replace the full-width dark bottom fade with a subtle narrow edge fade on Home and title pages. Phone fade review is tracked in the feature todo.
+
+These local entries are unpublished, do not assign a release version, and include no desktop changes.
+
 ## 1.0.0.12 — 2026-11-23
 
 ### Stable release

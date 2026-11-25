@@ -89,7 +89,7 @@ class TmdbTitleMetadataRepositoryTest {
 
         assertEquals("Le Matrix", record?.title)
         assertEquals("A computer hacker learns the truth.", record?.synopsis)
-        assertEquals("https://image.tmdb.org/t/p/w500/localized.jpg", record?.posterUrl)
+        assertEquals("https://image.tmdb.org/t/p/original/localized.jpg", record?.posterUrl)
         assertEquals(
             listOf(Request(603, "MOVIE", "fr-FR"), Request(603, "MOVIE", "en-US")),
             source.requests,

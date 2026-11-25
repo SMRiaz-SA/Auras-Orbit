@@ -98,7 +98,7 @@ class TmdbTitleMetadataRepository internal constructor(
 
     private fun image(path: String?): String = path
         ?.takeIf { it.matches(Regex("/[A-Za-z0-9._/-]{1,200}")) && !it.contains("..") }
-        ?.let { "https://image.tmdb.org/t/p/w500$it" }.orEmpty()
+        ?.let { "https://image.tmdb.org/t/p/original$it" }.orEmpty()
 
     private fun TmdbTitleMetadataBody.displayTitle(): String? =
         title?.takeIf(String::isNotBlank) ?: originalTitle?.takeIf(String::isNotBlank)

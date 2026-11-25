@@ -36,6 +36,7 @@ import org.junit.runner.RunWith;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -452,18 +453,20 @@ public final class HomeCardSizingInstrumentationTest {
                 Color.red(changedEpisodeFallbackColor) > Color.green(changedEpisodeFallbackColor));
     }
 
-    @Test public void homeProviderPosterUses114DpAndSearchAndTvWidthsStayUnchanged()
+    @Test public void tvHomeProviderShelfFitsSixPostersAndPhoneAndSearchStayUnchanged()
             throws Exception {
         AtomicInteger homeWidthPx = new AtomicInteger();
         AtomicInteger searchWidthPx = new AtomicInteger();
-        AtomicInteger televisionWidthPx = new AtomicInteger();
+        AtomicInteger televisionHomeWidthPx = new AtomicInteger();
+        AtomicInteger televisionSearchWidthPx = new AtomicInteger();
         AtomicReference<Throwable> failure = new AtomicReference<>();
 
         instrumentation.runOnMainSync(() -> {
             try {
-                homeWidthPx.set(providerRailCardWidthPx(ShellRoute.HOME, false));
-                searchWidthPx.set(providerRailCardWidthPx(ShellRoute.SEARCH, false));
-                televisionWidthPx.set(providerRailCardWidthPx(ShellRoute.HOME, true));
+                homeWidthPx.set(providerRailCardWidthPx(ShellRoute.HOME, false, false));
+                searchWidthPx.set(providerRailCardWidthPx(ShellRoute.SEARCH, false, false));
+                televisionHomeWidthPx.set(providerRailCardWidthPx(ShellRoute.HOME, true, true));
+                televisionSearchWidthPx.set(providerRailCardWidthPx(ShellRoute.SEARCH, true, false));
             } catch (Throwable error) {
                 failure.set(error);
             }
@@ -475,11 +478,20 @@ public final class HomeCardSizingInstrumentationTest {
                 Math.round(114 * density), homeWidthPx.get());
         assertEquals("phone Search posters keep their existing 93dp width",
                 Math.round(93 * density), searchWidthPx.get());
-        assertEquals("TV provider posters keep their existing 94dp width",
-                Math.round(94 * density), televisionWidthPx.get());
+        assertEquals("TV Search posters keep their existing 94dp width",
+                Math.round(94 * density), televisionSearchWidthPx.get());
+
+        int gapPx = Math.round(11 * density);
+        int availableWidthPx = televisionHomeRailContentWidthPx();
+        int cardSlotPx = televisionHomeWidthPx.get() + gapPx;
+        assertTrue("six larger TV Home posters must fit in the rail",
+                cardSlotPx * 6 <= availableWidthPx);
+        assertTrue("a seventh TV Home poster must fall beyond the viewport",
+                cardSlotPx * 7 > availableWidthPx);
     }
 
-    private int providerRailCardWidthPx(ShellRoute route, boolean television) throws Exception {
+    private int providerRailCardWidthPx(ShellRoute route, boolean television, boolean homeFeed)
+            throws Exception {
         Field shellStateField = OrbitShellActivity.class.getDeclaredField("shellState");
         shellStateField.setAccessible(true);
         ShellState shellState = (ShellState) shellStateField.get(activity);
@@ -490,17 +502,66 @@ public final class HomeCardSizingInstrumentationTest {
             List<MediaItem> items = Collections.singletonList(new MediaItem(
                     "home-sizing-provider-fixture", "Provider Sizing Fixture", MediaKind.MOVIE,
                     "", "", "", ""));
-            Method addRail = OrbitShellActivity.class.getDeclaredMethod("addProviderMediaRail",
-                    LinearLayout.class, List.class, MediaProvider.class, boolean.class, String.class);
-            addRail.setAccessible(true);
-            addRail.invoke(activity, page, items, null, television, "home_sizing_fixture");
+            if (homeFeed) {
+                Class<?> railItemType = Class.forName(
+                        OrbitShellActivity.class.getName() + "$ProviderRailItem");
+                Constructor<?> railItemConstructor = railItemType.getDeclaredConstructor(
+                        MediaProvider.class, MediaItem.class, String.class);
+                railItemConstructor.setAccessible(true);
+                Object railItem = railItemConstructor.newInstance(null, items.get(0),
+                        "home_sizing_fixture");
+
+                Class<?> homeStateType = Class.forName(
+                        OrbitShellActivity.class.getName() + "$HomeRailState");
+                Constructor<?> homeStateConstructor = homeStateType.getDeclaredConstructor(
+                        String.class, String.class, MediaProvider.class, String.class,
+                        String.class, String.class, int.class);
+                homeStateConstructor.setAccessible(true);
+                Object homeState = homeStateConstructor.newInstance("fixture-key", "fixture-profile",
+                        null, "fixture-section", "Fixture", "home_sizing_fixture", 0);
+                Method addRail = OrbitShellActivity.class.getDeclaredMethod(
+                        "addProviderMediaRailItems", LinearLayout.class, List.class,
+                        boolean.class, boolean.class, homeStateType);
+                addRail.setAccessible(true);
+                addRail.invoke(activity, page, Collections.singletonList(railItem), true, true,
+                        homeState);
+            } else {
+                Method addRail = OrbitShellActivity.class.getDeclaredMethod("addProviderMediaRail",
+                        LinearLayout.class, List.class, MediaProvider.class, boolean.class, String.class);
+                addRail.setAccessible(true);
+                addRail.invoke(activity, page, items, null, television, "home_sizing_fixture");
+            }
 
             RecyclerView rail = (RecyclerView) page.getChildAt(0);
+            int viewportWidthPx = television
+                    ? televisionHomeViewportWidthPx()
+                    : activity.getResources().getDisplayMetrics().widthPixels;
+            rail.measure(View.MeasureSpec.makeMeasureSpec(viewportWidthPx, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY));
+            rail.layout(0, 0, viewportWidthPx, 600);
             RecyclerView.ViewHolder card = rail.getAdapter().createViewHolder(rail, 0);
             return card.itemView.getLayoutParams().width;
         } finally {
             shellState.navigateTo(previousRoute);
         }
+    }
+
+    private int televisionHomeViewportWidthPx() throws Exception {
+        DisplayMetrics metrics = activity.getResources().getDisplayMetrics();
+        int screenWidthDp = Math.round(metrics.widthPixels / metrics.density);
+        Method railWidth = OrbitShellActivity.class.getDeclaredMethod("televisionRailWidthDp");
+        Method pagePadding = OrbitShellActivity.class.getDeclaredMethod(
+                "televisionPageHorizontalPaddingDp");
+        railWidth.setAccessible(true);
+        pagePadding.setAccessible(true);
+        int contentWidthDp = screenWidthDp - (Integer) railWidth.invoke(activity)
+                - 2 * (Integer) pagePadding.invoke(activity);
+        return Math.round(contentWidthDp * metrics.density);
+    }
+
+    private int televisionHomeRailContentWidthPx() throws Exception {
+        float density = activity.getResources().getDisplayMetrics().density;
+        return televisionHomeViewportWidthPx() - Math.round(4 * density);
     }
 
     private LocalLibraryStore.SavedTitle findProgress(String stableId) {

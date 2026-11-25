@@ -47,6 +47,7 @@ public final class JellyfinClient implements AutoCloseable {
     private static final int CONNECT_TIMEOUT_MS = 12_000;
     private static final int READ_TIMEOUT_MS = 25_000;
     private static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+    private static final int MAX_IMAGE_DIMENSION = 16_384;
     private static final String CLIENT_NAME = "Auras Orbit";
     private static final String CLIENT_VERSION = "0.1.0";
 
@@ -235,7 +236,7 @@ public final class JellyfinClient implements AutoCloseable {
         requireId(item.id, "item id");
         LinkedHashMap<String, String> query = new LinkedHashMap<>();
         query.put("tag", item.primaryImageTag);
-        query.put("maxWidth", String.valueOf(Math.max(64, Math.min(2048, maxWidth))));
+        query.put("maxWidth", String.valueOf(Math.max(64, Math.min(MAX_IMAGE_DIMENSION, maxWidth))));
         URI uri = serverUri(connection.serverUrl,
                 "Items/" + encodePathSegment(item.id) + "/Images/Primary?" + encodeQuery(query));
         return new PlaybackRequest(uri, Collections.singletonMap("Authorization", authorization(connection)));
@@ -249,7 +250,7 @@ public final class JellyfinClient implements AutoCloseable {
             requireId(item.id, "item id");
             LinkedHashMap<String, String> query = new LinkedHashMap<>();
             query.put("tag", item.primaryImageTag);
-            query.put("maxWidth", String.valueOf(Math.max(64, Math.min(2048, maxWidth))));
+            query.put("maxWidth", String.valueOf(Math.max(64, Math.min(MAX_IMAGE_DIMENSION, maxWidth))));
             String path = "Items/" + encodePathSegment(item.id) + "/Images/Primary?" + encodeQuery(query);
             return request(connection, "GET", path, null);
         });

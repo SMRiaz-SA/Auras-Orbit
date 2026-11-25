@@ -293,6 +293,16 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         return Collections.unmodifiableList(titles);
     }
 
+    /** Returns one title's playback row, including completed rows, without loading the rail. */
+    public synchronized SavedTitle getPlaybackProgress(String profileId, String stableId) {
+        if (isBlank(profileId) || isBlank(stableId)) return null;
+        try (Cursor cursor = getReadableDatabase().query(TABLE_PLAYBACK, null,
+                "profile_id=? AND stable_id=?", new String[]{profileId, stableId},
+                null, null, null, "1")) {
+            return cursor.moveToFirst() ? readTitle(cursor) : null;
+        }
+    }
+
     /** Checks one title's Continue Watching state without scanning or limiting the profile rail. */
     public synchronized boolean hasContinueWatching(String profileId, String stableId) {
         if (isBlank(profileId) || isBlank(stableId)) return false;
