@@ -72,6 +72,12 @@ public interface MediaProvider {
     default ProviderLinkResult resolveLinks(String providerItemId, boolean isCasting) throws Exception {
         throw new UnsupportedOperationException("Link resolution is not supported by this provider");
     }
+
+    /** Resolves one trailer only after an explicit viewer action; implementations must not autoplay. */
+    default ProviderTrailerResult resolveTrailer(ProviderTrailer trailer) throws Exception {
+        return ProviderTrailerResult.unavailable();
+    }
+
     /**
      * Progressive variant for players that can offer early callbacks while resolution continues.
      * Providers without callback support keep their existing terminal-only behavior.

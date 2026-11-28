@@ -7,11 +7,14 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.BufferedReader;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.URLDecoder;
@@ -66,6 +69,7 @@ final class JellyfinFixtureServer implements Closeable {
     private static final int MAX_BODY_BYTES = 1_048_576;
 
     private final SSLServerSocket serverSocket;
+    private final ServerSocket directMp4ServerSocket;
     private final boolean television;
     private final byte[] video;
     private final byte[] miraPoster;
@@ -74,6 +78,7 @@ final class JellyfinFixtureServer implements Closeable {
     private final AtomicInteger rejectedTlsHandshakes = new AtomicInteger();
     private final AtomicInteger ioFailures = new AtomicInteger();
     private final Thread serverThread;
+    private final Thread directMp4ServerThread;
     private volatile boolean closed;
 
     JellyfinFixtureServer(Context testContext, boolean television) throws Exception {
@@ -98,6 +103,13 @@ final class JellyfinFixtureServer implements Closeable {
         serverThread = new Thread(this::serve, "orbit-jellyfin-https-fixture");
         serverThread.setDaemon(true);
         serverThread.start();
+        directMp4ServerSocket = new ServerSocket(0, 16,
+                InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
+        directMp4ServerSocket.setReuseAddress(false);
+        directMp4ServerThread = new Thread(this::serveDirectMp4,
+                "orbit-direct-mp4-preview-fixture");
+        directMp4ServerThread.setDaemon(true);
+        directMp4ServerThread.start();
     }
 
     int videoBytes() { return video.length; }
@@ -115,6 +127,10 @@ final class JellyfinFixtureServer implements Closeable {
     int ioFailures() { return ioFailures.get(); }
 
     String baseUrl() { return "https://127.0.0.1:" + serverSocket.getLocalPort() + "/jellyfin/"; }
+
+    /** A headerless, unqueried MP4 URL for the phone seek-frame preview gate. */
+    String directMp4Url() { return "http://127.0.0.1:" + directMp4ServerSocket.getLocalPort()
+            + "/fixture.mp4"; }
 
     List<CapturedRequest> requests() { return Collections.unmodifiableList(new ArrayList<>(requests)); }
 
@@ -170,6 +186,86 @@ final class JellyfinFixtureServer implements Closeable {
                 if (!closed) ioFailures.incrementAndGet();
             }
         }
+    }
+
+    private void serveDirectMp4() {
+        while (!closed) {
+            try (Socket client = directMp4ServerSocket.accept()) {
+                client.setSoTimeout(20_000);
+                BufferedReader reader = new BufferedReader(new InputStreamReader(
+                        client.getInputStream(), StandardCharsets.ISO_8859_1));
+                String requestLine = reader.readLine();
+                if (requestLine == null) continue;
+                String[] requestParts = requestLine.split(" ", 3);
+                String method = requestParts.length > 0 ? requestParts[0] : "";
+                String path = requestParts.length > 1 ? requestParts[1] : "";
+                String rangeValue = "";
+                String header;
+                while ((header = reader.readLine()) != null && !header.isEmpty()) {
+                    int separator = header.indexOf(':');
+                    if (separator > 0 && "range".equalsIgnoreCase(header.substring(0, separator).trim())) {
+                        rangeValue = header.substring(separator + 1).trim();
+                    }
+                }
+                if (!"/fixture.mp4".equals(path)
+                        || !("GET".equals(method) || "HEAD".equals(method))) {
+                    writeDirectMp4Response(client.getOutputStream(), 404, 0L, -1L, false);
+                    continue;
+                }
+                long start = 0L;
+                long end = video.length - 1L;
+                boolean ranged = false;
+                Matcher matcher = RANGE_HEADER.matcher(rangeValue);
+                if (!rangeValue.isEmpty() && matcher.matches()) {
+                    ranged = true;
+                    try {
+                        if (!matcher.group(1).isEmpty()) start = Long.parseLong(matcher.group(1));
+                        if (!matcher.group(2).isEmpty()) end = Long.parseLong(matcher.group(2));
+                        if (matcher.group(1).isEmpty() && !matcher.group(2).isEmpty()) {
+                            start = Math.max(0L, video.length - Long.parseLong(matcher.group(2)));
+                            end = video.length - 1L;
+                        }
+                    } catch (NumberFormatException invalidRange) {
+                        writeDirectMp4Response(client.getOutputStream(), 416, 0L, -1L, false);
+                        continue;
+                    }
+                }
+                if (start < 0L || start >= video.length || end < start) {
+                    writeDirectMp4Response(client.getOutputStream(), 416, 0L, -1L, false);
+                    continue;
+                }
+                end = Math.min(video.length - 1L, end);
+                writeDirectMp4Response(client.getOutputStream(), ranged ? 206 : 200,
+                        start, end, "GET".equals(method));
+            } catch (SocketException closedSocket) {
+                if (!closed) ioFailures.incrementAndGet();
+            } catch (IOException failure) {
+                if (!closed) ioFailures.incrementAndGet();
+            }
+        }
+    }
+
+    private void writeDirectMp4Response(OutputStream output, int status, long start,
+            long end, boolean includeBody) throws IOException {
+        String statusText = status == 200 ? "OK" : status == 206 ? "Partial Content"
+                : status == 404 ? "Not Found" : "Range Not Satisfiable";
+        long length = status == 416 ? 0L : Math.max(0L, end - start + 1L);
+        StringBuilder head = new StringBuilder("HTTP/1.1 ").append(status).append(' ')
+                .append(statusText).append("\r\n")
+                .append("Content-Type: video/mp4\r\n")
+                .append("Accept-Ranges: bytes\r\n")
+                .append("Content-Length: ").append(length).append("\r\n")
+                .append("Connection: close\r\n");
+        if (status == 206) {
+            head.append("Content-Range: bytes ").append(start).append('-').append(end)
+                    .append('/').append(video.length).append("\r\n");
+        } else if (status == 416) {
+            head.append("Content-Range: bytes */").append(video.length).append("\r\n");
+        }
+        head.append("\r\n");
+        output.write(head.toString().getBytes(StandardCharsets.US_ASCII));
+        if (includeBody && length > 0L) output.write(video, (int) start, (int) length);
+        output.flush();
     }
 
     private Response responseFor(CapturedRequest request) {
@@ -462,9 +558,19 @@ final class JellyfinFixtureServer implements Closeable {
 
     @Override public void close() throws IOException {
         closed = true;
-        serverSocket.close();
+        IOException closeFailure = null;
+        try { serverSocket.close(); }
+        catch (IOException failure) { closeFailure = failure; }
+        try { directMp4ServerSocket.close(); }
+        catch (IOException failure) {
+            if (closeFailure == null) closeFailure = failure;
+            else closeFailure.addSuppressed(failure);
+        }
         try { serverThread.join(2_000L); }
         catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+        try { directMp4ServerThread.join(2_000L); }
+        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+        if (closeFailure != null) throw closeFailure;
     }
 
     static final class CapturedRequest {

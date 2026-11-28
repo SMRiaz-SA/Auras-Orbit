@@ -12,6 +12,7 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.SystemClock
 import android.os.Bundle
+import android.os.Handler
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
@@ -280,6 +281,124 @@ class Cs3ProviderFlowInstrumentationTest {
         val torrentInput = findTagged(activity, "torrent_magnet_input") as EditText
         assertTrue("provider title search precedes manual torrent entry on Search",
             locationY(providerQuery) < locationY(torrentInput))
+    }
+
+    @Test
+    fun titleSearchIgnoresQueuedCallbackFromPreviousSameKeyRequest() {
+        val profileId = activeProfileId ?: error("fixture profile was not prepared")
+        val pluginId = FIXTURE_PLUGIN_ID
+        val gate = FixtureSearchGate(setOf(1, 2))
+        val provider = FixtureMainApi(
+            MOVIE_A_URL,
+            "https://provider-flow.invalid/first.mp4",
+            "https://provider-flow.invalid/selected.mp4",
+            "https://provider-flow.invalid/query.mp4",
+            "https://provider-flow.invalid/captions.vtt",
+            "https://provider-flow.invalid/poster-a.jpg",
+            "https://provider-flow.invalid/poster-b.jpg",
+            emptyList(),
+            searchGate = gate,
+        )
+        val providerId = "$PROVIDER_ID_PREFIX$pluginId:provider-0"
+
+        val markerRoot = File(target.cacheDir, FIXTURE_DIRECTORY_NAME)
+        assertTrue("fixture marker directory must be app-private", markerRoot.mkdirs() || markerRoot.isDirectory)
+        fixtureMarker = File(markerRoot, "registration.fixture-marker")
+        assertTrue("the non-package registration marker must be created", fixtureMarker!!.createNewFile())
+        extensionFixtureWritten = true
+        addFixtureExtensionGrant(profileId, pluginId)
+        fixturePackagePath = File(extensionManager.getInstalledPlugin(pluginId)!!.filePath)
+        assertFalse("the metadata-only fixture must not create a .cs3 package", fixturePackagePath!!.exists())
+        selectionFixtureWritten = true
+        selectionStore.setOrderedProviderIds(profileId, listOf(providerId))
+        selectionStore.setSelectedProviderIds(profileId, listOf(providerId), listOf(providerId))
+        fakeApis = listOf(provider)
+
+        val fakePlugin = object : BasePlugin() { }
+        transaction = hostServices.beginPluginLoad(pluginId, fixtureMarker!!.absolutePath, fakePlugin)
+        fakePlugin.registerMainAPI(provider)
+        transaction!!.commit()
+        seedLoadedPluginHandle(fakePlugin, fixtureMarker!!, transaction!!, pluginId)
+        assertEquals("the registered fake provider publishes its search metadata",
+            Cs3ProviderRegistry.MetadataReadiness.READY,
+            registry.awaitProviderMetadata(profileId, pluginId, 0, 5_000L))
+        assertEquals("the real registry returns the selected fixture provider", listOf(providerId),
+            application.getMediaProvidersForProfile(profileId).map { it.descriptor().id })
+
+        val activity = shell ?: error("OrbitShellActivity was not retained")
+        onMain {
+            val searchNav = findTagged(activity, "nav_SEARCH")
+                ?: throw AssertionError("universal Search navigation is available")
+            assertTrue("the Search route opens", searchNav.performClick())
+        }
+        await("the Search field must be visible") {
+            shellState(activity).route == ShellRoute.SEARCH
+                && findTagged(activity, "search_query") is EditText
+        }
+
+        try {
+            val queryField = findTagged(activity, "search_query") as EditText
+            val startSearch = OrbitShellActivity::class.java.getDeclaredMethod(
+                "startProviderTitleSearch", String::class.java, String::class.java,
+                SearchType::class.java, Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+            onMain {
+                queryField.setText(SEARCH_QUERY)
+                setField(activity, "titleSearchSubmittedQuery", SEARCH_QUERY)
+                setField(activity, "titleSearchSubmittedType", SearchType.ALL)
+                startSearch.invoke(activity, profileId, SEARCH_QUERY, SearchType.ALL, false, false)
+            }
+            assertTrue("request A enters the held fixture search",
+                gate.awaitStarted(1, UI_TIMEOUT_MS))
+            await("request A's loading state reaches Search") {
+                val outcomes = readField(activity, "titleSearchOutcomes") as? List<*>
+                outcomes?.singleOrNull()?.let {
+                    (it as? ProviderOutcome<*>)?.status == ProviderOutcome.Status.LOADING
+                } == true
+            }
+
+            val batchKeyA = readField(activity, "titleSearchBatchKey") as String
+            val checkpointReached = CountDownLatch(1)
+            val statusesAtCheckpoint = AtomicReference<List<ProviderOutcome.Status>>()
+            onMain {
+                val clearSearch = OrbitShellActivity::class.java
+                    .getDeclaredMethod("clearTitleSearchResults").apply { isAccessible = true }
+                clearSearch.invoke(activity)
+                setField(activity, "titleSearchSubmittedQuery", SEARCH_QUERY)
+                setField(activity, "titleSearchSubmittedType", SearchType.ALL)
+
+                val uiHandler = readField(activity, "providerUiHandler") as Handler
+                uiHandler.post {
+                    val outcomes = readField(activity, "titleSearchOutcomes") as? List<*>
+                        ?: emptyList<Any>()
+                    statusesAtCheckpoint.set(outcomes.mapNotNull {
+                        (it as? ProviderOutcome<*>)?.status
+                    })
+                    checkpointReached.countDown()
+                }
+
+                startSearch.invoke(activity, profileId, SEARCH_QUERY, SearchType.ALL, false, false)
+            }
+
+            assertEquals("request B reuses request A's profile/provider/query/type key",
+                batchKeyA, readField(activity, "titleSearchBatchKey"))
+            assertTrue("request B enters the held fixture search",
+                gate.awaitStarted(2, UI_TIMEOUT_MS))
+            assertTrue("the checkpoint runs after A's queued callback and before B's callback",
+                checkpointReached.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+            assertEquals("A's callback must not replace B's loading state",
+                listOf(ProviderOutcome.Status.LOADING), statusesAtCheckpoint.get())
+
+            gate.release(2)
+            val firstResultDescription = "$MOVIE_A_TITLE, from $FIXTURE_PROVIDER_NAME"
+            await("request B's result appears in Search") {
+                findContentDescription(activity, firstResultDescription)?.isClickable == true
+            }
+            assertEquals("both requests use the identical submitted query",
+                listOf("$SEARCH_QUERY:1", "$SEARCH_QUERY:1"), provider.searchRequests)
+        } finally {
+            gate.releaseAll()
+        }
     }
 
     @Test
@@ -3702,6 +3821,30 @@ class Cs3ProviderFlowInstrumentationTest {
         }
     }
 
+    private class FixtureSearchGate(blockedCalls: Set<Int>) {
+        private val started = blockedCalls.associateWith { CountDownLatch(1) }
+        private val released = blockedCalls.associateWith { CountDownLatch(1) }
+
+        fun beforeResponse(callNumber: Int) {
+            val release = released[callNumber] ?: return
+            started[callNumber]?.countDown()
+            check(release.await(10_000L, TimeUnit.MILLISECONDS)) {
+                "the title search fixture was not released for callback $callNumber"
+            }
+        }
+
+        fun awaitStarted(callNumber: Int, timeoutMs: Long): Boolean =
+            started[callNumber]?.await(timeoutMs, TimeUnit.MILLISECONDS) == true
+
+        fun release(callNumber: Int) {
+            released[callNumber]?.countDown()
+        }
+
+        fun releaseAll() {
+            released.values.forEach { it.countDown() }
+        }
+    }
+
     private class FixtureMainApi(
         movieAUrl: String,
         private val firstSourceUrl: String,
@@ -3721,6 +3864,7 @@ class Cs3ProviderFlowInstrumentationTest {
         private val homeRequestAName: String = "Fixture Movies A",
         private val homeRequestBName: String = "Fixture Movies B",
         private val pauseAfterFirstLinkCallback: Boolean = false,
+        private val searchGate: FixtureSearchGate? = null,
     ) : MainAPI() {
         private val movies = listOf(
             FixtureMovie(movieATitle, movieAUrl, movieAArtworkUrl),
@@ -3763,6 +3907,7 @@ class Cs3ProviderFlowInstrumentationTest {
 
         override suspend fun search(query: String, page: Int): SearchResponseList {
             searchRequests.add("$query:$page")
+            searchGate?.beforeResponse(searchRequests.size)
             val results = if (query.equals(SEARCH_QUERY, ignoreCase = true) && page == 1) {
                 movies.map { it.searchResponse(providerName) }
             } else emptyList()

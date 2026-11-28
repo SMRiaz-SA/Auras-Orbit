@@ -22,6 +22,7 @@ final class HomeFeaturedHeroDetailsState {
     final int uiGeneration;
 
     boolean detailsAttempted;
+    boolean detailsPending;
     ProviderBatch<MediaItem> detailsBatch;
     ImageView currentOverlay;
     String backgroundPosterUrl = "";
@@ -69,6 +70,16 @@ final class HomeFeaturedHeroDetailsState {
         if (detailsAttempted) return false;
         detailsAttempted = true;
         return true;
+    }
+
+    boolean markDetailsPending() {
+        if (!markDetailsAttempted()) return false;
+        detailsPending = true;
+        return true;
+    }
+
+    void completeDetailsAttempt() {
+        detailsPending = false;
     }
 
     boolean applyDetails(MediaItem seed, MediaItem details, boolean selectionCurrent,

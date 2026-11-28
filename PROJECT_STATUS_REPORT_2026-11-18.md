@@ -3,6 +3,8 @@
 **As of:** 2026-11-18  
 **Scope:** Orbit Windows desktop and Android phone/TV. This is a Nov 18 historical snapshot; the Nov 21 Orbit status report records later evidence. The Nov 17 report remains a dated snapshot of the earlier Android `.07` state; its artifact identities and conclusions remain historical.
 
+> **Current disposition (2026-11-28):** This `.10` report remains historical. Its TV picker observations are valid for that emulator image, but the owner has since confirmed that Android TV local-file picker verification is a non-blocking follow-up for Android `1.0.0.13`, not a release blocker. See the [current project status report](PROJECT_STATUS_REPORT_2026-11-28.md).
+
 ## Executive status
 
 | Area | Current status | What the evidence establishes |

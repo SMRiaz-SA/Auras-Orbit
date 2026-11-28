@@ -114,6 +114,7 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer.hls)
     implementation(libs.androidx.media3.exoplayer.dash)
     implementation(libs.androidx.media3.ui)
+    implementation(libs.androidx.media3.inspector.frame)
 
     // Runtime surfaces observed in the pinned 11-archive CS3 contract. This is
     // a selected direct runtime set, not a claim that arbitrary plugin graphs close.
@@ -154,6 +155,7 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation("junit:junit:4.13.2")
+    testImplementation(libs.json)
 }
 
 val orbitQueueRenderAndroidTest =

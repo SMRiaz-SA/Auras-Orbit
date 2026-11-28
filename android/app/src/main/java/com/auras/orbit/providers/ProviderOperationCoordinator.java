@@ -26,6 +26,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class ProviderOperationCoordinator implements AutoCloseable {
     /** Bound aggregate provider fan-out before allocating or iterating caller collections. */
     public static final int MAX_PROVIDERS_PER_BATCH = 256;
+    public static final long DEFAULT_TRAILER_RESOLUTION_TIMEOUT_MS = 45_000L;
+    public static final long MIN_TRAILER_RESOLUTION_TIMEOUT_MS = 5_000L;
+    public static final long MAX_TRAILER_RESOLUTION_TIMEOUT_MS = 120_000L;
     private final DetailsRequestSingleFlight<MediaItem> detailsSingleFlight = new DetailsRequestSingleFlight<>();
     private final ExecutorService workers;
     private final ScheduledExecutorService timer;
@@ -182,6 +185,36 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
             MediaProvider provider, String providerItemId, boolean isCasting, long timeoutMs,
             ProviderBatch.Listener<ProviderLinkResult> listener) {
         return loadLinks(provider, providerItemId, isCasting, timeoutMs, listener, false, false);
+    }
+
+    /** Resolves a provider trailer on a bounded worker; callers should invoke only after a tap. */
+    public ProviderBatch<ProviderTrailerResult> resolveTrailer(
+            MediaProvider provider, ProviderTrailer trailer, long timeoutMs,
+            ProviderBatch.Listener<ProviderTrailerResult> listener) {
+        if (provider == null || provider.descriptor() == null) {
+            throw new IllegalArgumentException("provider and descriptor are required");
+        }
+        if (trailer == null) throw new IllegalArgumentException("trailer is required");
+        ensureOpen();
+        long boundedTimeoutMs = timeoutMs <= 0L ? DEFAULT_TRAILER_RESOLUTION_TIMEOUT_MS
+                : Math.max(MIN_TRAILER_RESOLUTION_TIMEOUT_MS,
+                        Math.min(MAX_TRAILER_RESOLUTION_TIMEOUT_MS, timeoutMs));
+        final List<MediaProvider> providerOrder = copyProviderOrder(
+                Collections.singletonList(provider));
+        ProviderBatch<ProviderTrailerResult> batch = new ProviderBatch<>(providerOrder,
+                workers, timer, boundedTimeoutMs, providerRef -> {
+                    try {
+                        ProviderTrailerResult result = invokeProvider(providerRef.owningPluginId(),
+                                () -> providerRef.resolveTrailer(trailer));
+                        return result == null ? ProviderTrailerResult.unavailable() : result;
+                    } catch (CancellationException cancelled) {
+                        throw cancelled;
+                    } catch (Exception failure) {
+                        // Do not expose provider URLs, headers, or exception messages to the UI.
+                        return ProviderTrailerResult.unavailable();
+                    }
+                }, listener, this::removeBatch);
+        return registerAndStart(batch);
     }
 
     /** Resolves links and publishes each provider callback snapshot while the operation is loading. */

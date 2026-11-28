@@ -6,6 +6,7 @@ compileSdk = "37"
 compileSdkMinorApiLevel = "2"
 minSdk = "23"
 targetSdk = "36"
+json = "20251224"
 media3 = "1.11.1"
 jackson = "2.13.1"
 niceHttp = "0.4.18"
@@ -17,7 +18,7 @@ appcompat = "1.7.1"
 fragment = "1.8.9"
 recyclerview = "1.2.1"
 ksoup = "0.2.6"
-newpipeExtractor = "v0.26.3"
+newpipeExtractor = "v0.27.1"
 material = "1.14.0"
 gson = "2.11.0"
 okhttp = "5.3.2"
@@ -43,9 +44,11 @@ compose-compiler = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "
 compose-multiplatform = { id = "org.jetbrains.compose", version.ref = "composeMultiplatform" }
 
 [libraries]
+json = { module = "org.json:json", version.ref = "json" }
 androidx-media3-exoplayer = { module = "androidx.media3:media3-exoplayer", version.ref = "media3" }
 androidx-media3-exoplayer-hls = { module = "androidx.media3:media3-exoplayer-hls", version.ref = "media3" }
 androidx-media3-exoplayer-dash = { module = "androidx.media3:media3-exoplayer-dash", version.ref = "media3" }
+androidx-media3-inspector-frame = { module = "androidx.media3:media3-inspector-frame", version.ref = "media3" }
 androidx-media3-ui = { module = "androidx.media3:media3-ui", version.ref = "media3" }
 jackson-databind = { module = "com.fasterxml.jackson.core:jackson-databind", version.ref = "jackson" }
 nicehttp = { module = "com.github.Blatzar:NiceHttp", version.ref = "niceHttp" }
@@ -83,7 +86,7 @@ compose-ui-tooling = { module = "org.jetbrains.compose.ui:ui-tooling", version.r
 compose-ui-tooling-preview = { module = "org.jetbrains.compose.ui:ui-tooling-preview", version.ref = "composeMultiplatform" }
 lifecycle-viewmodel-compose = { module = "androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycleViewmodelCompose" }
 coil-compose = { module = "io.coil-kt.coil3:coil-compose", version.ref = "coil" }
-desugar-jdk-libs = { module = "com.android.tools:desugar_jdk_libs", version.ref = "desugarJdkLibs" }
+desugar-jdk-libs = { module = "com.android.tools:desugar_jdk_libs_nio", version.ref = "desugarJdkLibs" }
 smali-dexlib2 = { module = "com.android.tools.smali:smali-dexlib2", version.ref = "smali" }
 
 [bundles]

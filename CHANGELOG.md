@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased — local workspace changes
+## 1.0.0.13 — local Android candidate (unpublished)
+
+Current acceptance update (2026-11-28): `:app:testDebugUnitTest` passed 216 tests and `:app:assembleRelease` succeeded. The local APK SHA-256 is `C55540E1A99FD2CF610B76285F8645A4BC17FA3C25B8C88E59CDAFD326A3473E` (71,454,554 bytes), installed on the TV and Pixel phone AVDs at `1.0.0.13` / code `100000013`. Pixel AVD acceptance passed the direct-MP4 preview lifecycle (`0:07` → `0:21`, cleared on release), hidden-control double-tap rewind/advance (about 10 seconds each), PiP seek/play/pause and exit, transfer cancellation cleanup, and Jellyfin fixture playback UI. TV MobLand S1E10 recap was allowed to continue without seeking; TalkBack exposed the Continue Watching sheet actions with their labels. The TV picker resolves only to Android's `DocumentsStub`, and live-stream recovery still needs a suitable provider stream for interruption testing; **both checks remain unverified non-blocking follow-ups and neither blocks release**. The connected USB phone was not tested or modified. No desktop changes: desktop remains `1.0.0.12`; Jellyfin, casting, and Zoom remain deferred. No version bump, commit, tag, GitHub publication, or release was made.
+
+On 2026-11-25, the final `:app:assembleRelease` and `:app:testDebugUnitTest` runs succeeded after the shared Home hero artwork repair; the final unit report lists 180 tests with zero failures, errors, or skips. The final APK was installed on the TV emulator with StreamPlay active; manual hero selection showed neutral artwork while the backdrop loaded, then the selected background, without a poster flash. The final APK was also installed and launched on the phone emulator, where **Automatic picture-in-picture** is visible and **On**. Phone Home hero runtime verification remains pending because StreamPlay is disabled on the phone test profile; attempting to enable it made ADB unresponsive until emulator restart, and it remained disabled afterward. The candidate remains unpublished; desktop code is unchanged, and no GitHub publication, commit, tag, or release was made.
+
+On 2026-11-26, the batched `:app:assembleRelease` and `:app:testDebugUnitTest` run succeeded again (180 tests; zero failures, errors, or skips), and the updated APK was installed on the TV emulator. Targeted MobLand playback checks confirmed text-only **Restart** and **Next episode** actions, E8→E9 advance, Restart keeping E9 active when a following episode lookup was still pending, and Skip recap seeking to 1:05. The TV series page shows season and episode download icons centered in their gray rectangles. Broader TV, Android-wide, and phone acceptance remains open as listed in the feature TODO.
+
+On 2026-11-27, the same `1.0.0.13` candidate was rebuilt and installed on the TV emulator without a version bump. Runtime acceptance verified D-pad access to player actions and settings, 10-second seeking, the final-minute manual Next prompt, natural-completion Auto Next, a movie's no-next state, and title-page trailer placement/focus. Memory was sampled during playback; no app ANR or fatal error was observed. On the USB-connected JLN-LX1, movie and series pages opened from Search/Continue Watching showed poster art before switching to landscape artwork as details arrived; a movie opened from Home showed neutral art before the backdrop appeared. After StreamPlay became available, the Home feed loaded; a manual carousel change showed landscape art without a poster flash in the immediate capture. No desktop code changed; the candidate remains local and unpublished.
+
+The final grouped Android candidate was rebuilt after fixing the phone artwork transition and cold installed-plugin metadata index. `:app:testDebugUnitTest` passed 187 tests with zero failures, errors, or skips; `:app:assembleRelease` succeeded, and the resulting APK (SHA-256 `7461B00A8A01FB777DB1BBE771CC3F47FC7DDA69221CCBC4BD2D3177B6A2BE3A`) was installed on both the TV emulator and USB-connected JLN-LX1 phone. Phone Home and Search now retain neutral artwork until the preferred backdrop resolves. Phone Quick Search, Continue Watching actions, episode Resume target, trailer playback, and PiP entry/dismissal were also checked. PiP play/pause and seek actions remain unverified. An HLS seek displayed the target-time readout without a thumbnail, matching the unsupported-source fallback; direct MP4 thumbnail preview remains unverified. A distinct connected-phone provider check returned MobLand from StreamPlay and started the `Vidlink · video/mp4` stream in Orbit Player; saved source/quality preference and fallback checks remain open. TV Home search and clear-during-request behavior passed. Further device checks remain in the feature TODO. Desktop remains `1.0.0.12` with no code changes; no commit, tag, GitHub publication, or release was made.
+
+Latest local rebuild on 2026-11-27: `:app:testDebugUnitTest` passed 190 tests with zero failures, errors, or skips, and `:app:assembleRelease` succeeded. The `.13` version was not bumped. The new APK SHA-256 is `8FFF7B70D1C0BD8D087D5C3D6CC0EF817CB926644A6C31220F77A3D1ACCC72E8`; it was installed on the TV emulator, Pixel 6 phone AVD, and USB-connected phone. Phone Home/title bottom fades now match TV's subtle 8%-edge fade, with horizontal scrims unchanged. The phone AVD has no enabled providers, so provider-art runtime comparison remains open. Profile-scope guards and late source-preference handling are covered by focused unit tests; runtime profile anomaly and competing-link preference behavior remain open. Player Zoom is deferred. StreamplayForAuras v719 replacement remains blocked pending a reachable HTTP(S) repository. Desktop remains `1.0.0.12` with no code changes; no commit, tag, publication, or release was made.
 
 ### Android TV
 
@@ -19,18 +31,31 @@
 
 - Add profile-scoped **Resume/Play** actions to movie and series title pages. Resume the saved episode, advance to the next playable episode at 90% completion, and offer **Start Over** from a long press without jumping to S1E1.
 - Keep the episode card caption on the current Play/Resume target. Watched, unwatched, and watched-through actions update the target while preserving a manually selected playable episode.
-- Add breathing room below Home poster captions. Phone visual follow-up remains pending.
-- Remove the duplicate movie runtime/“Feature presentation” line and the pre-play source-check prompt from title pages. Phone visual follow-up is tracked in the feature todo.
+- Add breathing room below Home poster captions. Phone captions were checked for spacing and first-letter visibility.
+- Remove the duplicate movie runtime/“Feature presentation” line and the pre-play source-check prompt from title pages. Phone artwork transitions were checked; remaining layout, typography, and accessibility review is tracked in the feature todo.
 - Remove the initial “Choose an episode…” prompt and “Choose a season…” helper text while retaining the season selector.
 
-No desktop changes are included in this local work. These entries are unpublished and do not assign a release version.
+### Android shared features
+
+- Add profile-scoped Continue Watching actions for Resume, Details, Remove, and confirmed Clear All; removal preserves saved titles, favorites, and watched status.
+- Add provider-scoped Home quick search with stale-callback protection, plus up to 10 profile-scoped recent queries on Search.
+- Add user-started installed-plugin update checks, individual updates, and sequential Update all with per-plugin results.
+- Add consistent provider-aware labels in pre-play and in-player source lists, plus a saved source/quality preference while preserving manual selection and fallbacks.
+- Add bounded transient recovery for live streams and manual opening/ending discovery through IntroDB/AniSkip with validated identifiers and intervals.
+- Add a persistent queued Next episode action to the TV player while preserving the final-minute prompt and natural-completion Auto Next behavior.
+- Use text-only TV Restart and Next episode actions with the shared rectangular teal focus state; cancel an unresolved Next lookup when Restart is pressed. Center TV season and per-episode download icons in their existing rectangular controls; the phone download control remains unchanged.
+- Add the explicit **Watch trailer** action after Play, with bounded provider resolution and ephemeral playback that does not update title progress or history. TV placement and focus have been verified.
+- Add phone-only optional automatic PiP with a direct PiP action and setting, plus play/pause and 10-second seek actions. Add left/right double-tap seeking and a seek-time/frame preview for supported headerless direct MP4 sources; other streams retain time-only seeking. TV controls remain unchanged.
+- Keep neutral Home artwork visible while the selected title's direct or details-backed backdrop is loading; reveal its poster only when no backdrop is available or resolution fails. TV transition is verified. On the physical phone, movie and series title pages were seen switching from poster to landscape artwork as details arrived; the Home hero remains unverified because the provider Home feed timed out during the check.
+
+No desktop changes are included in this local work. The candidate is unpublished; source implementation and device acceptance are tracked separately.
 
 ## 1.0.0.12 — 2026-11-23
 
 ### Stable release
 
 - Make Android Home shelf pagination scroll-driven: mounting a rail no longer triggers adjacent-poster prefetch or an automatic next-page request. Horizontal scrolling into the final seven adapter items requests the next page, including in RTL layouts.
-- Use provider background artwork on Android Home hero cards when the selected title's details supply it; load details only for the active hero and keep the poster visible underneath as a fallback.
+- Use provider background artwork on Android Home hero cards when the selected title's details supply it; load details only for the active hero. The poster remains a fallback when no usable backdrop is available or loading fails.
 - No desktop code changes are included in this release.
 
 ## 1.0.0.11 — 2026-11-23

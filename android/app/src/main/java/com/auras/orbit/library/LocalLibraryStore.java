@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.net.URI;
@@ -25,7 +26,7 @@ import java.net.URISyntaxException;
 /** Profile-scoped local lists, resume state, and collections for the Orbit shell. */
 public final class LocalLibraryStore extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "orbit_local_library.db";
-    private static final int DATABASE_VERSION = 6;
+    private static final int DATABASE_VERSION = 7;
 
     private static final String TABLE_TITLES = "saved_titles";
     private static final String TABLE_PLAYBACK = "playback_progress";
@@ -33,6 +34,8 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
     private static final String TABLE_MEMBERSHIPS = "collection_memberships";
     private static final String TABLE_EPISODE_WATCH_STATES = "episode_watch_states";
     private static final String TABLE_ARCHIVE_IMPORT_COMMITS = "archive_import_commits";
+    private static final String TABLE_RECENT_SEARCHES = "recent_searches";
+    private static final int MAX_RECENT_SEARCHES = 10;
     private static final String PROVIDER_LIBRARY_ARTWORK_REFERENCE_PREFIX =
             "orbit-library-artwork:";
     private static final String[] ROW_METADATA_TIE_FIELDS = {
@@ -123,6 +126,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 + " (profile_id, collection_id, added_at DESC)");
         createEpisodeWatchStateTable(db);
         createArchiveImportCommitTable(db);
+        createRecentSearchesTable(db);
     }
 
     @Override
@@ -147,6 +151,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             addTextColumnIfMissing(db, TABLE_PLAYBACK, "resume_artwork_ref");
         }
         if (oldVersion < 6) createEpisodeWatchStateTable(db);
+        if (oldVersion < 7) createRecentSearchesTable(db);
     }
 
     private static void createEpisodeWatchStateTable(SQLiteDatabase db) {
@@ -165,6 +170,17 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
     private static void createArchiveImportCommitTable(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_ARCHIVE_IMPORT_COMMITS + " ("
                 + "operation_id TEXT NOT NULL PRIMARY KEY)");
+    }
+
+    private static void createRecentSearchesTable(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_RECENT_SEARCHES + " ("
+                + "profile_id TEXT NOT NULL,"
+                + "query_key TEXT NOT NULL,"
+                + "query_text TEXT NOT NULL,"
+                + "updated_at INTEGER NOT NULL,"
+                + "PRIMARY KEY(profile_id, query_key))");
+        db.execSQL("CREATE INDEX IF NOT EXISTS recent_searches_profile_updated ON "
+                + TABLE_RECENT_SEARCHES + " (profile_id, updated_at DESC)");
     }
 
     private static void addTextColumnIfMissing(SQLiteDatabase db, String table, String column) {
@@ -253,6 +269,60 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         return queryTitles(profileId, "", null, "saved_at DESC, title COLLATE NOCASE ASC", null);
     }
 
+    /** Returns the newest unique submitted search phrases for one local profile. */
+    public synchronized List<String> getRecentSearches(String profileId, int limit) {
+        if (isBlank(profileId) || limit <= 0) return Collections.emptyList();
+        int boundedLimit = Math.min(MAX_RECENT_SEARCHES, limit);
+        ArrayList<String> queries = new ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().query(TABLE_RECENT_SEARCHES,
+                new String[]{"query_text"}, "profile_id=?", new String[]{profileId},
+                null, null, "updated_at DESC, rowid DESC", Integer.toString(boundedLimit))) {
+            while (cursor.moveToNext()) queries.add(cursor.getString(0));
+        }
+        return Collections.unmodifiableList(queries);
+    }
+
+    /** Stores a submitted phrase, moves repeats to the top, and keeps only the newest ten. */
+    public synchronized boolean recordRecentSearch(String profileId, String phrase) {
+        if (isBlank(profileId)) return false;
+        String query = clean(phrase);
+        if (query.isEmpty()) return false;
+        String queryKey = query.toLowerCase(Locale.ROOT);
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            ContentValues values = new ContentValues();
+            values.put("profile_id", profileId);
+            values.put("query_key", queryKey);
+            values.put("query_text", query);
+            values.put("updated_at", System.currentTimeMillis());
+            db.insertWithOnConflict(TABLE_RECENT_SEARCHES, null, values,
+                    SQLiteDatabase.CONFLICT_REPLACE);
+            db.delete(TABLE_RECENT_SEARCHES,
+                    "profile_id=? AND query_key NOT IN (SELECT query_key FROM "
+                            + TABLE_RECENT_SEARCHES
+                            + " WHERE profile_id=? ORDER BY updated_at DESC, rowid DESC LIMIT ?)",
+                    new String[]{profileId, profileId, Integer.toString(MAX_RECENT_SEARCHES)});
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    public synchronized boolean removeRecentSearch(String profileId, String phrase) {
+        if (isBlank(profileId) || isBlank(phrase)) return false;
+        String queryKey = clean(phrase).toLowerCase(Locale.ROOT);
+        return getWritableDatabase().delete(TABLE_RECENT_SEARCHES,
+                "profile_id=? AND query_key=?", new String[]{profileId, queryKey}) > 0;
+    }
+
+    public synchronized int clearRecentSearches(String profileId) {
+        if (isBlank(profileId)) return 0;
+        return getWritableDatabase().delete(TABLE_RECENT_SEARCHES, "profile_id=?",
+                new String[]{profileId});
+    }
+
     /** Looks up one saved title without loading the profile's entire personal library. */
     public synchronized SavedTitle getSavedTitle(String profileId, String stableId) {
         if (isBlank(profileId) || isBlank(stableId)) return null;
@@ -315,6 +385,64 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 new String[]{profileId, stableId, STATUS_COMPLETED})) {
             return cursor.moveToFirst();
         }
+    }
+
+    /** Removes one profile's resume record without removing its saved title or watched state. */
+    public synchronized boolean removeContinueWatching(String profileId, String stableId) {
+        if (isBlank(profileId) || isBlank(stableId)) return false;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            String selection = "profile_id=? AND stable_id=? AND "
+                    + continueWatchingStableIdSubquery();
+            String[] arguments = {profileId, stableId, profileId, STATUS_COMPLETED};
+            int removed = db.delete(TABLE_PLAYBACK, selection, arguments);
+            if (removed == 0) return false;
+            db.update(TABLE_TITLES, clearedResumeProgressValues(),
+                    "profile_id=? AND stable_id=?", new String[]{profileId, stableId});
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    /** Clears every eligible Continue Watching row for one profile, not only Home's visible cards. */
+    public synchronized int clearContinueWatching(String profileId) {
+        if (isBlank(profileId)) return 0;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            String selection = "profile_id=? AND " + continueWatchingStableIdSubquery();
+            String[] arguments = {profileId, profileId, STATUS_COMPLETED};
+            db.update(TABLE_TITLES, clearedResumeProgressValues(), selection, arguments);
+            int removed = db.delete(TABLE_PLAYBACK, selection, arguments);
+            db.setTransactionSuccessful();
+            return removed;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    private static String continueWatchingStableIdSubquery() {
+        return "stable_id IN (SELECT p.stable_id FROM " + TABLE_PLAYBACK + " p LEFT JOIN "
+                + TABLE_TITLES + " s ON p.profile_id=s.profile_id AND p.stable_id=s.stable_id"
+                + " WHERE p.profile_id=? AND p.progress_ms>0"
+                + " AND (p.duration_ms<=0 OR p.progress_ms<p.duration_ms)"
+                + " AND COALESCE(s.watch_status, p.watch_status)<>?)";
+    }
+
+    private static ContentValues clearedResumeProgressValues() {
+        ContentValues values = new ContentValues();
+        values.put("progress_ms", 0L);
+        values.put("duration_ms", 0L);
+        values.put("resume_episode_id", "");
+        values.put("resume_episode_title", "");
+        values.put("resume_artwork_ref", "");
+        values.put("resume_season", -1);
+        values.put("resume_episode_number", -1);
+        values.put("updated_at", System.currentTimeMillis());
+        return values;
     }
 
     public synchronized boolean setFavorite(String profileId, String stableId, boolean favorite) {

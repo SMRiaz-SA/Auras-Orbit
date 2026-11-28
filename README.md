@@ -10,13 +10,16 @@ Auras Orbit is an independent client. It does not host media or curate provider 
 
 **Current desktop and Android stable release:** **1.0.0.12** (2026-11-23)<br>
 **Latest public release:** **1.0.0.12**<br>
+**Local Android candidate:** **1.0.0.13** (unpublished; desktop remains at 1.0.0.12 with no desktop code changes)<br>
+**Candidate verification (2026-11-28):** The Android-only `1.0.0.13` candidate remains local and unpublished. `:app:testDebugUnitTest` passed all 216 tests and `:app:assembleRelease` succeeded. The APK SHA-256 is `C55540E1A99FD2CF610B76285F8645A4BC17FA3C25B8C88E59CDAFD326A3473E`; it is installed on the TV and Pixel phone AVDs at version code `100000013`. Pixel acceptance passed direct-MP4 preview display/cleanup, hidden-control double-tap rewind/advance, PiP seeks/play/pause/exit, blocked-transfer cancellation cleanup, and fixture playback UI. TV MobLand S1E10 recap was declined without seeking; TalkBack exposed Continue Watching actions and labels. Live-stream interruption testing still needs a suitable provider stream, and the TV document picker resolves only to Android's `DocumentsStub`; **both are unverified, non-blocking follow-ups and neither blocks release**. The connected USB phone was not tested or modified. See the [feature TODO](V1.0.0.13_FEATURE_GAP_TODO.md) for follow-up details, and the [current project status report](PROJECT_STATUS_REPORT_2026-11-28.md) for release disposition. No desktop code changed; desktop remains `1.0.0.12`. Jellyfin, casting, and Zoom remain deferred.<br>
+**Publication status:** No GitHub publication, commit, tag, or release was made.<br>
 **Legacy Android updater reference:** **1.0.0.06**<br>
 **GitHub Releases:** [Windows and Android downloads](https://github.com/SMRiaz-SA/Auras-Orbit/releases)<br>
-**Release highlights:** Make Android Home shelf pagination scroll-driven and RTL-aware, and show selected-hero provider background artwork with the poster as a fallback.<br>
+**Candidate highlights:** Make Android Home shelf pagination scroll-driven and RTL-aware; improve TV navigation/player behavior; and keep phone Home and title artwork stable while provider backdrops load. These candidate changes are local and unpublished.<br>
 **Platform:** Windows 10 or 11, 64-bit; Android phones and TVs<br>
 **Downloads:** Windows installer and portable ZIP plus Android APK are listed on the [GitHub Releases page](https://github.com/SMRiaz-SA/Auras-Orbit/releases).<br>
 **Changelog:** [Release history](CHANGELOG.md)<br>
-**Optional integrations:** Jellyfin and FCast remain in development. Live-server and receiver acceptance is unfinished and does not block the release.<br>
+**Optional integrations:** Jellyfin and casting are deferred and are not requirements for the current Android candidate.<br>
 
 ## Navigate this guide
 
@@ -28,7 +31,7 @@ Auras Orbit gives your chosen extensions a desktop home, with the discovery, pla
 
 - **Bring your own providers.** Add repositories, review the extensions they offer, and install the ones you want. Browse and search through the providers enabled in your profile.
 - **Keep search results clear.** Search in separate **Titles** and **People** scopes; title results and people matches stay in their own views on Android and Windows.
-- **Use Orbit on your TV.** Android TV brings Orbit's Explore shelves, source picker, watch progress, and catalog browsing to the big screen with remote navigation. Where the TV launcher supports app rows, Orbit supplies resume items to the system Watch Next area and a **Popular Content** row from the selected provider. Landscape artwork is presented in a wide frame, while portrait posters retain their portrait shape. The TV launcher controls row placement and labels.
+- **Use Orbit on your TV.** Android TV brings provider feeds, source selection, watch progress, and title browsing to the big screen with remote navigation. Landscape artwork is presented in a wide frame, while portrait posters retain their portrait shape. The current Android app does not publish Watch Next or Popular Content rows to the TV launcher; launcher integration remains a separate follow-up.
 - **Pick up where you left off.** Keep playback progress and watch history in your local profile. Save titles to your library so they are easy to find again.
 - **Make Home useful to you.** Return to in-progress titles, browse discovery shelves, and use a spotlight carousel when your enabled sources provide featured or trending items.
 - **Explore from one dashboard.** Open add-on catalogs, genres, providers, or Torrent Search from the Explore screen.

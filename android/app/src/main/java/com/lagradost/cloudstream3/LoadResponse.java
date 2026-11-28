@@ -12,6 +12,11 @@ public interface LoadResponse {
         return Companion.getSimklIdPrefix();
     }
 
+    /** Exposes the configured MAL prefix without requiring Kotlin companion-object syntax. */
+    static String configuredMalIdPrefix() {
+        return Companion.getMalIdPrefix();
+    }
+
     /** Initializes the pinned CloudStream sync ID prefixes before providers are loaded. */
     static void initializeSyncIdPrefixes() {
         Companion.setMalIdPrefix("mal");

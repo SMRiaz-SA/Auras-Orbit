@@ -2,6 +2,7 @@ package com.auras.orbit.jellyfin;
 
 import android.app.Activity;
 import android.app.UiAutomation;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -25,6 +26,11 @@ import com.auras.orbit.OrbitApplication;
 import com.auras.orbit.jellyfin.JellyfinFixtureServer.CapturedRequest;
 import com.auras.orbit.jellyfin.JellyfinModels.Connection;
 import com.auras.orbit.library.LocalLibraryStore;
+import com.auras.orbit.player.OrbitPlayerActivity;
+import com.auras.orbit.player.OrbitPlayerActivity.PlaybackObserver;
+import com.auras.orbit.player.OrbitPlayerActivity.PlaybackSnapshot;
+import com.auras.orbit.player.OrbitPlayerActivity.StopReason;
+import com.auras.orbit.player.PlaybackRequest;
 import com.auras.orbit.profile.LocalProfileStore;
 import com.auras.orbit.profile.LocalProfileStore.Profile;
 import com.auras.orbit.ui.OrbitShellActivity;
@@ -40,10 +46,13 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.UUID;
 
 import static org.junit.Assert.assertEquals;
@@ -469,6 +478,170 @@ public final class JellyfinUiPlayerInstrumentationTest {
                 + " events=started,progress,stopped screenshots=" + screenshotNames());
     }
 
+    @Test public void directHeaderlessMp4ScrubShowsFramesAndClearsThemOnRelease() throws Exception {
+        org.junit.Assume.assumeFalse("seek-frame preview is phone-only", television);
+        shellActivity = startNormalOrbitShell();
+        TestPlaybackObserver observer = new TestPlaybackObserver();
+        String observerKey = OrbitPlayerActivity.registerPlaybackObserver(observer);
+        OrbitPlayerActivity playerActivity = null;
+        try {
+            PlaybackRequest request = directFixtureRequest(observerKey, "preview-item",
+                    "Direct Preview Fixture", "direct-preview-fixture");
+            playerActivity = startDirectFixturePlayer(request);
+            assertTrue("the direct MP4 test stream starts Orbit Player",
+                    observer.awaitStarted(UI_WAIT_MS));
+            PlaybackSnapshot ready = awaitSnapshotDuration(observer, UI_WAIT_MS);
+            assertTrue("the direct MP4 reports a positive duration", ready.durationMs > 0L);
+            awaitExact("Playback timeline", UI_WAIT_MS);
+            awaitSnapshotState(observer, true, UI_WAIT_MS);
+            clickExact("Pause playback");
+            awaitSnapshotState(observer, false, UI_WAIT_MS);
+
+            Rect timeline = visibleBounds("Playback timeline");
+            int y = timeline.centerY();
+            float firstTargetX = timeline.left + Math.round(timeline.width() * 0.25f);
+            float secondTargetX = timeline.left + Math.round(timeline.width() * 0.72f);
+            long downTime = SystemClock.uptimeMillis();
+            injectMotionEvent(MotionEvent.ACTION_DOWN, firstTargetX, y, downTime, downTime,
+                    "seek-preview scrub start");
+            injectMotionEvent(MotionEvent.ACTION_MOVE, firstTargetX, y, downTime,
+                    SystemClock.uptimeMillis() + 20L, "first seek-preview target");
+            AccessibilityNodeInfo firstFrame = awaitExact("Video frame at seek target", UI_WAIT_MS);
+            String firstTargetTime = previewTargetTime(firstFrame);
+            assertFalse("the first frame exposes a target-time label", firstTargetTime.isEmpty());
+
+            SystemClock.sleep(450L);
+            long secondMoveTime = Math.max(SystemClock.uptimeMillis(), downTime + 40L);
+            injectMotionEvent(MotionEvent.ACTION_MOVE, secondTargetX, y, downTime, secondMoveTime,
+                    "second seek-preview target");
+            String secondTargetTime = awaitDifferentPreviewTargetTime(firstTargetTime, UI_WAIT_MS);
+            assertFalse("moving the scrubber changes the displayed seek target",
+                    firstTargetTime.equals(secondTargetTime));
+            awaitExact("Video frame at seek target", UI_WAIT_MS);
+
+            long upTime = Math.max(SystemClock.uptimeMillis(), secondMoveTime + 20L);
+            injectMotionEvent(MotionEvent.ACTION_UP, secondTargetX, y, downTime, upTime,
+                    "seek-preview scrub release");
+            long clearDeadline = SystemClock.elapsedRealtime() + UI_WAIT_MS;
+            while (findExact("Video frame at seek target") != null
+                    && SystemClock.elapsedRealtime() < clearDeadline) {
+                SystemClock.sleep(40L);
+            }
+            assertEquals("the preview frame disappears when scrubbing ends", null,
+                    findExact("Video frame at seek target"));
+
+            PlaybackSnapshot beforeDoubleTap = awaitSnapshotPosition(observer,
+                    ready.durationMs * 65L / 100L, UI_WAIT_MS);
+            assertNotNull("the scrub leaves the paused fixture far enough into the video to rewind",
+                    beforeDoubleTap);
+            assertTrue("the fixture position permits a full ten-second rewind",
+                    beforeDoubleTap.positionMs >= 10_000L);
+            OrbitPlayerActivity gesturePlayer = playerActivity;
+            setPlayerControlsVisibleForAcceptance(gesturePlayer, false);
+            awaitPhonePlayerControlsHidden(UI_WAIT_MS);
+            Rect playerBounds = playerWindowBounds(UI_WAIT_MS);
+            float leftGestureX = playerBounds.left + playerBounds.width() * 0.20f;
+            float gestureY = playerBounds.top + playerBounds.height() * 0.50f;
+            injectDoubleTap(leftGestureX, gestureY, "left-side rewind gesture");
+            PlaybackSnapshot rewound = awaitSnapshotPositionAtMost(observer,
+                    beforeDoubleTap.positionMs - 9_000L, UI_WAIT_MS);
+            assertNotNull("left-side double-tap moves playback backward", rewound);
+            assertTrue("left-side double-tap rewinds approximately ten seconds",
+                    Math.abs((beforeDoubleTap.positionMs - rewound.positionMs) - 10_000L) <= 1_500L);
+
+            setPlayerControlsVisibleForAcceptance(gesturePlayer, false);
+            awaitPhonePlayerControlsHidden(UI_WAIT_MS);
+            playerBounds = playerWindowBounds(UI_WAIT_MS);
+            float rightGestureX = playerBounds.left + playerBounds.width() * 0.80f;
+            gestureY = playerBounds.top + playerBounds.height() * 0.50f;
+            injectDoubleTap(rightGestureX, gestureY, "right-side advance gesture");
+            PlaybackSnapshot advanced = awaitSnapshotPosition(observer,
+                    rewound.positionMs + 9_000L, UI_WAIT_MS);
+            assertNotNull("right-side double-tap moves playback forward", advanced);
+            assertTrue("right-side double-tap advances approximately ten seconds",
+                    Math.abs((advanced.positionMs - rewound.positionMs) - 10_000L) <= 1_500L);
+            System.out.println("JELLYFIN_DIRECT_MP4_PREVIEW_ACCEPTED first=" + firstTargetTime
+                    + " second=" + secondTargetTime + " released=true"
+                    + " doubleTapBefore=" + beforeDoubleTap.positionMs
+                    + " afterLeft=" + rewound.positionMs + " afterRight=" + advanced.positionMs);
+        } finally {
+            finishTestPlayer(playerActivity);
+            OrbitPlayerActivity.unregisterPlaybackObserver(observerKey);
+        }
+    }
+
+    @Test public void pictureInPictureReceiverSeeksAndTogglesPlayback() throws Exception {
+        org.junit.Assume.assumeFalse("picture-in-picture is phone-only", television);
+        org.junit.Assume.assumeTrue("the phone device supports picture-in-picture",
+                OrbitPlayerActivity.isPictureInPictureAvailable(target));
+        shellActivity = startNormalOrbitShell();
+        TestPlaybackObserver observer = new TestPlaybackObserver();
+        String observerKey = OrbitPlayerActivity.registerPlaybackObserver(observer);
+        OrbitPlayerActivity playerActivity = null;
+        try {
+            PlaybackRequest request = directFixtureRequest(observerKey, "pip-item",
+                    "Picture in Picture Fixture", "direct-pip-fixture");
+            playerActivity = startDirectFixturePlayer(request);
+            assertTrue("the direct MP4 test stream starts Orbit Player",
+                    observer.awaitStarted(UI_WAIT_MS));
+            awaitSnapshotState(observer, true, UI_WAIT_MS);
+            clickExact("Pause playback");
+            PlaybackSnapshot paused = awaitSnapshotState(observer, false, UI_WAIT_MS);
+            assertNotNull("the player reports its paused position before PiP", paused);
+
+            clickExact("Enter picture-in-picture");
+            long pipDeadline = SystemClock.elapsedRealtime() + UI_WAIT_MS;
+            while (findExact("Enter picture-in-picture") != null
+                    && SystemClock.elapsedRealtime() < pipDeadline) {
+                SystemClock.sleep(60L);
+            }
+            assertEquals("full-player controls hide after entering PiP", null,
+                    findExact("Enter picture-in-picture"));
+
+            // Recreate the exact player action PendingIntent identity and send it through
+            // Android's broadcast dispatcher while the player is actually in PiP.
+            sendConfiguredPipAction("ACTION_PIP_FORWARD", "PIP_REQUEST_FORWARD");
+            PlaybackSnapshot forwarded = awaitSnapshotPosition(observer,
+                    paused.positionMs + 9_000L, UI_WAIT_MS);
+            assertNotNull("PiP Forward 10 seconds advances the actual playback position", forwarded);
+
+            sendConfiguredPipAction("ACTION_PIP_REWIND", "PIP_REQUEST_REWIND");
+            PlaybackSnapshot rewound = awaitSnapshotPositionAtMost(observer,
+                    forwarded.positionMs - 9_000L, UI_WAIT_MS);
+            assertNotNull("PiP Back 10 seconds rewinds the actual playback position", rewound);
+
+            sendConfiguredPipAction("ACTION_PIP_TOGGLE", "PIP_REQUEST_TOGGLE");
+            PlaybackSnapshot resumed = awaitSnapshotState(observer, true, UI_WAIT_MS);
+            assertNotNull("PiP Play resumes the current video", resumed);
+            sendConfiguredPipAction("ACTION_PIP_TOGGLE", "PIP_REQUEST_TOGGLE");
+            PlaybackSnapshot pausedAgain = awaitSnapshotState(observer, false, UI_WAIT_MS);
+            assertNotNull("PiP Pause stops the current video", pausedAgain);
+
+            Rect pipBounds = awaitPipWindowBounds(UI_WAIT_MS);
+            injectTap(pipBounds.centerX(), pipBounds.centerY(), "show picture-in-picture controls");
+            clickPipExpandAction(UI_WAIT_MS);
+            long expandedDeadline = SystemClock.elapsedRealtime() + UI_WAIT_MS;
+            while (playerActivity.isInPictureInPictureMode()
+                    && SystemClock.elapsedRealtime() < expandedDeadline) {
+                SystemClock.sleep(60L);
+            }
+            assertFalse("expanding PiP returns the same Activity to full-player mode",
+                    playerActivity.isInPictureInPictureMode());
+            awaitExact("Playback timeline", UI_WAIT_MS);
+            awaitExact("Resume playback", UI_WAIT_MS);
+            assertNotNull("the video remains paused when full-player controls return",
+                    awaitSnapshotState(observer, false, UI_WAIT_MS));
+            System.out.println("JELLYFIN_PIP_ACTIONS_ACCEPTED before=" + paused.positionMs
+                    + " afterForward=" + forwarded.positionMs
+                    + " afterRewind=" + rewound.positionMs
+                    + " resumed=" + resumed.isPlaying + " paused=" + !pausedAgain.isPlaying
+                    + " exitedToFullPlayer=true controlsVisible=true");
+        } finally {
+            finishTestPlayer(playerActivity);
+            OrbitPlayerActivity.unregisterPlaybackObserver(observerKey);
+        }
+    }
+
     private OrbitShellActivity startNormalOrbitShell() {
         Intent intent = new Intent(target, OrbitShellActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -476,6 +649,263 @@ public final class JellyfinUiPlayerInstrumentationTest {
         assertNotNull("normal Orbit shell launch must succeed", launched);
         assertTrue("normal OrbitShellActivity must render the screen", launched instanceof OrbitShellActivity);
         return (OrbitShellActivity) launched;
+    }
+
+    private PlaybackRequest directFixtureRequest(String observerKey, String itemId,
+            String title, String sourceId) {
+        PlaybackRequest.Source source = new PlaybackRequest.Source(sourceId,
+                "Direct MP4 fixture", fixture.directMp4Url(), "video/mp4",
+                Collections.emptyMap(), Collections.emptyList());
+        PlaybackRequest.MediaMetadata media = new PlaybackRequest.MediaMetadata(itemId,
+                "fixture", title, "Movie", "2026", "Synthetic test-only MP4.", "");
+        return new PlaybackRequest(fixtureProfileId, observerKey, media,
+                new PlaybackRequest.EpisodeMetadata(itemId + "-episode", "", -1, -1),
+                Collections.singletonList(source), source.id, Collections.emptyList(),
+                Collections.emptyList(), 0L);
+    }
+
+    private void sendConfiguredPipAction(String actionField, String requestCodeField)
+            throws Exception {
+        String action = privatePlayerString(actionField);
+        int requestCode = privatePlayerInt(requestCodeField);
+        Intent intent = new Intent(target, OrbitPlayerActivity.PipActionReceiver.class)
+                .setAction(action);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent actionIntent = PendingIntent.getBroadcast(target, requestCode, intent, flags);
+        actionIntent.send();
+    }
+
+    private static String privatePlayerString(String fieldName) throws Exception {
+        java.lang.reflect.Field field = OrbitPlayerActivity.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        return field.get(null).toString();
+    }
+
+    private static int privatePlayerInt(String fieldName) throws Exception {
+        java.lang.reflect.Field field = OrbitPlayerActivity.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        return field.getInt(null);
+    }
+
+    private Rect awaitPipWindowBounds(long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        android.util.DisplayMetrics display = target.getResources().getDisplayMetrics();
+        do {
+            Rect candidate = null;
+            int candidateArea = Integer.MAX_VALUE;
+            for (AccessibilityWindowInfo window : ui.getWindows()) {
+                AccessibilityNodeInfo root = window.getRoot();
+                if (root == null) continue;
+                CharSequence packageName = root.getPackageName();
+                if (packageName == null || !target.getPackageName().contentEquals(packageName)) continue;
+                Rect bounds = new Rect();
+                window.getBoundsInScreen(bounds);
+                if (bounds.isEmpty() || bounds.width() >= display.widthPixels * 0.9f
+                        || bounds.height() >= display.heightPixels * 0.9f) continue;
+                int area = bounds.width() * bounds.height();
+                if (area < candidateArea) {
+                    candidate = bounds;
+                    candidateArea = area;
+                }
+            }
+            if (candidate != null) return candidate;
+            SystemClock.sleep(80L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("Android did not expose the player PiP window bounds.");
+    }
+
+    private void clickPipExpandAction(long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            for (AccessibilityWindowInfo window : ui.getWindows()) {
+                AccessibilityNodeInfo root = window.getRoot();
+                AccessibilityNodeInfo action = findPipExpandNode(root);
+                if (action == null) continue;
+                AccessibilityNodeInfo clickable = action;
+                while (clickable != null && !clickable.isClickable()) {
+                    clickable = clickable.getParent();
+                }
+                if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return;
+                }
+            }
+            SystemClock.sleep(80L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        dumpAccessibilityFailureState("Android PiP expand control is unavailable");
+        throw new AssertionError("Could not activate Android's PiP expand-to-full-screen control.");
+    }
+
+    private AccessibilityNodeInfo findPipExpandNode(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        CharSequence text = node.getText();
+        CharSequence description = node.getContentDescription();
+        if (node.isVisibleToUser() && (isPipExpandLabel(text) || isPipExpandLabel(description))) {
+            return node;
+        }
+        for (int index = 0; index < node.getChildCount(); index++) {
+            AccessibilityNodeInfo found = findPipExpandNode(node.getChild(index));
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private boolean isPipExpandLabel(CharSequence label) {
+        if (label == null) return false;
+        String normalized = label.toString().trim().toLowerCase(java.util.Locale.ROOT);
+        return normalized.contains("expand") || normalized.contains("full screen")
+                || normalized.contains("fullscreen");
+    }
+
+    private OrbitPlayerActivity startDirectFixturePlayer(PlaybackRequest request) throws Exception {
+        android.app.Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        android.app.Instrumentation.ActivityMonitor monitor = instrumentation.addMonitor(
+                OrbitPlayerActivity.class.getName(), null, false);
+        try {
+            target.startActivity(request.intent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            Activity activity = instrumentation.waitForMonitorWithTimeout(monitor, UI_WAIT_MS);
+            assertNotNull("the explicit playback request starts OrbitPlayerActivity", activity);
+            assertTrue("the started activity is OrbitPlayerActivity",
+                    activity instanceof OrbitPlayerActivity);
+            return (OrbitPlayerActivity) activity;
+        } finally {
+            instrumentation.removeMonitor(monitor);
+        }
+    }
+
+    private void finishTestPlayer(OrbitPlayerActivity player) {
+        if (player == null || player.isFinishing()) return;
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            if (!player.isFinishing()) player.finish();
+        });
+    }
+
+    private void setPlayerControlsVisibleForAcceptance(OrbitPlayerActivity player, boolean visible)
+            throws Exception {
+        java.lang.reflect.Method method = OrbitPlayerActivity.class.getDeclaredMethod(
+                "setControlsVisible", boolean.class);
+        method.setAccessible(true);
+        AtomicReference<Exception> invocationFailure = new AtomicReference<>();
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            try {
+                method.invoke(player, visible);
+            } catch (Exception failure) {
+                invocationFailure.set(failure);
+            }
+        });
+        if (invocationFailure.get() != null) throw invocationFailure.get();
+    }
+
+    private void awaitPhonePlayerControlsHidden(long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            AccessibilityWindowInfo playerWindow = findTopmostOrbitApplicationWindow();
+            AccessibilityNodeInfo playerRoot = playerWindow == null ? null : playerWindow.getRoot();
+            if (playerRoot != null
+                    && findExact(playerRoot, "Playback timeline") == null
+                    && findExact(playerRoot, "Pause playback") == null
+                    && findExact(playerRoot, "Resume playback") == null) return;
+            SystemClock.sleep(80L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("Phone player transport controls did not hide before double-tap input.");
+    }
+
+    private Rect playerWindowBounds(long timeoutMs) {
+        AccessibilityWindowInfo playerWindow = awaitOrbitApplicationWindow(timeoutMs);
+        Rect bounds = new Rect();
+        playerWindow.getBoundsInScreen(bounds);
+        assertTrue("Orbit player window bounds are available for touch gestures", !bounds.isEmpty());
+        return bounds;
+    }
+
+    private void injectDoubleTap(float x, float y, String targetName) {
+        injectTap(x, y, targetName + " first tap");
+        SystemClock.sleep(80L);
+        injectTap(x, y, targetName + " second tap");
+    }
+
+    private PlaybackSnapshot awaitSnapshotDuration(TestPlaybackObserver observer, long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            PlaybackSnapshot snapshot = observer.latest.get();
+            if (snapshot != null && snapshot.durationMs > 0L) return snapshot;
+            SystemClock.sleep(80L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("Orbit Player did not publish a positive MP4 duration.");
+    }
+
+    private PlaybackSnapshot awaitSnapshotState(TestPlaybackObserver observer,
+            boolean isPlaying, long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            PlaybackSnapshot snapshot = observer.latest.get();
+            if (snapshot != null && snapshot.isPlaying == isPlaying) return snapshot;
+            SystemClock.sleep(80L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("Playback did not reach the expected isPlaying=" + isPlaying
+                + " state. Latest=" + describeSnapshot(observer.latest.get()));
+    }
+
+    private PlaybackSnapshot awaitSnapshotPosition(TestPlaybackObserver observer,
+            long minimumPositionMs, long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            PlaybackSnapshot snapshot = observer.latest.get();
+            if (snapshot != null && snapshot.positionMs >= minimumPositionMs) return snapshot;
+            SystemClock.sleep(80L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        return null;
+    }
+
+    private PlaybackSnapshot awaitSnapshotPositionAtMost(TestPlaybackObserver observer,
+            long maximumPositionMs, long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            PlaybackSnapshot snapshot = observer.latest.get();
+            if (snapshot != null && snapshot.positionMs <= maximumPositionMs) return snapshot;
+            SystemClock.sleep(80L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        return null;
+    }
+
+    private static String describeSnapshot(PlaybackSnapshot snapshot) {
+        return snapshot == null ? "<none>" : "positionMs=" + snapshot.positionMs
+                + " durationMs=" + snapshot.durationMs + " isPlaying=" + snapshot.isPlaying;
+    }
+
+    private String previewTargetTime(AccessibilityNodeInfo frameNode) {
+        if (frameNode == null) return "";
+        AccessibilityNodeInfo previewBlock = frameNode.getParent();
+        if (previewBlock == null) return "";
+        for (int index = 0; index < previewBlock.getChildCount(); index++) {
+            AccessibilityNodeInfo child = previewBlock.getChild(index);
+            CharSequence text = child.getText();
+            if (text != null && !text.toString().trim().isEmpty()) return text.toString().trim();
+        }
+        return "";
+    }
+
+    private String awaitDifferentPreviewTargetTime(String previous, long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            String current = previewTargetTime(findExact("Video frame at seek target"));
+            if (!current.isEmpty() && !previous.equals(current)) return current;
+            SystemClock.sleep(60L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("The seek-preview target time did not change from " + previous + ".");
+    }
+
+    private void injectMotionEvent(int action, float x, float y, long downTime,
+            long eventTime, String targetName) {
+        MotionEvent event = MotionEvent.obtain(downTime, eventTime, action, x, y, 0);
+        event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        try {
+            assertTrue("touch event is injected for " + targetName, ui.injectInputEvent(event, true));
+        } finally {
+            event.recycle();
+        }
     }
 
     private void clickFirstAvailable(String... labels) {
@@ -1152,19 +1582,68 @@ public final class JellyfinUiPlayerInstrumentationTest {
 
     private void tapBackControlCenterWhenVisible() throws Exception {
         String label = "Stop playback and return to title details";
-        if (findExact(label) == null) {
-            AccessibilityNodeInfo rootNode = ui.getRootInActiveWindow();
-            assertNotNull("player accessibility root is available to reveal controls", rootNode);
+        AccessibilityWindowInfo playerWindow = awaitOrbitApplicationWindow(UI_WAIT_MS);
+        AccessibilityNodeInfo playerRoot = playerWindow.getRoot();
+        AccessibilityNodeInfo backControl = playerRoot == null ? null : findExact(playerRoot, label);
+        if (backControl == null) {
             Rect playerBounds = new Rect();
-            rootNode.getBoundsInScreen(playerBounds);
+            playerWindow.getBoundsInScreen(playerBounds);
             assertTrue("player surface bounds are available to reveal controls", !playerBounds.isEmpty());
             // Stay below the top bar and above the centered transport controls.
             int revealControlsY = playerBounds.top + Math.round(playerBounds.height() * 0.25f);
             injectTap(playerBounds.centerX(), revealControlsY, "empty upper-middle video area");
-            awaitExact(label, UI_WAIT_MS);
+            backControl = awaitExactInOrbitApplicationWindow(label, UI_WAIT_MS);
             assertPlaybackAccessibilityState(true);
         }
-        tapControlCenter(label);
+        Rect backBounds = new Rect();
+        backControl.getBoundsInScreen(backBounds);
+        assertTrue("player back control bounds are available", !backBounds.isEmpty());
+        injectTap(backBounds.centerX(), backBounds.centerY(), label);
+    }
+
+    private AccessibilityWindowInfo awaitOrbitApplicationWindow(long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            AccessibilityWindowInfo playerWindow = findTopmostOrbitApplicationWindow();
+            if (playerWindow != null) return playerWindow;
+            SystemClock.sleep(80L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        dumpAccessibilityFailureState("Orbit player application window is unavailable");
+        throw new AssertionError("No visible application window belongs to the Orbit target package.");
+    }
+
+    private AccessibilityWindowInfo findTopmostOrbitApplicationWindow() {
+        AccessibilityWindowInfo candidate = null;
+        int highestLayer = Integer.MIN_VALUE;
+        for (AccessibilityWindowInfo window : ui.getWindows()) {
+            if (window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+            Rect bounds = new Rect();
+            window.getBoundsInScreen(bounds);
+            if (bounds.isEmpty()) continue;
+            AccessibilityNodeInfo rootNode = window.getRoot();
+            if (rootNode == null) continue;
+            CharSequence packageName = rootNode.getPackageName();
+            if (packageName == null || !target.getPackageName().contentEquals(packageName)) continue;
+            if (window.getLayer() > highestLayer) {
+                candidate = window;
+                highestLayer = window.getLayer();
+            }
+        }
+        return candidate;
+    }
+
+    private AccessibilityNodeInfo awaitExactInOrbitApplicationWindow(String label, long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            AccessibilityWindowInfo playerWindow = findTopmostOrbitApplicationWindow();
+            AccessibilityNodeInfo rootNode = playerWindow == null ? null : playerWindow.getRoot();
+            AccessibilityNodeInfo node = rootNode == null ? null : findExact(rootNode, label);
+            if (node != null) return node;
+            SystemClock.sleep(80L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        dumpAccessibilityFailureState("missing visible Orbit player control: " + label);
+        throw new AssertionError("Expected visible control is missing from the Orbit player window: "
+                + label);
     }
 
     private void injectTap(float x, float y, String targetName) {
@@ -1465,5 +1944,25 @@ public final class JellyfinUiPlayerInstrumentationTest {
         StringBuilder result = new StringBuilder();
         for (byte value : digest.digest()) result.append(String.format("%02x", value & 0xff));
         return result.toString();
+    }
+
+    private static final class TestPlaybackObserver implements PlaybackObserver {
+        final AtomicReference<PlaybackSnapshot> latest = new AtomicReference<>();
+        private final CountDownLatch started = new CountDownLatch(1);
+
+        boolean awaitStarted(long timeoutMs) throws InterruptedException {
+            return started.await(timeoutMs, TimeUnit.MILLISECONDS);
+        }
+
+        @Override public void onPlaybackReady(PlaybackSnapshot snapshot) { latest.set(snapshot); }
+        @Override public void onPlaybackStarted(PlaybackSnapshot snapshot) {
+            latest.set(snapshot);
+            started.countDown();
+        }
+        @Override public void onPlaybackProgress(PlaybackSnapshot snapshot) { latest.set(snapshot); }
+        @Override public void onPlaybackError(PlaybackSnapshot snapshot) { latest.set(snapshot); }
+        @Override public void onPlaybackStopped(PlaybackSnapshot snapshot, StopReason reason) {
+            latest.set(snapshot);
+        }
     }
 }

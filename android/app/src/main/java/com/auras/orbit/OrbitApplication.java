@@ -20,6 +20,8 @@ import com.auras.orbit.metadata.store.OrbitMetadataCacheDatabase;
 import com.auras.orbit.metadata.store.OrbitMetadataUserDecisions;
 import com.auras.orbit.metadata.TitleCatalogRecord;
 import com.auras.orbit.metadata.TmdbApiKeyStore;
+import com.auras.orbit.metadata.TmdbTrailerRepository;
+import com.auras.orbit.metadata.TmdbTrailerVideo;
 import com.auras.orbit.metadata.TmdbTitleMetadataRepository;
 import com.auras.orbit.metadata.MetadataFieldPolicy;
 import com.auras.orbit.providers.DetailsRequestSingleFlight;
@@ -29,6 +31,7 @@ import com.auras.orbit.providers.ProviderOperationCoordinator;
 import com.lagradost.cloudstream3.LoadResponse;
 
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -51,11 +54,19 @@ public final class OrbitApplication extends Application {
     private OrbitMetadataCacheDatabase metadataCacheDatabase;
     private OrbitMetadataUserDecisions metadataUserDecisions;
     private final TmdbTitleMetadataRepository tmdbTitleMetadataRepository = new TmdbTitleMetadataRepository();
+    private final TmdbTrailerRepository tmdbTrailerRepository = new TmdbTrailerRepository();
     private final DetailsRequestSingleFlight<TitleCatalogRecord> tmdbTitleSingleFlight =
             new DetailsRequestSingleFlight<>();
     private final ExecutorService metadataCatalogWorker = new ThreadPoolExecutor(
             2, 2, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(32), runnable -> {
         Thread worker = new Thread(runnable, "orbit-tmdb-catalog");
+        worker.setDaemon(true);
+        return worker;
+    }, new ThreadPoolExecutor.AbortPolicy());
+    /** Trailer network and extraction are isolated from details, catalog and playback workers. */
+    private final ExecutorService metadataTrailerWorker = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(8), runnable -> {
+        Thread worker = new Thread(runnable, "orbit-tmdb-trailer");
         worker.setDaemon(true);
         return worker;
     }, new ThreadPoolExecutor.AbortPolicy());
@@ -227,48 +238,69 @@ public final class OrbitApplication extends Application {
         public final String userTitle;
         public final String userSynopsis;
         public final OrbitMetadataUserDecisions.TmdbLink tmdbLink;
+        public final boolean tmdbDecisionReadSucceeded;
         public MetadataDisplaySnapshot(OrbitMetadataCacheDatabase.Display cache,
                                        String userTitle, String userSynopsis,
-                                       OrbitMetadataUserDecisions.TmdbLink tmdbLink) {
+                                       OrbitMetadataUserDecisions.TmdbLink tmdbLink,
+                                       boolean tmdbDecisionReadSucceeded) {
             this.cache = cache;
             this.userTitle = userTitle;
             this.userSynopsis = userSynopsis;
             this.tmdbLink = tmdbLink;
+            this.tmdbDecisionReadSucceeded = tmdbDecisionReadSucceeded;
         }
     }
 
     public void readSafeMetadataDisplay(String profileId, String providerId,
             com.auras.orbit.providers.MediaItem seed, Consumer<MetadataDisplaySnapshot> callback) {
         if (seed == null || profileId == null || providerId == null || callback == null) return;
+        Runnable read = () -> {
+            OrbitMetadataCacheDatabase.Display cached = null;
+            String title = null, synopsis = null;
+            OrbitMetadataUserDecisions.TmdbLink tmdbLink = null;
+            boolean tmdbDecisionReadSucceeded = false;
+            try {
+                cached = metadataCacheDatabase.readProviderDisplay(profileId, providerId,
+                        seed, System.currentTimeMillis());
+            } catch (android.database.sqlite.SQLiteDatabaseCorruptException corrupt) {
+                metadataCacheDatabase.recoverCorruptCache(this);
+            } catch (RuntimeException ignored) {
+                // Optional cached artwork/text can fail without suppressing user decisions.
+            }
+            try {
+                title = metadataUserDecisions.read(profileId, providerId, seed.stableId,
+                        seed.detailUrl, OrbitMetadataUserDecisions.Field.TITLE);
+                synopsis = metadataUserDecisions.read(profileId, providerId, seed.stableId,
+                        seed.detailUrl, OrbitMetadataUserDecisions.Field.SYNOPSIS);
+            } catch (RuntimeException ignored) {
+                // Display corrections fail independently from the TMDB decision read.
+            }
+            try {
+                tmdbLink = metadataUserDecisions.readTmdbLink(profileId, providerId,
+                        seed.stableId, seed.detailUrl, seed.kind.name());
+                tmdbDecisionReadSucceeded = true;
+            } catch (RuntimeException ignored) {
+                // A failed decision read cannot authorize IMDb-based trailer lookup.
+            }
+            MetadataDisplaySnapshot snapshot = new MetadataDisplaySnapshot(cached, title,
+                    synopsis, tmdbLink, tmdbDecisionReadSucceeded);
+            mainHandler.post(() -> callback.accept(snapshot));
+        };
+        submitSafeMetadataRead(metadataWorker, mainHandler::post, read, callback);
+    }
+
+    static boolean submitSafeMetadataRead(Executor worker, Consumer<Runnable> mainPoster,
+            Runnable read, Consumer<MetadataDisplaySnapshot> callback) {
+        if (worker == null || mainPoster == null || read == null || callback == null) return false;
         try {
-            metadataWorker.execute(() -> {
-                OrbitMetadataCacheDatabase.Display cached = null;
-                String title = null, synopsis = null;
-                OrbitMetadataUserDecisions.TmdbLink tmdbLink = null;
-                try {
-                    cached = metadataCacheDatabase.readProviderDisplay(profileId, providerId,
-                            seed, System.currentTimeMillis());
-                } catch (android.database.sqlite.SQLiteDatabaseCorruptException corrupt) {
-                    metadataCacheDatabase.recoverCorruptCache(this);
-                } catch (RuntimeException ignored) {
-                    // Optional cached artwork/text can fail without suppressing user decisions.
-                }
-                try {
-                    title = metadataUserDecisions.read(profileId, providerId, seed.stableId,
-                            seed.detailUrl, OrbitMetadataUserDecisions.Field.TITLE);
-                    synopsis = metadataUserDecisions.read(profileId, providerId, seed.stableId,
-                            seed.detailUrl, OrbitMetadataUserDecisions.Field.SYNOPSIS);
-                    tmdbLink = metadataUserDecisions.readTmdbLink(profileId, providerId,
-                            seed.stableId, seed.detailUrl, seed.kind.name());
-                } catch (RuntimeException ignored) {
-                    // Durable decisions remain intact; a read failure is never an instruction
-                    // to delete or rebuild the user-decision or Library database.
-                }
-                MetadataDisplaySnapshot snapshot = new MetadataDisplaySnapshot(cached, title,
-                        synopsis, tmdbLink);
-                mainHandler.post(() -> callback.accept(snapshot));
-            });
-        } catch (RuntimeException ignored) { /* No callback on queue saturation or shutdown. */ }
+            worker.execute(read);
+            return true;
+        } catch (RuntimeException rejected) {
+            MetadataDisplaySnapshot unavailable = new MetadataDisplaySnapshot(
+                    null, null, null, null, false);
+            mainPoster.accept(() -> callback.accept(unavailable));
+            return false;
+        }
     }
 
     /** Durable corrections are explicit, revertible user operations, never automatic matching. */
@@ -373,6 +405,137 @@ public final class OrbitApplication extends Application {
                 }
             });
         } catch (RuntimeException rejected) { mainHandler.post(() -> callback.accept(null)); }
+    }
+
+    /**
+     * Loads trailer metadata only after Watch trailer is tapped. An accepted explicit link wins;
+     * absent or unusable links may use the loaded details item's typed IMDb ID. Rejected saved
+     * links block both sources and are never replaced by an inferred user decision.
+     */
+    public Future<?> loadProviderTrailerVideos(String profileId, String providerId,
+            com.auras.orbit.providers.MediaItem seed, String loadedImdbId,
+            OrbitMetadataUserDecisions.TmdbLink expectedDecision,
+            Consumer<List<TmdbTrailerVideo>> callback) {
+        if (callback == null) return null;
+        if (!isEligibleProviderTrailerIdentity(seed, loadedImdbId, expectedDecision)
+                || profileId == null || providerId == null || providerId.trim().isEmpty()) {
+            mainHandler.post(() -> callback.accept(null));
+            return null;
+        }
+        try {
+            return metadataTrailerWorker.submit(() -> {
+                List<TmdbTrailerVideo> result = null;
+                if (isCurrentProviderTrailerDecision(profileId, providerId, seed,
+                        expectedDecision)) {
+                    try {
+                        if (expectedDecision != null && expectedDecision.rejected) {
+                            result = Collections.emptyList();
+                        } else if (isEligibleTmdbTrailerLink(seed, expectedDecision)) {
+                            result = tmdbTrailerRepository.load(
+                                    expectedDecision.id, expectedDecision.kind);
+                        } else if (isValidProviderImdbId(loadedImdbId)) {
+                            result = tmdbTrailerRepository.loadFromImdbId(
+                                    loadedImdbId, seed.kind.name());
+                        } else {
+                            result = Collections.emptyList();
+                        }
+                    } catch (Exception | LinkageError ignored) {
+                        result = Collections.emptyList();
+                    }
+                    if (!isCurrentProviderTrailerDecision(profileId, providerId, seed,
+                            expectedDecision)) result = null;
+                }
+                if (Thread.currentThread().isInterrupted()) return;
+                List<TmdbTrailerVideo> delivered = result;
+                mainHandler.post(() -> callback.accept(delivered));
+            });
+        } catch (RuntimeException rejected) {
+            mainHandler.post(() -> callback.accept(null));
+            return null;
+        }
+    }
+
+    /** Resolves bounded TMDB YouTube choices after the title identity is revalidated. */
+    public Future<?> resolveProviderTrailerVideos(String profileId, String providerId,
+            com.auras.orbit.providers.MediaItem seed, String loadedImdbId,
+            OrbitMetadataUserDecisions.TmdbLink expectedDecision,
+            List<TmdbTrailerVideo> videos,
+            Consumer<com.auras.orbit.providers.ProviderTrailerResult> callback) {
+        if (callback == null) return null;
+        if (!isEligibleProviderTrailerIdentity(seed, loadedImdbId, expectedDecision)
+                || videos == null || videos.isEmpty() || profileId == null || providerId == null
+                || providerId.trim().isEmpty()) {
+            mainHandler.post(() -> callback.accept(null));
+            return null;
+        }
+        try {
+            return metadataTrailerWorker.submit(() -> {
+                com.auras.orbit.providers.ProviderTrailerResult result = null;
+                if (isCurrentProviderTrailerDecision(profileId, providerId, seed,
+                        expectedDecision)
+                        && (expectedDecision == null || !expectedDecision.rejected)) {
+                    try { result = tmdbTrailerRepository.resolveAll(videos); }
+                    catch (Exception | LinkageError ignored) {
+                        result = com.auras.orbit.providers.ProviderTrailerResult.unavailable();
+                    }
+                    if (!isCurrentProviderTrailerDecision(profileId, providerId, seed,
+                            expectedDecision)) result = null;
+                }
+                if (Thread.currentThread().isInterrupted()) return;
+                com.auras.orbit.providers.ProviderTrailerResult delivered = result;
+                mainHandler.post(() -> callback.accept(delivered));
+            });
+        } catch (RuntimeException rejected) {
+            mainHandler.post(() -> callback.accept(null));
+            return null;
+        }
+    }
+
+    private static boolean isEligibleProviderTrailerIdentity(
+            com.auras.orbit.providers.MediaItem seed, String imdbId,
+            OrbitMetadataUserDecisions.TmdbLink decision) {
+        if (seed == null || (seed.kind != com.auras.orbit.providers.MediaKind.MOVIE
+                && seed.kind != com.auras.orbit.providers.MediaKind.SERIES)) return false;
+        return decision != null && decision.rejected
+                || isEligibleTmdbTrailerLink(seed, decision) || isValidProviderImdbId(imdbId);
+    }
+
+    private static boolean isValidProviderImdbId(String imdbId) {
+        return imdbId != null && imdbId.matches("tt[0-9]{7,8}");
+    }
+
+    private boolean isCurrentProviderTrailerDecision(String profileId, String providerId,
+            com.auras.orbit.providers.MediaItem seed,
+            OrbitMetadataUserDecisions.TmdbLink expected) {
+        if (profileId == null || !profileId.equals(getActiveProfileId())
+                || cs3PluginRuntime == null
+                || !profileId.equals(cs3PluginRuntime.getActiveProfileId())
+                || seed == null || metadataUserDecisions == null) return false;
+        try {
+            OrbitMetadataUserDecisions.TmdbLink current = metadataUserDecisions.readTmdbLink(
+                    profileId, providerId, seed.stableId, seed.detailUrl, seed.kind.name());
+            if (current == null) return expected == null;
+            return expected != null && current.id == expected.id
+                    && current.revision == expected.revision
+                    && current.rejected == expected.rejected
+                    && current.kind.equals(expected.kind);
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private static boolean isEligibleTmdbTrailerLink(
+            com.auras.orbit.providers.MediaItem seed,
+            OrbitMetadataUserDecisions.TmdbLink link) {
+        return seed != null && (seed.kind == com.auras.orbit.providers.MediaKind.MOVIE
+                || seed.kind == com.auras.orbit.providers.MediaKind.SERIES)
+                && link != null && !link.rejected && link.id > 0
+                && seed.kind.name().equals(link.kind);
+    }
+
+    /** Stops the active TMDB/NewPipe call belonging to Orbit's trailer worker only. */
+    public void cancelTmdbTrailerNetwork() {
+        tmdbTrailerRepository.cancelActiveResolution();
     }
 
     public void updateUserTmdbLink(String profileId, String providerId,
@@ -731,6 +894,7 @@ public final class OrbitApplication extends Application {
         extensionExecutor.shutdownNow();
         metadataWorker.shutdownNow();
         metadataCatalogWorker.shutdownNow();
+        metadataTrailerWorker.shutdownNow();
         if (metadataCacheDatabase != null) metadataCacheDatabase.close();
         if (metadataUserDecisions != null) metadataUserDecisions.close();
         libraryArchiveExecutor.shutdownNow();

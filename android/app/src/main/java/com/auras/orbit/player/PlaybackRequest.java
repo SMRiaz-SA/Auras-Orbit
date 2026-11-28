@@ -7,6 +7,8 @@ import android.net.Uri;
 import com.auras.orbit.providers.Cs3PlaybackHooks;
 import com.auras.orbit.providers.ProviderLinkCandidate;
 import com.auras.orbit.providers.ProviderLinkResult;
+import com.auras.orbit.providers.ProviderTrailerResult;
+import com.auras.orbit.providers.ProviderLinkLabelFormatter;
 import com.auras.orbit.providers.ProviderMediaTypeMapper;
 import com.auras.orbit.providers.ProviderSubtitleCandidate;
 import com.auras.orbit.providers.ProviderOperationCoordinator;
@@ -17,6 +19,7 @@ import org.json.JSONObject;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -43,7 +46,10 @@ public final class PlaybackRequest {
     private static final int MAX_REJECTED_PROVIDER_SUBTITLES =
             ProviderLinkResult.MAX_SUBTITLES * 2;
     public static final int MAX_AUDIO_TRACKS = 16;
-    private static final int MAX_QUEUE_ITEMS = 50;
+    public static final int MAX_QUEUE_ITEMS = 50;
+    public static final int MAX_QUEUE_PROVIDER_DATA_CHARS = 65_536;
+    /** Serialized queue metadata stays well below Android's 512 KiB transaction ceiling. */
+    public static final int MAX_QUEUE_SERIALIZED_BYTES = 192 * 1024;
     private static final int MAX_HEADERS = 64;
     private static final long MAX_SKIP_TIME_MS = 7L * 24L * 60L * 60L * 1000L;
     private static final String LIBRARY_ARTWORK_REFERENCE_PREFIX = "orbit-library-artwork:";
@@ -64,6 +70,8 @@ public final class PlaybackRequest {
     public final String profileId;
     /** Random, in-process correlation key; it is not a playback URL or provider credential. */
     public final String observerKey;
+    /** Trailer requests are transient and must never enter title progress/history paths. */
+    public final boolean ephemeral;
     public final MediaMetadata media;
     public final EpisodeMetadata episode;
     /** Immutable snapshot replaced as a progressive provider publishes additional candidates. */
@@ -99,8 +107,18 @@ public final class PlaybackRequest {
     public PlaybackRequest(String profileId, String observerKey, MediaMetadata media,
             EpisodeMetadata episode, List<Source> sources, String defaultSourceId,
             List<SkipSegment> skipSegments, List<QueueItem> queue, long initialPositionMs) {
+        this(profileId, observerKey, media, episode, sources, defaultSourceId, skipSegments,
+                queue, initialPositionMs, false);
+    }
+
+    private PlaybackRequest(String profileId, String observerKey, MediaMetadata media,
+            EpisodeMetadata episode, List<Source> sources, String defaultSourceId,
+            List<SkipSegment> skipSegments, List<QueueItem> queue, long initialPositionMs,
+            boolean ephemeral) {
         this.profileId = identity(profileId, "profileId", 160);
-        this.observerKey = observerKey == null || observerKey.isEmpty() ? "" : identity(observerKey, "observerKey", 80);
+        this.ephemeral = ephemeral;
+        this.observerKey = ephemeral || observerKey == null || observerKey.isEmpty()
+                ? "" : identity(observerKey, "observerKey", 80);
         if (media == null) throw new IllegalArgumentException("Media metadata is required.");
         this.media = media;
         this.episode = episode == null ? EpisodeMetadata.EMPTY : episode;
@@ -113,7 +131,7 @@ public final class PlaybackRequest {
         this.defaultSourceId = selectedId;
         this.initialPositionMs = Math.max(0L, initialPositionMs);
         this.skipSegments = immutableList(skipSegments, 200, "skipSegments");
-        this.queue = immutableList(queue, MAX_QUEUE_ITEMS, "queue");
+        this.queue = immutableQueue(queue, this.media);
         requireUniqueIds(this.sources, this.skipSegments, this.queue);
     }
 
@@ -131,7 +149,7 @@ public final class PlaybackRequest {
     /** Returns a copy tied to an observer previously registered in this app process. */
     public PlaybackRequest withObserverKey(String key) {
         return new PlaybackRequest(profileId, key, media, episode, sources, defaultSourceId,
-                skipSegments, queue, initialPositionMs);
+                skipSegments, queue, initialPositionMs, ephemeral);
     }
 
     /** Remember the hook coordinator and prepare only the initially selected source. */
@@ -169,12 +187,35 @@ public final class PlaybackRequest {
     public static PlaybackRequest fromProviderLinkResult(String profileId, MediaMetadata media,
             EpisodeMetadata episode, ProviderLinkResult result, String providerName,
             long initialPositionMs) {
+        return fromProviderLinkResult(profileId, "", media, episode, result, providerName,
+                initialPositionMs, Collections.emptyList());
+    }
+
+    /** Builds a provider request while retaining a bounded lazy episode queue. */
+    public static PlaybackRequest fromProviderLinkResult(String profileId, String observerKey,
+            MediaMetadata media, EpisodeMetadata episode, ProviderLinkResult result,
+            String providerName, long initialPositionMs, List<QueueItem> queue) {
         if (result == null) throw new IllegalArgumentException("Provider links are required.");
         List<Subtitle> providerSubtitles = normalizeProviderSubtitles(result.subtitles);
         ArrayList<Source> sources = providerSources(result, providerName, providerSubtitles);
         if (sources.isEmpty()) throw new IllegalArgumentException("No Orbit-compatible provider links were returned.");
-        return new PlaybackRequest(profileId, media, episode, sources, sources.get(0).id,
-                Collections.emptyList(), Collections.emptyList(), initialPositionMs);
+        return new PlaybackRequest(profileId, observerKey, media, episode, sources,
+                sources.get(0).id, Collections.emptyList(), queue, initialPositionMs);
+    }
+
+    /** Builds a trailer-only request which cannot be correlated with title progress observers. */
+    public static PlaybackRequest fromProviderTrailerResult(String profileId,
+            MediaMetadata media, ProviderTrailerResult result, String providerName) {
+        if (result == null || !result.available || result.links.isEmpty()) {
+            throw new IllegalArgumentException("Provider trailer links are required.");
+        }
+        ProviderLinkResult links = new ProviderLinkResult(true, result.links,
+                Collections.emptyList(), "");
+        ArrayList<Source> sources = providerSources(links, providerName,
+                Collections.emptyList());
+        if (sources.isEmpty()) throw new IllegalArgumentException("No playable trailer links were returned.");
+        return new PlaybackRequest(profileId, "", media, EpisodeMetadata.EMPTY, sources,
+                sources.get(0).id, Collections.emptyList(), Collections.emptyList(), 0L, true);
     }
 
     /** Merges one full provider callback snapshot while preserving published Source identities. */
@@ -330,11 +371,15 @@ public final class PlaybackRequest {
         Map<String, String> sourceHeaders = providerHeaders(candidate.headers, candidate.referer);
         List<Subtitle> subtitles = providerSubtitles(providerSubtitles);
         List<AudioTrack> audioTracks = providerAudioTracks(candidate.audioTracks);
-        String label = providerSourceLabel(providerName, candidate.name, candidate.source,
-                candidate.quality, format);
+        ProviderLinkLabelFormatter.DisplayParts parts =
+                ProviderLinkLabelFormatter.format(candidate, providerName, format);
         try {
-            return new Source("provider-source-" + index, label, uri.toASCIIString(), mimeType,
+            Source source = new Source("provider-source-" + index, parts.mainLabel,
+                    uri.toASCIIString(), mimeType,
                     sourceHeaders, subtitles, audioTracks, candidate.cs3PlaybackHooks);
+            source.setProviderLinkMetadata(candidate.name, candidate.source, candidate.quality,
+                    format, providerName);
+            return source;
         } catch (RuntimeException ignored) {
             return null;
         }
@@ -571,6 +616,7 @@ public final class PlaybackRequest {
             root.put("schemaVersion", SCHEMA_VERSION);
             root.put("profileId", profileId);
             root.put("observerKey", observerKey);
+            root.put("ephemeral", ephemeral);
             root.put("media", media.toJson());
             root.put("episode", episode.toJson());
             root.put("sources", sourcesToJson(sources));
@@ -580,7 +626,7 @@ public final class PlaybackRequest {
             for (SkipSegment segment : skipSegments) skips.put(segment.toJson());
             root.put("skipSegments", skips);
             JSONArray next = new JSONArray();
-            for (QueueItem item : queue) next.put(item.toJson());
+            for (QueueItem item : queue) next.put(item.toJson(media));
             root.put("queue", next);
             String json = root.toString();
             if (json.length() > MAX_JSON_CHARS) throw new IllegalArgumentException("Playback request is too large.");
@@ -596,6 +642,7 @@ public final class PlaybackRequest {
         if (root.optInt("schemaVersion", -1) != SCHEMA_VERSION) {
             throw new IllegalArgumentException("Unsupported playback request version.");
         }
+        MediaMetadata media = MediaMetadata.fromJson(root.getJSONObject("media"));
         List<Source> sources = parseSources(root.optJSONArray("sources"));
         List<SkipSegment> skips = new ArrayList<>();
         JSONArray skipArray = root.optJSONArray("skipSegments");
@@ -607,22 +654,42 @@ public final class PlaybackRequest {
         JSONArray queueArray = root.optJSONArray("queue");
         if (queueArray != null) {
             if (queueArray.length() > MAX_QUEUE_ITEMS) throw new IllegalArgumentException("Queue is too large.");
-            for (int i = 0; i < queueArray.length(); i++) queue.add(QueueItem.fromJson(queueArray.getJSONObject(i)));
+            for (int i = 0; i < queueArray.length(); i++) {
+                queue.add(QueueItem.fromJson(queueArray.getJSONObject(i), media));
+            }
         }
         return new PlaybackRequest(root.getString("profileId"), root.optString("observerKey", ""),
-                MediaMetadata.fromJson(root.getJSONObject("media")),
+                media,
                 EpisodeMetadata.fromJson(root.optJSONObject("episode")), sources,
                 root.getString("defaultSourceId"), skips, queue,
-                Math.max(0L, root.optLong("initialPositionMs", 0L)));
+                Math.max(0L, root.optLong("initialPositionMs", 0L)),
+                root.optBoolean("ephemeral", false));
     }
 
     public PlaybackRequest startNext(QueueItem item) {
         if (item == null || queue.isEmpty() || !queue.get(0).id.equals(item.id)) {
             throw new IllegalArgumentException("The next episode is not at the head of the queue.");
         }
+        if (item.isLazy()) {
+            throw new IllegalArgumentException("The next episode's links have not been resolved.");
+        }
         List<QueueItem> remaining = new ArrayList<>(queue.subList(1, queue.size()));
         return new PlaybackRequest(profileId, observerKey, item.media, item.episode, item.sources,
                 item.defaultSourceId, item.skipSegments, remaining);
+    }
+
+    /** Resolves one lazy queue descriptor and carries the remaining queue into the next item. */
+    public PlaybackRequest startNext(QueueItem item, ProviderLinkResult result,
+            String providerName, ProviderOperationCoordinator coordinator) {
+        if (item == null || queue.isEmpty() || !queue.get(0).id.equals(item.id)) {
+            throw new IllegalArgumentException("The next episode is not at the head of the queue.");
+        }
+        if (!item.isLazy()) return startNext(item);
+        List<QueueItem> remaining = new ArrayList<>(queue.subList(1, queue.size()));
+        PlaybackRequest next = fromProviderLinkResult(profileId, observerKey, item.media,
+                item.episode, result, providerName, 0L, remaining);
+        if (coordinator != null) next.activateProviderHooks(coordinator);
+        return next;
     }
 
     private static JSONArray sourcesToJson(List<Source> sources) throws JSONException {
@@ -673,6 +740,19 @@ public final class PlaybackRequest {
         return Collections.unmodifiableList(copy);
     }
 
+    private static List<QueueItem> immutableQueue(List<QueueItem> input,
+            MediaMetadata sharedMedia) {
+        List<QueueItem> copy = immutableList(input, MAX_QUEUE_ITEMS, "queue");
+        long serializedBytes = 0L;
+        for (QueueItem item : copy) {
+            serializedBytes += item.serializedSizeBytes(sharedMedia);
+            if (serializedBytes > MAX_QUEUE_SERIALIZED_BYTES) {
+                throw new IllegalArgumentException("Episode queue metadata is too large.");
+            }
+        }
+        return copy;
+    }
+
     private static List<Source> immutableSources(List<Source> input) {
         if (input == null) return Collections.emptyList();
         int count = input.size();
@@ -682,9 +762,11 @@ public final class PlaybackRequest {
         for (int index = 0; index < count; index++) {
             Source source = input.get(index);
             if (source == null) throw new IllegalArgumentException("sources contains an empty entry.");
-            copy.add(new Source(source.id, source.label, source.uri, source.mimeType,
-                    source.headers, source.subtitles, source.audioTracks, source.cs3PlaybackHooks));
-            copy.get(copy.size() - 1).unsupportedSubtitleCount = source.unsupportedSubtitleCount;
+            Source retained = new Source(source.id, source.label, source.uri, source.mimeType,
+                    source.headers, source.subtitles, source.audioTracks, source.cs3PlaybackHooks);
+            retained.unsupportedSubtitleCount = source.unsupportedSubtitleCount;
+            retained.copyProviderLinkMetadata(source);
+            copy.add(retained);
         }
         return Collections.unmodifiableList(copy);
     }
@@ -748,6 +830,13 @@ public final class PlaybackRequest {
             addMetadataTextBudget(total, subtitle.uri);
             addMetadataTextBudget(total, subtitle.mimeType);
             addHeaderMetadataBudget(total, subtitle.headers);
+        }
+        if (source.providerLinkMetadataAvailable) {
+            addMetadataBudget(total, 8L);
+            addMetadataTextBudget(total, source.providerLinkName);
+            addMetadataTextBudget(total, source.providerLinkSource);
+            addMetadataTextBudget(total, source.providerLinkFormat);
+            addMetadataTextBudget(total, source.providerAttribution);
         }
         for (AudioTrack track : source.audioTracks) {
             if (track == null || countedAudioTracks.put(track, Boolean.TRUE) != null) continue;
@@ -887,7 +976,9 @@ public final class PlaybackRequest {
 
     public static final class MediaMetadata {
         public final String stableId, providerId, title, mediaType, year, summary, posterUri,
-                creator, resumeArtworkRef;
+                creator, resumeArtworkRef, imdbId;
+        /** Positive MyAnimeList ID when supplied; zero means this title has no MAL identity. */
+        public final int malId;
         public MediaMetadata(String stableId, String providerId, String title, String mediaType,
                 String year, String summary, String posterUri) {
             this(stableId, providerId, title, mediaType, year, summary, posterUri, "", "");
@@ -899,6 +990,18 @@ public final class PlaybackRequest {
         public MediaMetadata(String stableId, String providerId, String title, String mediaType,
                 String year, String summary, String posterUri, String creator,
                 String resumeArtworkRef) {
+            this(stableId, providerId, title, mediaType, year, summary, posterUri, creator,
+                    resumeArtworkRef, "");
+        }
+        public MediaMetadata(String stableId, String providerId, String title, String mediaType,
+                String year, String summary, String posterUri, String creator,
+                String resumeArtworkRef, String imdbId) {
+            this(stableId, providerId, title, mediaType, year, summary, posterUri, creator,
+                    resumeArtworkRef, imdbId, 0);
+        }
+        public MediaMetadata(String stableId, String providerId, String title, String mediaType,
+                String year, String summary, String posterUri, String creator,
+                String resumeArtworkRef, String imdbId, int malId) {
             this.stableId = identity(stableId, "stableId", 256);
             this.providerId = optional(providerId, "providerId", 256);
             this.title = required(title, "title", 512);
@@ -912,18 +1015,36 @@ public final class PlaybackRequest {
                 throw new IllegalArgumentException("Resume artwork must use a retained local reference.");
             }
             this.resumeArtworkRef = retainedArtwork;
+            String retainedImdbId = optional(imdbId, "IMDb ID", 16);
+            this.imdbId = retainedImdbId.matches("tt[0-9]{7,8}") ? retainedImdbId : "";
+            if (malId < 0) throw new IllegalArgumentException("MAL ID must be a positive integer.");
+            this.malId = malId;
         }
         JSONObject toJson() throws JSONException {
             JSONObject o = new JSONObject(); o.put("stableId", stableId); o.put("providerId", providerId);
             o.put("title", title); o.put("mediaType", mediaType); o.put("year", year);
             o.put("summary", summary); o.put("posterUri", posterUri); o.put("creator", creator);
-            o.put("resumeArtworkRef", resumeArtworkRef); return o;
+            o.put("resumeArtworkRef", resumeArtworkRef); o.put("imdbId", imdbId);
+            o.put("malId", malId); return o;
         }
         static MediaMetadata fromJson(JSONObject o) throws JSONException {
             return new MediaMetadata(o.getString("stableId"), o.optString("providerId", ""),
                     o.getString("title"), o.getString("mediaType"), o.optString("year", ""),
                     o.optString("summary", ""), o.optString("posterUri", ""),
-                    o.optString("creator", ""), o.optString("resumeArtworkRef", ""));
+                    o.optString("creator", ""), o.optString("resumeArtworkRef", ""),
+                    o.optString("imdbId", ""), optionalMalId(o));
+        }
+
+        private static int optionalMalId(JSONObject o) throws JSONException {
+            Object value = o.opt("malId");
+            if (value == null || value == JSONObject.NULL) return 0;
+            if (!(value instanceof Number)) throw new IllegalArgumentException("Invalid MAL ID.");
+            double number = ((Number) value).doubleValue();
+            if (Double.isNaN(number) || Double.isInfinite(number) || number < 0d
+                    || number > Integer.MAX_VALUE || number != Math.rint(number)) {
+                throw new IllegalArgumentException("Invalid MAL ID.");
+            }
+            return (int) number;
         }
     }
 
@@ -1047,6 +1168,13 @@ public final class PlaybackRequest {
     public static final class Source implements HasId {
         public final String id, uri, mimeType;
         public volatile String label;
+        /** Original provider-declared fields retained across in-process Source copies. */
+        public volatile boolean providerLinkMetadataAvailable;
+        public volatile String providerLinkName = "";
+        public volatile String providerLinkSource = "";
+        public volatile int providerLinkQuality;
+        public volatile String providerLinkFormat = "";
+        public volatile String providerAttribution = "";
         /** Unsupported provider subtitle candidates for a visible player diagnostic. */
         public volatile int unsupportedSubtitleCount;
         public final Map<String, String> headers;
@@ -1077,9 +1205,33 @@ public final class PlaybackRequest {
             ensureUnique(this.audioTracks, "audio track id");
         }
         @Override public String id() { return id; }
+        public synchronized void setProviderLinkMetadata(String linkName, String source,
+                int quality, String format, String providerName) {
+            providerLinkName = optional(linkName, "provider link name", 512);
+            providerLinkSource = optional(source, "provider link source", 512);
+            providerLinkQuality = quality;
+            providerLinkFormat = optional(format, "provider link format", 255);
+            providerAttribution = optional(providerName, "provider attribution", 512);
+            providerLinkMetadataAvailable = true;
+            label = ProviderLinkLabelFormatter.format(providerLinkName, providerLinkSource,
+                    providerLinkQuality, providerLinkFormat, providerAttribution).mainLabel;
+        }
+        public ProviderLinkLabelFormatter.DisplayParts providerLinkDisplayParts() {
+            if (!providerLinkMetadataAvailable) return null;
+            return ProviderLinkLabelFormatter.format(providerLinkName, providerLinkSource,
+                    providerLinkQuality, providerLinkFormat, providerAttribution);
+        }
+        private void copyProviderLinkMetadata(Source source) {
+            if (source != null && source.providerLinkMetadataAvailable) {
+                setProviderLinkMetadata(source.providerLinkName, source.providerLinkSource,
+                        source.providerLinkQuality, source.providerLinkFormat,
+                        source.providerAttribution);
+            }
+        }
         private synchronized void mergeProviderMetadata(Source incoming) {
             if (incoming == null) return;
             if (incoming.label != null && !incoming.label.isEmpty()) label = incoming.label;
+            if (incoming.providerLinkMetadataAvailable) copyProviderLinkMetadata(incoming);
             unsupportedSubtitleCount = Math.max(unsupportedSubtitleCount,
                     incoming.unsupportedSubtitleCount);
             mergeProviderSubtitles(incoming.subtitles);
@@ -1113,6 +1265,14 @@ public final class PlaybackRequest {
         JSONObject toJson() throws JSONException {
             JSONObject o = new JSONObject(); o.put("id", id); o.put("label", label);
             o.put("uri", uri); o.put("mimeType", mimeType);
+            o.put("providerLinkMetadataAvailable", providerLinkMetadataAvailable);
+            if (providerLinkMetadataAvailable) {
+                o.put("providerLinkName", providerLinkName);
+                o.put("providerLinkSource", providerLinkSource);
+                o.put("providerLinkQuality", providerLinkQuality);
+                o.put("providerLinkFormat", providerLinkFormat);
+                o.put("providerAttribution", providerAttribution);
+            }
             JSONObject h = new JSONObject(); for (Map.Entry<String, String> entry : headers.entrySet()) h.put(entry.getKey(), entry.getValue());
             o.put("headers", h); JSONArray caps = new JSONArray();
             for (Subtitle subtitle : subtitles) caps.put(subtitle.toJson()); o.put("subtitles", caps);
@@ -1144,6 +1304,13 @@ public final class PlaybackRequest {
             }
             Source source = new Source(o.getString("id"), o.getString("label"), o.getString("uri"),
                     o.optString("mimeType", ""), headers, subtitles, audioTracks);
+            if (o.optBoolean("providerLinkMetadataAvailable", false)) {
+                source.setProviderLinkMetadata(o.optString("providerLinkName", ""),
+                        o.optString("providerLinkSource", ""),
+                        o.optInt("providerLinkQuality", 0),
+                        o.optString("providerLinkFormat", ""),
+                        o.optString("providerAttribution", ""));
+            }
             source.unsupportedSubtitleCount = Math.max(0, Math.min(MAX_REJECTED_PROVIDER_SUBTITLES,
                     o.optInt("unsupportedSubtitleCount", 0)));
             return source;
@@ -1178,6 +1345,9 @@ public final class PlaybackRequest {
 
     public static final class QueueItem implements HasId {
         public final String id;
+        /** Provider and opaque episode payload used only while resolving a lazy descriptor. */
+        public final String providerId;
+        public final String providerData;
         public final MediaMetadata media;
         public final EpisodeMetadata episode;
         public final List<Source> sources;
@@ -1185,32 +1355,79 @@ public final class PlaybackRequest {
         public final List<SkipSegment> skipSegments;
         public QueueItem(String id, MediaMetadata media, EpisodeMetadata episode, List<Source> sources,
                 String defaultSourceId, List<SkipSegment> skipSegments) {
+            this(id, media, episode, sources, defaultSourceId, skipSegments, "", "");
+        }
+        /** Creates an unresolved provider episode; stream links are fetched only when needed. */
+        public QueueItem(String id, String providerId, String providerData, MediaMetadata media,
+                EpisodeMetadata episode, List<SkipSegment> skipSegments) {
+            this(id, media, episode, Collections.emptyList(), "", skipSegments,
+                    providerId, providerData);
+        }
+        private QueueItem(String id, MediaMetadata media, EpisodeMetadata episode,
+                List<Source> sources, String defaultSourceId, List<SkipSegment> skipSegments,
+                String providerId, String providerData) {
             this.id = identity(id, "queue item id", 160);
             if (media == null) throw new IllegalArgumentException("Media metadata is required.");
             this.media = media; this.episode = episode == null ? EpisodeMetadata.EMPTY : episode;
             this.sources = immutableSources(sources);
-            if (this.sources.isEmpty()) throw new IllegalArgumentException("A queued episode needs a source.");
-            this.defaultSourceId = identity(defaultSourceId, "defaultSourceId", 160);
-            if (!containsSource(this.sources, this.defaultSourceId)) throw new IllegalArgumentException("Invalid default source.");
+            this.providerId = optional(providerId, "providerId", 256);
+            String opaqueData = providerData == null ? "" : providerData;
+            if (opaqueData.length() > MAX_QUEUE_PROVIDER_DATA_CHARS) {
+                throw new IllegalArgumentException("Queued provider episode data is too large.");
+            }
+            this.providerData = opaqueData;
+            if (this.sources.isEmpty()) {
+                if (this.providerId.isEmpty() || this.providerData.trim().isEmpty()) {
+                    throw new IllegalArgumentException("A lazy episode needs provider and episode data.");
+                }
+                this.defaultSourceId = "";
+            } else {
+                if (!this.providerId.isEmpty() || !this.providerData.isEmpty()) {
+                    throw new IllegalArgumentException("A resolved episode cannot retain provider payload data.");
+                }
+                this.defaultSourceId = identity(defaultSourceId, "defaultSourceId", 160);
+                if (!containsSource(this.sources, this.defaultSourceId)) {
+                    throw new IllegalArgumentException("Invalid default source.");
+                }
+            }
             this.skipSegments = immutableList(skipSegments, 200, "skipSegments");
             ensureUnique(this.sources, "source id"); ensureUnique(this.skipSegments, "skip segment id");
         }
+        public boolean isLazy() { return sources.isEmpty(); }
         @Override public String id() { return id; }
-        JSONObject toJson() throws JSONException {
-            JSONObject o = new JSONObject(); o.put("id", id); o.put("media", media.toJson());
+        public int serializedSizeBytes(MediaMetadata sharedMedia) {
+            try {
+                return toJson(sharedMedia).toString().getBytes(StandardCharsets.UTF_8).length;
+            } catch (JSONException impossible) {
+                throw new IllegalStateException("Episode queue metadata could not be encoded.");
+            }
+        }
+        JSONObject toJson(MediaMetadata sharedMedia) throws JSONException {
+            JSONObject o = new JSONObject(); o.put("id", id);
+            if (media == sharedMedia) o.put("sharedMedia", true);
+            else o.put("media", media.toJson());
             o.put("episode", episode.toJson()); o.put("sources", sourcesToJson(sources));
-            o.put("defaultSourceId", defaultSourceId); JSONArray skips = new JSONArray();
+            o.put("defaultSourceId", defaultSourceId); o.put("providerId", providerId);
+            o.put("providerData", providerData); JSONArray skips = new JSONArray();
             for (SkipSegment segment : skipSegments) skips.put(segment.toJson()); o.put("skipSegments", skips); return o;
         }
-        static QueueItem fromJson(JSONObject o) throws JSONException {
-            List<Source> sources = parseSources(o.optJSONArray("sources"));
+        static QueueItem fromJson(JSONObject o, MediaMetadata sharedMedia) throws JSONException {
+            JSONArray sourceArray = o.optJSONArray("sources");
+            List<Source> sources = sourceArray == null || sourceArray.length() == 0
+                    ? Collections.emptyList() : parseSources(sourceArray);
             List<SkipSegment> skips = new ArrayList<>(); JSONArray a = o.optJSONArray("skipSegments");
             if (a != null) {
                 if (a.length() > 200) throw new IllegalArgumentException("Too many skip segments.");
                 for (int i = 0; i < a.length(); i++) skips.add(SkipSegment.fromJson(a.getJSONObject(i)));
             }
-            return new QueueItem(o.getString("id"), MediaMetadata.fromJson(o.getJSONObject("media")),
-                    EpisodeMetadata.fromJson(o.optJSONObject("episode")), sources,
+            MediaMetadata itemMedia = o.optBoolean("sharedMedia", false)
+                    ? sharedMedia : MediaMetadata.fromJson(o.getJSONObject("media"));
+            EpisodeMetadata episode = EpisodeMetadata.fromJson(o.optJSONObject("episode"));
+            if (sources.isEmpty()) {
+                return new QueueItem(o.getString("id"), o.optString("providerId", ""),
+                        o.optString("providerData", ""), itemMedia, episode, skips);
+            }
+            return new QueueItem(o.getString("id"), itemMedia, episode, sources,
                     o.getString("defaultSourceId"), skips);
         }
     }

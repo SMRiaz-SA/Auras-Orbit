@@ -55,6 +55,10 @@ public final class CloudStreamExtensionManager {
 
     private static final Object PROCESS_STORAGE_LOCK = new Object();
     private static final Set<String> ACTIVE_STAGING_PATHS = new HashSet<>();
+    /** Package replacements stay journaled until the host has validated plugin activation. */
+    private static final Set<String> ACTIVE_RUNTIME_VALIDATION_PLUGIN_IDS = new HashSet<>();
+    /** A failed journal-finalization write blocks package changes until process-start recovery. */
+    private static final PackageStorageGate PROCESS_PACKAGE_STORAGE_GATE = new PackageStorageGate();
     private final Context appContext;
     private final SharedPreferences preferences;
     private final Object lock = PROCESS_STORAGE_LOCK;
@@ -62,11 +66,17 @@ public final class CloudStreamExtensionManager {
     private final File repositoryCacheDir;
     private final File pluginDir;
     private final ProfileGrantRecoveryJournal profileGrantJournal;
+    private volatile InstalledPluginIdIndex installedPluginIdIndex;
     private volatile boolean storageRecoveryReady;
 
     public interface PackageInstallListener {
         void onDownloadStarted();
         void onCommitStarted();
+    }
+
+    @FunctionalInterface
+    public interface LocalPluginArchiveSource {
+        InputStream open(android.os.CancellationSignal cancellationSignal) throws IOException;
     }
 
     interface ProfileGrantRecoveryJournal {
@@ -78,16 +88,86 @@ public final class CloudStreamExtensionManager {
 
     enum ProfileGrantUpdateOutcome { COMMITTED, ROLLED_BACK, PREPARE_FAILED, RECOVERY_REQUIRED }
 
-    private static final class ActivePackageDownload {
+    static final class ActivePackageDownload {
         final String operationId;
         final File stagingFile;
+        final Thread workerThread;
+        final android.os.CancellationSignal providerCancellationSignal;
+        final Runnable cancelProvider;
         HttpURLConnection connection;
+        private InputStream inputStream;
         boolean cancellationRequested;
         boolean commitStarted;
 
         ActivePackageDownload(String operationId, File stagingFile) {
+            this(operationId, stagingFile, null);
+        }
+
+        ActivePackageDownload(String operationId, File stagingFile,
+                android.os.CancellationSignal providerCancellationSignal) {
+            this(operationId, stagingFile, providerCancellationSignal,
+                    providerCancellationSignal == null ? null : providerCancellationSignal::cancel);
+        }
+
+        ActivePackageDownload(String operationId, File stagingFile,
+                android.os.CancellationSignal providerCancellationSignal, Runnable cancelProvider) {
             this.operationId = operationId;
             this.stagingFile = stagingFile;
+            this.workerThread = Thread.currentThread();
+            this.providerCancellationSignal = providerCancellationSignal;
+            this.cancelProvider = cancelProvider;
+        }
+
+        synchronized void attachInputStream(InputStream input) {
+            if (input == null) throw new IllegalArgumentException("An active package stream is required.");
+            if (cancellationRequested) {
+                throw new CancellationException("Plugin import canceled before package commit.");
+            }
+            inputStream = input;
+        }
+
+        synchronized void clearInputStream(InputStream input) {
+            if (inputStream == input) inputStream = null;
+        }
+
+        synchronized boolean isCancellationRequested() {
+            return cancellationRequested;
+        }
+
+        synchronized CancelResources requestCancellation() {
+            if (commitStarted || cancellationRequested) return null;
+            cancellationRequested = true;
+            return new CancelResources(connection, inputStream, cancelProvider, workerThread,
+                    cancelProvider != null || providerCancellationSignal != null);
+        }
+    }
+
+    static final class CancelResources {
+        private final HttpURLConnection connection;
+        private final InputStream inputStream;
+        private final Runnable cancelProvider;
+        private final Thread workerThread;
+        private final boolean interruptWorker;
+
+        CancelResources(HttpURLConnection connection, InputStream inputStream,
+                Runnable cancelProvider, Thread workerThread,
+                boolean interruptWorker) {
+            this.connection = connection;
+            this.inputStream = inputStream;
+            this.cancelProvider = cancelProvider;
+            this.workerThread = workerThread;
+            this.interruptWorker = interruptWorker;
+        }
+
+        void cancelAndClose() {
+            if (cancelProvider != null) cancelProvider.run();
+            if (connection != null) connection.disconnect();
+            if (inputStream != null) {
+                try { inputStream.close(); } catch (IOException ignored) { }
+            }
+            if (interruptWorker && workerThread != null && workerThread != Thread.currentThread()) {
+                workerThread.interrupt();
+            }
         }
     }
 
@@ -372,12 +452,13 @@ public final class CloudStreamExtensionManager {
     }
 
     private List<InstalledPlugin> getInstalledPlugins(boolean preserveStoredOrder) {
+        return getInstalledPlugins(preferences.getString(INSTALLED_KEY, "[]"), preserveStoredOrder);
+    }
+
+    private List<InstalledPlugin> getInstalledPlugins(String installedJson, boolean preserveStoredOrder) {
         JSONArray encoded;
-        try {
-            encoded = new JSONArray(preferences.getString(INSTALLED_KEY, "[]"));
-        } catch (JSONException ignored) {
-            return Collections.emptyList();
-        }
+        try { encoded = new JSONArray(installedJson); }
+        catch (JSONException ignored) { return Collections.emptyList(); }
         ArrayList<InstalledPlugin> result = new ArrayList<>();
         for (int index = 0; index < encoded.length(); index++) {
             JSONObject item = encoded.optJSONObject(index);
@@ -437,8 +518,7 @@ public final class CloudStreamExtensionManager {
             activeDownload = new ActivePackageDownload(key, temporary);
             activePackageDownloads.put(key, activeDownload);
         }
-        boolean transactionRecorded = false;
-        boolean uncertainMetadataCommit = false;
+        PackageCommitState commitState = new PackageCommitState();
         try {
             notifyPackageDownloadStarted(phaseListener);
             DownloadResult download = downloadToStaging(downloadUrl, temporary, plugin.expectedSize, activeDownload);
@@ -448,83 +528,10 @@ public final class CloudStreamExtensionManager {
             }
             PluginManifest manifest = validatePluginArchive(temporary);
             beginPackageCommit(activeDownload, phaseListener);
-            InstalledPlugin installed = new InstalledPlugin(
-                    plugin.id, plugin.repositoryUrl, plugin.name, plugin.internalName,
-                    plugin.url, plugin.version, download.sha256, plugin.expectedSha256 != null, manifest.pluginClassName,
-                    manifest.requiresResources, destination.getAbsolutePath(), null, System.currentTimeMillis());
-            // Run plugin cleanup outside the storage lock: beforeUnload is plugin code
-            // and must not be able to hold Orbit's package-transaction monitor.
-            if (!deactivatePluginBeforeArtifactChange(plugin.id)) {
-                throw new IOException("Orbit could not finish unregistering this plugin. Package replacement is blocked until cleanup succeeds.");
-            }
-            synchronized (lock) {
-                if (!ensurePackageStorageReadyLocked()) {
-                    throw new IOException("A previous plugin package transaction could not be recovered. Install, update, and uninstall are blocked. Restart Orbit to recover before retrying.");
-                }
-                if (!isRepositoryRegisteredLocked(repositoryUrl)) {
-                    throw new IOException("This plugin's repository was removed before the package could be committed.");
-                }
-                File backup = new File(pluginDir, destination.getName() + ".txn-previous");
-                if (backup.exists()) throw new IOException("A previous plugin package backup still needs recovery.");
-                if (destination.exists() && !destination.isFile()) {
-                    throw new IOException("Orbit's plugin destination is not a regular file.");
-                }
-                String previousInstalledJson = preferences.getString(INSTALLED_KEY, "[]");
-                try { new JSONArray(previousInstalledJson); }
-                catch (JSONException error) { throw new IOException("Saved plugin metadata is invalid; replacement is blocked.", error); }
-                boolean previousFileExisted = destination.isFile();
-                String previousSha256 = previousFileExisted ? hashFileQuietly(destination) : "";
-                if (previousFileExisted && previousSha256.isEmpty()) {
-                    throw new IOException("Orbit could not verify the currently installed package before replacement.");
-                }
-                JSONObject transaction = new JSONObject();
-                try {
-                    transaction.put("pluginId", plugin.id);
-                    transaction.put("destinationName", destination.getName());
-                    transaction.put("stagingName", temporary.getName());
-                    transaction.put("backupName", backup.getName());
-                    transaction.put("newSha256", installed.sha256);
-                    transaction.put("newVersion", installed.version);
-                    transaction.put("newInstalledAt", installed.installedAt);
-                    transaction.put("previousFileExisted", previousFileExisted);
-                    transaction.put("previousSha256", previousSha256);
-                    transaction.put("previousInstalledJson", previousInstalledJson);
-                } catch (JSONException error) {
-                    throw new IOException("Could not describe the package install transaction.", error);
-                }
-                if (!preferences.edit().putString(INSTALL_TRANSACTION_KEY, transaction.toString()).commit()) {
-                    storageRecoveryReady = false;
-                    throw new IOException("Orbit could not confirm the plugin install recovery record. Restart Orbit to recover before activation or another package change.");
-                }
-                transactionRecorded = true;
-
-                if (previousFileExisted && !destination.renameTo(backup)) {
-                    throw new IOException("Orbit could not preserve the currently installed package.");
-                }
-                if (!temporary.renameTo(destination)) {
-                    throw new IOException("Orbit could not place the validated plugin package.");
-                }
-
-                String updatedInstalledJson = withInstalledPlugin(previousInstalledJson, installed);
-                if (!preferences.edit().putString(INSTALLED_KEY, updatedInstalledJson).commit()) {
-                    // Keep the journal and both package versions. Startup recovery will decide from
-                    // the persisted installed metadata whether the old or new version won commit.
-                    uncertainMetadataCommit = true;
-                    storageRecoveryReady = false;
-                    throw new IOException("Orbit could not confirm the installed-plugin metadata commit. Restart Orbit to recover the package transaction.");
-                }
-
-                if (!finishInstallTransaction(transaction, temporary, backup)) {
-                    storageRecoveryReady = recoverPackageStorageLocked();
-                    if (!storageRecoveryReady) {
-                        throw new IOException("Orbit installed the package metadata but could not finish package transaction cleanup. Restart Orbit to recover before activation or another package change.");
-                    }
-                }
-                storageRecoveryReady = true;
-                return installed;
-            }
+            return commitStagedPlugin(plugin, manifest, download, temporary, destination,
+                    repositoryUrl, commitState);
         } catch (IOException error) {
-            if (transactionRecorded && !uncertainMetadataCommit) {
+            if (commitState.transactionRecorded && !commitState.uncertainMetadataCommit) {
                 synchronized (lock) {
                     // Recovery is safe here only when it can restore a coherent state. If it
                     // cannot, the journal and any needed files are deliberately left in place.
@@ -539,7 +546,7 @@ public final class CloudStreamExtensionManager {
         } finally {
             IOException stagingCleanupError = null;
             synchronized (lock) {
-                if (temporary.exists() && (!transactionRecorded || !preferences.contains(INSTALL_TRANSACTION_KEY))) {
+                if (temporary.exists() && (!commitState.transactionRecorded || !preferences.contains(INSTALL_TRANSACTION_KEY))) {
                     if (!temporary.delete() && temporary.exists()) {
                         storageRecoveryReady = false;
                         stagingCleanupError = new IOException(
@@ -553,17 +560,379 @@ public final class CloudStreamExtensionManager {
         }
     }
 
+    /**
+     * Replaces one already-installed package from a user-selected archive. The archive is treated
+     * as untrusted input: its canonical repository/package identity and class must match the
+     * installed record. Higher versions are accepted; a same-version repair is allowed only after
+     * a recorded activation failure and only when the package bytes differ.
+     */
+    public InstalledPlugin importLocalPluginUpdate(InstalledPlugin target, LocalPluginArchiveSource source,
+            String operationId, PackageInstallListener phaseListener) throws IOException {
+        if (target == null || source == null) throw new IOException("Choose a CS3 package for an installed plugin.");
+        if (!isStorageRecoveryReady()) {
+            throw new IOException("A previous plugin package transaction could not be recovered. Restart Orbit before importing a package.");
+        }
+        InstalledPlugin current = getInstalledPlugin(target.id);
+        if (current == null || current.version != target.version || current.sha256 == null
+                || !current.sha256.equals(target.sha256)) {
+            throw new IOException("The installed plugin changed before import began. Reopen Installed plugins and try again.");
+        }
+        String repositoryUrl = canonicalize(current.repositoryUrl);
+        if (!hasCanonicalInstalledIdentity(current.id, repositoryUrl, current.internalName)) {
+            throw new IOException("The installed plugin has no valid canonical repository identity.");
+        }
+        synchronized (lock) {
+            if (!isRepositoryRegisteredLocked(repositoryUrl)) {
+                throw new IOException("Add the plugin's original repository before importing a local update.");
+            }
+        }
+
+        File destination = pluginFile(current.id);
+        File temporary;
+        ActivePackageDownload active;
+        synchronized (lock) {
+            if (operationId != null && activePackageDownloads.containsKey(operationId)) {
+                throw new IOException("This package operation is already active.");
+            }
+            if (!pluginDir.isDirectory() && !pluginDir.mkdirs()) {
+                throw new IOException("Orbit could not create its private plugin folder.");
+            }
+            temporary = File.createTempFile("cs3-", ".staging", pluginDir);
+            ACTIVE_STAGING_PATHS.add(temporary.getAbsolutePath());
+            String key = operationId == null ? temporary.getAbsolutePath() : operationId;
+            active = new ActivePackageDownload(key, temporary, new android.os.CancellationSignal());
+            activePackageDownloads.put(key, active);
+        }
+        PackageCommitState commitState = new PackageCommitState();
+        InputStream packageStream = null;
+        try {
+            notifyPackageDownloadStarted(phaseListener);
+            throwIfPackageDownloadCancelled(active);
+            try {
+                packageStream = source.open(active.providerCancellationSignal);
+            } catch (IOException | RuntimeException error) {
+                if (isPackageDownloadCancellationRequested(active)) {
+                    CancellationException cancelled = new CancellationException(
+                            "Plugin import canceled before package commit.");
+                    cancelled.initCause(error);
+                    throw cancelled;
+                }
+                if (error instanceof IOException) throw (IOException) error;
+                throw (RuntimeException) error;
+            }
+            if (packageStream == null) throw new IOException("Orbit could not read the selected CS3 package.");
+            DownloadResult download = copyToStaging(packageStream, temporary, active);
+            PluginManifest manifest = validatePluginArchive(temporary);
+            boolean higherVersionUpdate = isCompatibleLocalUpdate(manifest.name, manifest.version,
+                    manifest.pluginClassName, current.internalName, current.name,
+                    current.pluginClassName, current.version);
+            boolean failedVersionRepair = isCompatibleLocalRepair(manifest.name, manifest.version,
+                    manifest.pluginClassName, current.internalName, current.name,
+                    current.pluginClassName, current.version, current.activationError,
+                    current.sha256, download.sha256);
+            if (!higherVersionUpdate && !failedVersionRepair) {
+                throw new IOException("This CS3 archive is not a compatible update or a repair for a failed installed package.");
+            }
+            PluginInfo localUpdate = new PluginInfo(current.id, repositoryUrl, current.name,
+                    current.internalName, current.downloadUrl, "Imported from a local CS3 file.",
+                    "", "", null, manifest.version, download.size, 1);
+            beginPackageCommit(active, phaseListener);
+            return commitStagedPlugin(localUpdate, manifest, download, temporary, destination,
+                    repositoryUrl, commitState);
+        } catch (IOException error) {
+            if (commitState.transactionRecorded && !commitState.uncertainMetadataCommit) {
+                synchronized (lock) {
+                    storageRecoveryReady = recoverPackageStorageLocked();
+                    if (!storageRecoveryReady && (error.getMessage() == null
+                            || !error.getMessage().contains("Restart Orbit to recover"))) {
+                        throw new IOException(error.getMessage() + " Restart Orbit to recover before activation or another package change.", error);
+                    }
+                }
+            }
+            throw error;
+        } finally {
+            IOException stagingCleanupError = null;
+            synchronized (lock) {
+                if (temporary.exists() && (!commitState.transactionRecorded || !preferences.contains(INSTALL_TRANSACTION_KEY))) {
+                    if (!temporary.delete() && temporary.exists()) {
+                        storageRecoveryReady = false;
+                        stagingCleanupError = new IOException(
+                                "Orbit could not remove the staged package. Restart Orbit to recover before another package change.");
+                    }
+                }
+                ACTIVE_STAGING_PATHS.remove(temporary.getAbsolutePath());
+                activePackageDownloads.remove(active.operationId);
+            }
+            if (packageStream != null) {
+                try { packageStream.close(); } catch (IOException ignored) { }
+            }
+            if (active.cancellationRequested && active.workerThread == Thread.currentThread()) {
+                Thread.interrupted();
+            }
+            if (stagingCleanupError != null) throw stagingCleanupError;
+        }
+    }
+
+    /** Completes the package journal only after the replacement plugin loaded successfully. */
+    public boolean finalizeRuntimeValidatedPluginReplacement(String pluginId, String newSha256) {
+        synchronized (lock) {
+            JSONObject transaction = getRuntimeValidationTransactionLocked(pluginId, newSha256);
+            if (transaction == null || !isNewInstallMetadataCurrent(transaction)) {
+                PROCESS_PACKAGE_STORAGE_GATE.blockAfterFinalizationFailure(pluginId);
+                storageRecoveryReady = false;
+                return false;
+            }
+            String destinationName = transaction.optString("destinationName", "");
+            String stagingName = transaction.optString("stagingName", "");
+            String backupName = transaction.optString("backupName", "");
+            File staging = new File(pluginDir, stagingName);
+            File backup = new File(pluginDir, backupName);
+            try { transaction.put("awaitingRuntimeValidation", false); }
+            catch (JSONException ignored) {
+                PROCESS_PACKAGE_STORAGE_GATE.blockAfterFinalizationFailure(pluginId);
+                storageRecoveryReady = false;
+                return false;
+            }
+            if (!preferences.edit().putString(INSTALL_TRANSACTION_KEY, transaction.toString()).commit()) {
+                PROCESS_PACKAGE_STORAGE_GATE.blockAfterFinalizationFailure(pluginId);
+                storageRecoveryReady = false;
+                return false;
+            }
+            if (!finishInstallTransaction(transaction, staging, backup)) {
+                PROCESS_PACKAGE_STORAGE_GATE.blockAfterFinalizationFailure(pluginId);
+                storageRecoveryReady = false;
+                return false;
+            }
+            ACTIVE_RUNTIME_VALIDATION_PLUGIN_IDS.remove(pluginId);
+            PROCESS_PACKAGE_STORAGE_GATE.resolve(pluginId);
+            storageRecoveryReady = true;
+            return true;
+        }
+    }
+
+    /** Restores the prior archive and installed metadata after the replacement fails to load. */
+    public boolean rollbackRuntimeValidatedPluginReplacement(String pluginId, String newSha256) {
+        synchronized (lock) {
+            JSONObject transaction = getRuntimeValidationTransactionLocked(pluginId, newSha256);
+            if (transaction == null) return false;
+            String destinationName = transaction.optString("destinationName", "");
+            String stagingName = transaction.optString("stagingName", "");
+            String backupName = transaction.optString("backupName", "");
+            File destination = new File(pluginDir, destinationName);
+            File staging = new File(pluginDir, stagingName);
+            File backup = new File(pluginDir, backupName);
+            ACTIVE_RUNTIME_VALIDATION_PLUGIN_IDS.remove(pluginId);
+            boolean restored = rollbackInstallTransaction(transaction, destination, staging, backup);
+            if (!restored) {
+                storageRecoveryReady = recoverPackageStorageLocked();
+                InstalledPlugin current = storageRecoveryReady ? getInstalledPlugin(pluginId) : null;
+                restored = current != null
+                        && transaction.optString("previousSha256", "").equals(current.sha256);
+            }
+            if (restored) {
+                installedPluginIdIndex = null;
+                PROCESS_PACKAGE_STORAGE_GATE.resolve(pluginId);
+                storageRecoveryReady = true;
+                return true;
+            }
+            storageRecoveryReady = false;
+            return false;
+        }
+    }
+
+    private JSONObject getRuntimeValidationTransactionLocked(String pluginId, String newSha256) {
+        if (pluginId == null || pluginId.trim().isEmpty() || newSha256 == null
+                || !newSha256.matches("^[0-9a-f]{64}$")) return null;
+        String encoded = preferences.getString(INSTALL_TRANSACTION_KEY, null);
+        if (encoded == null || encoded.trim().isEmpty()) return null;
+        try {
+            JSONObject transaction = new JSONObject(encoded);
+            String destinationName = transaction.optString("destinationName", "");
+            String stagingName = transaction.optString("stagingName", "");
+            String backupName = transaction.optString("backupName", "");
+            if (!pluginId.equals(transaction.optString("pluginId", ""))
+                    || !newSha256.equals(transaction.optString("newSha256", ""))
+                    || !transaction.optBoolean("awaitingRuntimeValidation", false)
+                    || !transaction.optBoolean("previousFileExisted", false)
+                    || !pluginFile(pluginId).getName().equals(destinationName)
+                    || !isChildFileName(stagingName) || !stagingName.startsWith("cs3-")
+                    || !stagingName.endsWith(".staging")
+                    || !isChildFileName(backupName)
+                    || !backupName.equals(destinationName + ".txn-previous")) return null;
+            return transaction;
+        } catch (JSONException ignored) {
+            return null;
+        }
+    }
+
+    static boolean isCompatibleLocalUpdate(String manifestName, long manifestVersion,
+            String manifestClassName, String internalName, String displayName,
+            String installedClassName, long installedVersion) {
+        if (manifestName == null || manifestName.trim().isEmpty()
+                || manifestVersion <= installedVersion || manifestClassName == null
+                || manifestClassName.trim().isEmpty() || installedClassName == null
+                || installedClassName.trim().isEmpty()) return false;
+        boolean identityMatches = manifestName.equalsIgnoreCase(internalName)
+                || manifestName.equalsIgnoreCase(displayName);
+        return identityMatches && manifestClassName.equals(installedClassName);
+    }
+
+    static boolean isCompatibleLocalRepair(String manifestName, long manifestVersion,
+            String manifestClassName, String internalName, String displayName,
+            String installedClassName, long installedVersion, String activationError,
+            String installedSha256, String replacementSha256) {
+        if (manifestVersion != installedVersion || activationError == null
+                || activationError.trim().isEmpty() || installedSha256 == null
+                || replacementSha256 == null || !installedSha256.matches("^[0-9a-fA-F]{64}$")
+                || !replacementSha256.matches("^[0-9a-fA-F]{64}$")
+                || installedSha256.equalsIgnoreCase(replacementSha256)) return false;
+        if (manifestName == null || manifestName.trim().isEmpty()
+                || manifestClassName == null || manifestClassName.trim().isEmpty()
+                || installedClassName == null || installedClassName.trim().isEmpty()) return false;
+        boolean identityMatches = manifestName.equalsIgnoreCase(internalName)
+                || manifestName.equalsIgnoreCase(displayName);
+        return identityMatches && manifestClassName.equals(installedClassName);
+    }
+
+    static boolean hasCanonicalInstalledIdentity(String pluginId, String repositoryUrl,
+            String internalName) {
+        String canonicalRepository = canonicalize(repositoryUrl);
+        if (pluginId == null || internalName == null || internalName.trim().isEmpty()
+                || canonicalRepository == null) return false;
+        String canonicalId = canonicalRepository + "|" + internalName.toLowerCase(Locale.ROOT);
+        return pluginId.equals(canonicalId);
+    }
+
+    private DownloadResult copyToStaging(InputStream source, File temporary,
+            ActivePackageDownload active) throws IOException {
+        MessageDigest digest = newSha256();
+        long total = 0;
+        try (InputStream input = source; FileOutputStream output = new FileOutputStream(temporary)) {
+            active.attachInputStream(input);
+            if (Build.VERSION.SDK_INT >= 34 && !temporary.setReadOnly()) {
+                throw new IOException("Orbit could not make the staging package read-only before writing.");
+            }
+            byte[] buffer = new byte[32768];
+            int count;
+            while (true) {
+                throwIfPackageDownloadCancelled(active);
+                count = input.read(buffer);
+                if (count == -1) break;
+                if (count == 0) throw new IOException("Plugin stream made no progress.");
+                total += count;
+                if (total > MAX_PLUGIN_BYTES) throw new IOException("Plugin exceeds Orbit's 512 MiB size limit.");
+                digest.update(buffer, 0, count);
+                output.write(buffer, 0, count);
+            }
+            output.flush();
+            output.getFD().sync();
+        } catch (IOException error) {
+            if (isPackageDownloadCancellationRequested(active)) {
+                CancellationException cancelled = new CancellationException(
+                        "Plugin import canceled before package commit.");
+                cancelled.initCause(error);
+                throw cancelled;
+            }
+            throw error;
+        } finally {
+            active.clearInputStream(source);
+        }
+        throwIfPackageDownloadCancelled(active);
+        if (total == 0) throw new IOException("The selected CS3 package is empty.");
+        if (Build.VERSION.SDK_INT < 34 && !temporary.setReadOnly()) {
+            throw new IOException("Orbit could not make the staged package read-only.");
+        }
+        return new DownloadResult(total, hex(digest.digest()));
+    }
+
+    private InstalledPlugin commitStagedPlugin(PluginInfo plugin, PluginManifest manifest,
+            DownloadResult download, File temporary, File destination, String repositoryUrl,
+            PackageCommitState commitState) throws IOException {
+        InstalledPlugin installed = new InstalledPlugin(
+                plugin.id, plugin.repositoryUrl, plugin.name, plugin.internalName,
+                plugin.url, plugin.version, download.sha256, plugin.expectedSha256 != null,
+                manifest.pluginClassName, manifest.requiresResources,
+                destination.getAbsolutePath(), null, System.currentTimeMillis());
+        if (!deactivatePluginBeforeArtifactChange(plugin.id)) {
+            throw new IOException("Orbit could not finish unregistering this plugin. Package replacement is blocked until cleanup succeeds.");
+        }
+        synchronized (lock) {
+            if (!ensurePackageStorageReadyLocked()) {
+                throw new IOException("A previous plugin package transaction could not be recovered. Install, update, and uninstall are blocked. Restart Orbit to recover before retrying.");
+            }
+            if (!isRepositoryRegisteredLocked(repositoryUrl)) {
+                throw new IOException("This plugin's repository was removed before the package could be committed.");
+            }
+            File backup = new File(pluginDir, destination.getName() + ".txn-previous");
+            if (backup.exists()) throw new IOException("A previous plugin package backup still needs recovery.");
+            if (destination.exists() && !destination.isFile()) {
+                throw new IOException("Orbit's plugin destination is not a regular file.");
+            }
+            String previousInstalledJson = preferences.getString(INSTALLED_KEY, "[]");
+            try { new JSONArray(previousInstalledJson); }
+            catch (JSONException error) { throw new IOException("Saved plugin metadata is invalid; replacement is blocked.", error); }
+            boolean previousFileExisted = destination.isFile();
+            String previousSha256 = previousFileExisted ? hashFileQuietly(destination) : "";
+            if (previousFileExisted && previousSha256.isEmpty()) {
+                throw new IOException("Orbit could not verify the currently installed package before replacement.");
+            }
+            JSONObject transaction = new JSONObject();
+            try {
+                transaction.put("pluginId", plugin.id);
+                transaction.put("destinationName", destination.getName());
+                transaction.put("stagingName", temporary.getName());
+                transaction.put("backupName", backup.getName());
+                transaction.put("newSha256", installed.sha256);
+                transaction.put("newVersion", installed.version);
+                transaction.put("newInstalledAt", installed.installedAt);
+                transaction.put("previousFileExisted", previousFileExisted);
+                transaction.put("previousSha256", previousSha256);
+                transaction.put("previousInstalledJson", previousInstalledJson);
+            transaction.put("awaitingRuntimeValidation", previousFileExisted);
+            } catch (JSONException error) {
+                throw new IOException("Could not describe the package install transaction.", error);
+            }
+            if (!preferences.edit().putString(INSTALL_TRANSACTION_KEY, transaction.toString()).commit()) {
+                storageRecoveryReady = false;
+                throw new IOException("Orbit could not confirm the plugin install recovery record. Restart Orbit to recover before activation or another package change.");
+            }
+            commitState.transactionRecorded = true;
+            if (previousFileExisted && !destination.renameTo(backup)) {
+                throw new IOException("Orbit could not preserve the currently installed package.");
+            }
+            if (!temporary.renameTo(destination)) {
+                throw new IOException("Orbit could not place the validated plugin package.");
+            }
+            String updatedInstalledJson = withInstalledPlugin(previousInstalledJson, installed);
+            if (!preferences.edit().putString(INSTALLED_KEY, updatedInstalledJson).commit()) {
+                commitState.uncertainMetadataCommit = true;
+                storageRecoveryReady = false;
+                throw new IOException("Orbit could not confirm the installed-plugin metadata commit. Restart Orbit to recover the package transaction.");
+            }
+            if (previousFileExisted) {
+                ACTIVE_RUNTIME_VALIDATION_PLUGIN_IDS.add(plugin.id);
+            } else if (!finishInstallTransaction(transaction, temporary, backup)) {
+                storageRecoveryReady = recoverPackageStorageLocked();
+                if (!storageRecoveryReady) {
+                    throw new IOException("Orbit installed the package metadata but could not finish package transaction cleanup. Restart Orbit to recover before activation or another package change.");
+                }
+            }
+            storageRecoveryReady = true;
+            return installed;
+        }
+    }
+
     /** Disconnects the active package transfer. Returns false once cleanup/commit has started. */
     public boolean cancelPackageDownload(String operationId) {
         if (operationId == null) return false;
-        HttpURLConnection connection;
+        CancelResources signal;
         synchronized (lock) {
             ActivePackageDownload active = activePackageDownloads.get(operationId);
-            if (active == null || active.commitStarted || active.cancellationRequested) return false;
-            active.cancellationRequested = true;
-            connection = active.connection;
+            if (active == null) return false;
+            signal = active.requestCancellation();
         }
-        if (connection != null) connection.disconnect();
+        if (signal == null) return false;
+        signal.cancelAndClose();
         return true;
     }
 
@@ -670,12 +1039,64 @@ public final class CloudStreamExtensionManager {
         catch (JSONException ignored) { return Collections.emptySet(); }
         JSONArray ids = all.optJSONArray(profileId);
         if (ids == null) return Collections.emptySet();
+        InstalledPluginIdIndex installed = getInstalledPluginIdIndex();
         HashSet<String> result = new HashSet<>();
         for (int index = 0; index < ids.length(); index++) {
             String id = ids.optString(index, "");
-            if (!id.isEmpty() && getInstalledPlugin(id) != null) result.add(id);
+            if (!id.isEmpty() && installed.contains(id)) result.add(id);
         }
         return Collections.unmodifiableSet(result);
+    }
+
+    private InstalledPluginIdIndex getInstalledPluginIdIndex() {
+        String installedJson = preferences.getString(INSTALLED_KEY, "[]");
+        InstalledPluginIdIndex cached = installedPluginIdIndex;
+        if (cached != null && cached.matches(installedJson)) return cached;
+        synchronized (lock) {
+            installedJson = preferences.getString(INSTALLED_KEY, "[]");
+            cached = installedPluginIdIndex;
+            if (cached != null && cached.matches(installedJson)) return cached;
+            cached = InstalledPluginIdIndex.getOrBuildFromJson(installedJson, cached);
+            installedPluginIdIndex = cached;
+            return cached;
+        }
+    }
+
+    static final class InstalledPluginIdIndex {
+        private final String installedJson;
+        private final Set<String> installedIds;
+
+        private InstalledPluginIdIndex(String installedJson, Set<String> installedIds) {
+            this.installedJson = installedJson;
+            this.installedIds = Collections.unmodifiableSet(new HashSet<>(installedIds));
+        }
+
+        static InstalledPluginIdIndex getOrBuildFromJson(String installedJson,
+                                                          InstalledPluginIdIndex cached) {
+            if (cached != null && cached.matches(installedJson)) return cached;
+            HashSet<String> ids = new HashSet<>();
+            if (installedJson != null) {
+                try {
+                    JSONArray encoded = new JSONArray(installedJson);
+                    for (int index = 0; index < encoded.length(); index++) {
+                        JSONObject item = encoded.optJSONObject(index);
+                        if (item == null) continue;
+                        InstalledPlugin plugin = InstalledPlugin.fromJson(item, null);
+                        if (plugin != null && !plugin.id.isEmpty()) ids.add(plugin.id);
+                    }
+                } catch (JSONException ignored) { }
+            }
+            return new InstalledPluginIdIndex(installedJson, ids);
+        }
+
+        boolean matches(String candidateInstalledJson) {
+            return installedJson == null
+                    ? candidateInstalledJson == null : installedJson.equals(candidateInstalledJson);
+        }
+
+        boolean contains(String pluginId) {
+            return installedIds.contains(pluginId);
+        }
     }
 
     @FunctionalInterface
@@ -1046,7 +1467,9 @@ public final class CloudStreamExtensionManager {
             if (!className.matches("^[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z_$][A-Za-z0-9_$]*)+$")) {
                 throw new IOException("CS3 manifest has an invalid pluginClassName.");
             }
-            return new PluginManifest(className, parsed.optBoolean("requiresResources", false));
+            String name = parsed.optString("name", parsed.optString("internalName", "")).trim();
+            long version = parsed.optLong("version", 0L);
+            return new PluginManifest(className, parsed.optBoolean("requiresResources", false), name, version);
         } catch (JSONException error) {
             throw new IOException("CS3 manifest is invalid JSON.", error);
         }
@@ -1116,6 +1539,7 @@ public final class CloudStreamExtensionManager {
 
     /** Shared recovery gate for both package transaction types and orphan cleanup. Caller holds lock. */
     private boolean recoverPackageStorageLocked() {
+        if (!PROCESS_PACKAGE_STORAGE_GATE.permitsPackageChanges()) return false;
         boolean hasInstall = preferences.contains(INSTALL_TRANSACTION_KEY);
         boolean hasUninstall = preferences.contains(UNINSTALL_TRANSACTION_KEY);
         if (hasInstall && hasUninstall) return false;
@@ -1159,6 +1583,15 @@ public final class CloudStreamExtensionManager {
         File staging = new File(pluginDir, stagingName);
         File backup = new File(pluginDir, backupName);
         boolean metadataCommitted = isNewInstallMetadataCurrent(transaction);
+        if (transaction.optBoolean("awaitingRuntimeValidation", false)) {
+            if (ACTIVE_RUNTIME_VALIDATION_PLUGIN_IDS.contains(pluginId)
+                    && metadataCommitted && newSha256.equals(hashFileQuietly(destination))
+                    && previousFileExisted && previousSha256.equals(hashFileQuietly(backup))) {
+                return true;
+            }
+            // A process restart before the host confirms activation restores the previous plugin.
+            return rollbackInstallTransaction(transaction, destination, staging, backup);
+        }
         if (metadataCommitted && newSha256.equals(hashFileQuietly(destination))) {
             return finishInstallTransaction(transaction, staging, backup);
         }
@@ -1211,52 +1644,38 @@ public final class CloudStreamExtensionManager {
     }
 
     private boolean rollbackInstallTransaction(JSONObject transaction, File destination, File staging, File backup) {
-        boolean previousFileExisted = transaction.optBoolean("previousFileExisted", false);
-        String previousSha256 = transaction.optString("previousSha256", "");
-        String newSha256 = transaction.optString("newSha256", "");
-        String previousInstalledJson = transaction.optString("previousInstalledJson", "[]");
-
-        if (previousFileExisted) {
-            if (!previousSha256.equals(hashFileQuietly(destination))) {
-                if (!previousSha256.equals(hashFileQuietly(backup))) return false;
-                if (destination.exists() && !newSha256.equals(hashFileQuietly(destination))) return false;
-                if (destination.exists() && !destination.delete()) return false;
-                if (!backup.renameTo(destination)) return false;
-            } else if (backup.exists()) {
-                if (!previousSha256.equals(hashFileQuietly(backup))) return false;
-                if (!backup.delete() && backup.exists()) return false;
-            }
-        } else {
-            if (backup.exists()) return false;
-            if (destination.exists()) {
-                String destinationHash = hashFileQuietly(destination);
-                if (!destinationHash.equals(newSha256)) return false;
-                if (destination.exists() && !destination.delete()) return false;
-            }
+        boolean restored = PackageInstallTransaction.rollback(transaction, destination, staging, backup,
+                new PackageInstallTransactionStore() {
+                    @Override public boolean saveInstalledJson(String encoded) {
+                        return preferences.edit().putString(INSTALLED_KEY, encoded).commit();
+                    }
+                    @Override public boolean clearTransaction() {
+                        return preferences.edit().remove(INSTALL_TRANSACTION_KEY).commit();
+                    }
+                });
+        if (restored) {
+            installedPluginIdIndex = null;
+            ACTIVE_RUNTIME_VALIDATION_PLUGIN_IDS.remove(transaction.optString("pluginId", ""));
         }
-
-        if (!preferences.edit().putString(INSTALLED_KEY, previousInstalledJson).commit()) return false;
-        if (staging.exists() && !staging.delete() && staging.exists()) return false;
-        if (backup.exists() && !backup.delete() && backup.exists()) return false;
-        return preferences.edit().remove(INSTALL_TRANSACTION_KEY).commit();
+        return restored;
     }
 
     private boolean finishInstallTransaction(JSONObject transaction, File staging, File backup) {
         String pluginId = transaction.optString("pluginId", "");
         String destinationName = transaction.optString("destinationName", "");
         String newSha256 = transaction.optString("newSha256", "");
-        boolean previousFileExisted = transaction.optBoolean("previousFileExisted", false);
-        String previousSha256 = transaction.optString("previousSha256", "");
         if (pluginId.isEmpty() || !pluginFile(pluginId).getName().equals(destinationName)
                 || !newSha256.matches("^[0-9a-f]{64}$")) return false;
         File destination = new File(pluginDir, destinationName);
-        if (!destination.isFile() || !newSha256.equals(hashFileQuietly(destination))) return false;
-        if (backup.exists()) {
-            if (!previousFileExisted || !previousSha256.equals(hashFileQuietly(backup))) return false;
-        }
-        if (staging.exists() && !staging.delete() && staging.exists()) return false;
-        if (backup.exists() && !backup.delete() && backup.exists()) return false;
-        return preferences.edit().remove(INSTALL_TRANSACTION_KEY).commit();
+        boolean finished = PackageInstallTransaction.finish(transaction, destination, staging, backup,
+                new PackageInstallTransactionStore() {
+                    @Override public boolean saveInstalledJson(String encoded) { return true; }
+                    @Override public boolean clearTransaction() {
+                        return preferences.edit().remove(INSTALL_TRANSACTION_KEY).commit();
+                    }
+                });
+        if (finished) ACTIVE_RUNTIME_VALIDATION_PLUGIN_IDS.remove(pluginId);
+        return finished;
     }
 
     private boolean recoverUninstallTransaction() {
@@ -1422,13 +1841,53 @@ public final class CloudStreamExtensionManager {
             if (!expectedNames.add(filename)) return false;
             expectedHashes.put(filename, sha256);
         }
+        return recoverPluginStorageFiles(pluginDir, expectedHashes, ACTIVE_STAGING_PATHS,
+                runtimeValidationArtifactNamesLocked());
+    }
+
+    private Set<String> runtimeValidationArtifactNamesLocked() {
+        String encoded = preferences.getString(INSTALL_TRANSACTION_KEY, null);
+        if (encoded == null || encoded.trim().isEmpty()) return Collections.emptySet();
+        try {
+            JSONObject transaction = new JSONObject(encoded);
+            String pluginId = transaction.optString("pluginId", "");
+            String destinationName = transaction.optString("destinationName", "");
+            String newSha256 = transaction.optString("newSha256", "");
+            String previousSha256 = transaction.optString("previousSha256", "");
+            Set<String> protectedArtifacts = PackageInstallTransaction.runtimeValidationArtifactNames(
+                    transaction, ACTIVE_RUNTIME_VALIDATION_PLUGIN_IDS);
+            if (!ACTIVE_RUNTIME_VALIDATION_PLUGIN_IDS.contains(pluginId)
+                    || !transaction.optBoolean("awaitingRuntimeValidation", false)
+                    || !transaction.optBoolean("previousFileExisted", false)
+                    || !pluginFile(pluginId).getName().equals(destinationName)
+                    || protectedArtifacts.isEmpty()
+                    || !isNewInstallMetadataCurrent(transaction)
+                    || !newSha256.equals(hashFileQuietly(new File(pluginDir, destinationName)))
+                    || !previousSha256.equals(hashFileQuietly(new File(pluginDir,
+                            transaction.optString("backupName", ""))))) {
+                return Collections.emptySet();
+            }
+            return protectedArtifacts;
+        } catch (JSONException ignored) {
+            return Collections.emptySet();
+        }
+    }
+
+    static boolean recoverPluginStorageFiles(File pluginDir, Map<String, String> expectedHashes,
+            Set<String> activeStagingPaths, Set<String> protectedArtifactNames) {
+        if (pluginDir == null || expectedHashes == null || activeStagingPaths == null
+                || protectedArtifactNames == null) return false;
+        if (!pluginDir.exists()) return expectedHashes.isEmpty();
+        if (!pluginDir.isDirectory()) return false;
+        HashSet<String> expectedNames = new HashSet<>(expectedHashes.keySet());
         File[] files = pluginDir.listFiles();
         if (files == null) return false;
         for (File file : files) {
             String name = file.getName();
+            if (protectedArtifactNames.contains(name)) continue;
             if (name.endsWith(".staging")) {
                 // A live download is protected in-process; after a crash the set is empty and stale staging is reclaimed.
-                if (ACTIVE_STAGING_PATHS.contains(file.getAbsolutePath())) continue;
+                if (activeStagingPaths.contains(file.getAbsolutePath())) continue;
                 if (!file.delete() && file.exists()) return false;
                 continue;
             }
@@ -1791,11 +2250,107 @@ public final class CloudStreamExtensionManager {
         final String sha256;
         DownloadResult(long size, String sha256) { this.size = size; this.sha256 = sha256; }
     }
+    private static final class PackageCommitState {
+        boolean transactionRecorded;
+        boolean uncertainMetadataCommit;
+    }
+    interface PackageInstallTransactionStore {
+        boolean saveInstalledJson(String encoded);
+        boolean clearTransaction();
+    }
+    static final class PackageInstallTransaction {
+        static Set<String> runtimeValidationArtifactNames(JSONObject transaction,
+                Set<String> activePluginIds) {
+            if (transaction == null || activePluginIds == null) return Collections.emptySet();
+            String pluginId = transaction.optString("pluginId", "");
+            String destinationName = transaction.optString("destinationName", "");
+            String stagingName = transaction.optString("stagingName", "");
+            String backupName = transaction.optString("backupName", "");
+            if (pluginId.isEmpty() || !activePluginIds.contains(pluginId)
+                    || !transaction.optBoolean("awaitingRuntimeValidation", false)
+                    || !transaction.optBoolean("previousFileExisted", false)
+                    || !isChildFileName(destinationName)
+                    || !isChildFileName(stagingName) || !stagingName.startsWith("cs3-")
+                    || !stagingName.endsWith(".staging")
+                    || !isChildFileName(backupName)
+                    || !backupName.equals(destinationName + ".txn-previous")) return Collections.emptySet();
+            HashSet<String> protectedArtifacts = new HashSet<>();
+            protectedArtifacts.add(stagingName);
+            protectedArtifacts.add(backupName);
+            return Collections.unmodifiableSet(protectedArtifacts);
+        }
+
+        static boolean rollback(JSONObject transaction, File destination, File staging,
+                File backup, PackageInstallTransactionStore store) {
+            if (transaction == null || destination == null || staging == null || backup == null || store == null) return false;
+            boolean previousFileExisted = transaction.optBoolean("previousFileExisted", false);
+            String previousSha256 = transaction.optString("previousSha256", "");
+            String newSha256 = transaction.optString("newSha256", "");
+            String previousInstalledJson = transaction.optString("previousInstalledJson", "[]");
+            if (!newSha256.matches("^[0-9a-f]{64}$")
+                    || (previousFileExisted && !previousSha256.matches("^[0-9a-f]{64}$"))) return false;
+            try { new JSONArray(previousInstalledJson); }
+            catch (JSONException error) { return false; }
+
+            if (previousFileExisted) {
+                if (!previousSha256.equals(hashFileQuietly(destination))) {
+                    if (!previousSha256.equals(hashFileQuietly(backup))) return false;
+                    if (destination.exists() && !newSha256.equals(hashFileQuietly(destination))) return false;
+                    if (destination.exists() && !destination.delete()) return false;
+                    if (!backup.renameTo(destination)) return false;
+                } else if (backup.exists()) {
+                    if (!previousSha256.equals(hashFileQuietly(backup))) return false;
+                    if (!backup.delete() && backup.exists()) return false;
+                }
+            } else {
+                if (backup.exists()) return false;
+                if (destination.exists()) {
+                    if (!newSha256.equals(hashFileQuietly(destination))) return false;
+                    if (!destination.delete() && destination.exists()) return false;
+                }
+            }
+
+            if (!store.saveInstalledJson(previousInstalledJson)) return false;
+            if (staging.exists() && !staging.delete() && staging.exists()) return false;
+            if (backup.exists() && !backup.delete() && backup.exists()) return false;
+            return store.clearTransaction();
+        }
+        static boolean finish(JSONObject transaction, File destination, File staging,
+                File backup, PackageInstallTransactionStore store) {
+            if (transaction == null || destination == null || staging == null || backup == null || store == null) return false;
+            String newSha256 = transaction.optString("newSha256", "");
+            boolean previousFileExisted = transaction.optBoolean("previousFileExisted", false);
+            String previousSha256 = transaction.optString("previousSha256", "");
+            if (!newSha256.matches("^[0-9a-f]{64}$")
+                    || !destination.isFile() || !newSha256.equals(hashFileQuietly(destination))) return false;
+            if (backup.exists() && (!previousFileExisted
+                    || !previousSha256.equals(hashFileQuietly(backup)))) return false;
+            if (staging.exists() && !staging.delete() && staging.exists()) return false;
+            if (backup.exists() && !backup.delete() && backup.exists()) return false;
+            return store.clearTransaction();
+        }
+    }
+    static final class PackageStorageGate {
+        private final Set<String> blockedPluginIds = new HashSet<>();
+
+        synchronized void blockAfterFinalizationFailure(String pluginId) {
+            if (pluginId != null && !pluginId.trim().isEmpty()) blockedPluginIds.add(pluginId);
+        }
+
+        synchronized void resolve(String pluginId) {
+            if (pluginId != null) blockedPluginIds.remove(pluginId);
+        }
+
+        synchronized boolean permitsPackageChanges() { return blockedPluginIds.isEmpty(); }
+    }
     private static final class PluginManifest {
         final String pluginClassName;
         final boolean requiresResources;
-        PluginManifest(String pluginClassName, boolean requiresResources) {
+        final String name;
+        final long version;
+        PluginManifest(String pluginClassName, boolean requiresResources, String name, long version) {
             this.pluginClassName = pluginClassName; this.requiresResources = requiresResources;
+            this.name = name; this.version = version;
         }
     }
 }

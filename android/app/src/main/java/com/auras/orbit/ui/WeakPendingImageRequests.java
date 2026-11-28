@@ -10,6 +10,8 @@ import java.util.Map;
 
 /** Bounded per-key image listeners that cannot strongly retain obsolete screen views. */
 public final class WeakPendingImageRequests<T> {
+    public enum JoinResult { STARTED, JOINED, REJECTED }
+
     private final int maxWaitersPerKey;
     private final Map<String, ArrayList<WeakReference<T>>> pending = new HashMap<>();
 
@@ -20,8 +22,8 @@ public final class WeakPendingImageRequests<T> {
         this.maxWaitersPerKey = maxWaitersPerKey;
     }
 
-    /** Returns true only to the caller that must schedule the first worker for this key. */
-    public synchronized boolean startOrJoin(String key, T view) {
+    /** Reports whether this view owns the worker, joined it, or exceeded the waiter bound. */
+    public synchronized JoinResult startOrJoin(String key, T view) {
         if (key == null || key.isEmpty() || view == null) {
             throw new IllegalArgumentException("Image key and view are required");
         }
@@ -30,7 +32,7 @@ public final class WeakPendingImageRequests<T> {
             waiters = new ArrayList<>();
             waiters.add(new WeakReference<>(view));
             pending.put(key, waiters);
-            return true;
+            return JoinResult.STARTED;
         }
         boolean alreadyWaiting = false;
         for (Iterator<WeakReference<T>> it = waiters.iterator(); it.hasNext();) {
@@ -38,10 +40,12 @@ public final class WeakPendingImageRequests<T> {
             if (previous == null) it.remove();
             else if (previous == view) alreadyWaiting = true;
         }
-        if (!alreadyWaiting && waiters.size() < maxWaitersPerKey) {
+        if (alreadyWaiting) return JoinResult.JOINED;
+        if (waiters.size() < maxWaitersPerKey) {
             waiters.add(new WeakReference<>(view));
+            return JoinResult.JOINED;
         }
-        return false;
+        return JoinResult.REJECTED;
     }
 
     /** Completes the key and returns only live views. A second completion returns no views. */

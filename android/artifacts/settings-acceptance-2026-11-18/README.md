@@ -1,5 +1,7 @@
 # Android Settings acceptance — 2026-11-18
 
+> **Current disposition (2026-11-28):** The TV emulator's `DocumentsStub` behavior recorded below remains an environment limitation. The owner has confirmed that TV local-file import verification is a non-blocking follow-up, not a release blocker. See the [current project status report](../../../PROJECT_STATUS_REPORT_2026-11-28.md). The 2026-11-18 observations below are preserved as historical evidence.
+
 ## Artifact identity
 
 - APK: `android/app/build/outputs/apk/release/app-release.apk`

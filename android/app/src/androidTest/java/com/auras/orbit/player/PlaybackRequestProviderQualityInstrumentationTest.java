@@ -1,6 +1,7 @@
 package com.auras.orbit.player;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -12,6 +13,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
 import com.auras.orbit.providers.ProviderLinkCandidate;
+import com.auras.orbit.providers.ProviderLinkLabelFormatter;
 import com.auras.orbit.providers.ProviderLinkResult;
 import com.auras.orbit.providers.ProviderSubtitleCandidate;
 
@@ -60,7 +62,7 @@ public final class PlaybackRequestProviderQualityInstrumentationTest {
     }
 
     @Test
-    public void providerSourceLabelRetainsCloudStreamLinkNameAndSource() {
+    public void providerSourceMetadataKeepsLinkNameAndStructuredDetailsAcrossCopies() {
         ProviderLinkResult result = new ProviderLinkResult(true, Collections.singletonList(
                 new ProviderLinkCandidate("link-1", "The Movie", "FastHost",
                         "https://media.example/movie.mp4", "", 1080, "VIDEO", "",
@@ -72,8 +74,85 @@ public final class PlaybackRequestProviderQualityInstrumentationTest {
                 new PlaybackRequest.EpisodeMetadata("", "", -1, -1),
                 result, "StreamPlay", 0L);
 
-        assertEquals("The Movie · FastHost · StreamPlay · 1080p · MP4",
-                request.sources.get(0).label);
+        PlaybackRequest.Source source = request.sources.get(0);
+        assertEquals("The Movie", source.label);
+        assertTrue(source.providerLinkMetadataAvailable);
+        assertEquals("The Movie", source.providerLinkName);
+        assertEquals("FastHost", source.providerLinkSource);
+        assertEquals(1080, source.providerLinkQuality);
+        assertEquals("MP4", source.providerLinkFormat);
+        assertEquals("StreamPlay", source.providerAttribution);
+        assertEquals("Source: FastHost · Advertised quality: 1080p · Format: MP4 · Provider: StreamPlay",
+                source.providerLinkDisplayParts().secondaryLabel());
+
+        PlaybackRequest copiedRequest = request.withObserverKey("observer-copy");
+        PlaybackRequest.Source copiedSource = copiedRequest.sources.get(0);
+        assertTrue("provider details survive the request's Source clone",
+                copiedSource.providerLinkMetadataAvailable);
+        assertEquals("FastHost", copiedSource.providerLinkSource);
+        assertEquals(1080, copiedSource.providerLinkQuality);
+        assertEquals("Source: FastHost · Advertised quality: 1080p · Format: MP4 · Provider: StreamPlay",
+                copiedSource.providerLinkDisplayParts().secondaryLabel());
+    }
+
+    @Test
+    public void providerUrlAndMagnetValuesStayStoredButAreRedactedFromLabels() {
+        String urlLinkName = "https://labels.example/private-link";
+        String magnetLinkName = "magnet:?xt=urn:btih:label-name";
+        String urlSource = "https://sources.example/private-source";
+        String magnetSource = "magnet:?xt=urn:btih:source-name";
+        ProviderLinkResult result = new ProviderLinkResult(true, Arrays.asList(
+                new ProviderLinkCandidate("url-name", urlLinkName, "FastHost",
+                        "https://media.example/url-name.mp4", "", 1080, "VIDEO", "",
+                        Collections.emptyMap()),
+                new ProviderLinkCandidate("magnet-source", "The Movie", magnetSource,
+                        "https://media.example/magnet-source.mp4", "", 720, "VIDEO", "",
+                        Collections.emptyMap()),
+                new ProviderLinkCandidate("magnet-name", magnetLinkName, "FastHost",
+                        "https://media.example/magnet-name.mp4", "", 480, "VIDEO", "",
+                        Collections.emptyMap()),
+                new ProviderLinkCandidate("url-source", "The Movie", urlSource,
+                        "https://media.example/url-source.mp4", "", 360, "VIDEO", "",
+                        Collections.emptyMap())), Collections.emptyList(), "");
+
+        PlaybackRequest request = PlaybackRequest.fromProviderLinkResult("profile-id",
+                new PlaybackRequest.MediaMetadata("movie-id", "provider-id", "The Movie",
+                        "Movie", "", "", ""),
+                new PlaybackRequest.EpisodeMetadata("", "", -1, -1), result, "Provider", 0L);
+
+        boolean sawUrlLinkName = false;
+        boolean sawMagnetLinkName = false;
+        boolean sawUrlSource = false;
+        boolean sawMagnetSource = false;
+        for (PlaybackRequest.Source source : request.sources) {
+            ProviderLinkLabelFormatter.DisplayParts parts = source.providerLinkDisplayParts();
+            assertFalse(parts.mainLabel.contains("://"));
+            assertFalse(parts.mainLabel.toLowerCase(java.util.Locale.ROOT).contains("magnet:"));
+            assertFalse(parts.secondaryLabel().contains("://"));
+            assertFalse(parts.secondaryLabel().toLowerCase(java.util.Locale.ROOT)
+                    .contains("magnet:"));
+
+            if (urlLinkName.equals(source.providerLinkName)) {
+                sawUrlLinkName = true;
+                assertEquals("Provider link", parts.mainLabel);
+            }
+            if (magnetLinkName.equals(source.providerLinkName)) {
+                sawMagnetLinkName = true;
+                assertEquals("Provider link", parts.mainLabel);
+            }
+            if (urlSource.equals(source.providerLinkSource)) {
+                sawUrlSource = true;
+                assertEquals("", parts.source);
+            }
+            if (magnetSource.equals(source.providerLinkSource)) {
+                sawMagnetSource = true;
+                assertEquals("", parts.source);
+            }
+        }
+        assertTrue("the original URL link name remains in structured metadata", sawUrlLinkName);
+        assertTrue("the original magnet link name remains in structured metadata", sawMagnetLinkName);
+        assertTrue("the original URL source remains in structured metadata", sawUrlSource);
+        assertTrue("the original magnet source remains in structured metadata", sawMagnetSource);
     }
 
     @Test

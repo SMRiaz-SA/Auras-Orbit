@@ -42,6 +42,23 @@ public final class HomeFeaturedHeroDetailsStateTest {
                 state.markDetailsAttempted());
     }
 
+    @Test public void aPendingDetailsRequestStaysPendingAcrossSameSelectionRenders() {
+        HomeFeaturedHeroDetailsState state = new HomeFeaturedHeroDetailsState(
+                "profile", provider("hero-pending-provider"),
+                item("selected", "https://provider.fixture.invalid/selected", ""),
+                "sources", 0, 4, 8);
+
+        assertTrue(state.markDetailsPending());
+        assertTrue(state.detailsAttempted);
+        assertTrue(state.detailsPending);
+        assertFalse(state.markDetailsPending());
+        assertTrue("rebind logic can distinguish an active lookup from a completed miss",
+                state.detailsPending);
+
+        state.completeDetailsAttempt();
+        assertFalse(state.detailsPending);
+    }
+
     @Test public void onlyCurrentMatchingDetailsCanSupplyTheBackdropUrl() {
         MediaProvider provider = provider("hero-backdrop-provider");
         MediaItem seed = item("selected", "https://provider.fixture.invalid/selected", "");

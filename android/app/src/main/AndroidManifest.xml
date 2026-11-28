@@ -146,7 +146,12 @@
         <activity
             android:name=".player.OrbitPlayerActivity"
             android:exported="false"
-            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize" />
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize"
+            android:resizeableActivity="true"
+            android:supportsPictureInPicture="true" />
+        <receiver
+            android:name=".player.OrbitPlayerActivity$PipActionReceiver"
+            android:exported="false" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.provider"
