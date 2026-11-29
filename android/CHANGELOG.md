@@ -4,7 +4,7 @@
 
 - **TV only:** fixed inconsistent poster widths across Home provider rails. Six visible cards now share a consistent width, including Home rails without pagination state. This is the only functional fix in the release; phone and desktop functionality are unchanged.
 
-The signed local APK passed package/version, signer, and 16 KB native-library alignment checks. The complete Android unit suite passed; the TV emulator confirmed equal widths on two Home provider rails and working horizontal D-pad focus/scroll. See the [local status report](../PROJECT_STATUS_REPORT_2026-11-29.md). The GitHub tag workflow will rebuild and verify the hosted release assets.
+Published under tag [`v1.0.0.14`](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.14). The signed local APK passed package/version, signer, and 16 KB native-library alignment checks. The complete Android unit suite passed; the TV emulator confirmed equal widths on two Home provider rails and working horizontal D-pad focus/scroll. CI run [97](https://github.com/SMRiaz-SA/Auras-Orbit/actions/runs/46310391457) and Build and Release run [25](https://github.com/SMRiaz-SA/Auras-Orbit/actions/runs/46310776355) passed. See the [local status report](../PROJECT_STATUS_REPORT_2026-11-29.md) for published artifact hashes.
 
 ## 1.0.0.13 — stable Android release (2026-11-29)
 
