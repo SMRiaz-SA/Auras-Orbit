@@ -47,9 +47,11 @@ object HybridEnrichmentService {
         ) -> Unit = { _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ -> },
         onEnrichmentComplete: () -> Unit = {},
         onEpisodeThumbnailsEnriched: () -> Unit = {},
+        onBackdropLoaded: (String) -> Unit = {},
     ) {
         val callbacks = MetadataEnrichmentCallbacks(
             onScreenshotsLoaded = onScreenshotsLoaded,
+            onBackdropLoaded = onBackdropLoaded,
             onActorsLoaded = onActorsLoaded,
             onTrailersLoaded = onTrailersLoaded,
             onReviewsLoaded = onReviewsLoaded,

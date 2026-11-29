@@ -20,7 +20,7 @@ fun ApplicationScope.initCoil() {
             .diskCache {
                 coil3.disk.DiskCache.Builder()
                     .directory(File(PlatformPaths.appDataDir, "image_cache").also { it.mkdirs() }.toOkioPath())
-                    .maxSizeBytes(512L * 1024 * 1024)
+                    .maxSizeBytes(2L * 1024 * 1024 * 1024)
                     .build()
             }
             .components {

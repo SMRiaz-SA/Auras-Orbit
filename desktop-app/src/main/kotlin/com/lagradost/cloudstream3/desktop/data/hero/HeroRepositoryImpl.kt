@@ -1,12 +1,14 @@
 package com.lagradost.cloudstream3.desktop.data.hero
 
+import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.desktop.domain.hero.repository.HeroRepository
 import com.lagradost.cloudstream3.desktop.domain.hero.repository.HeroRepository.HeroUpdate
-import com.lagradost.cloudstream3.desktop.repo.HERO_CACHE_TTL_MS
 import com.lagradost.cloudstream3.desktop.repo.HeroCache
 import com.lagradost.cloudstream3.desktop.repo.HeroMeta
+import com.lagradost.cloudstream3.desktop.repo.isHeroMetaFresh
+import com.lagradost.cloudstream3.desktop.repo.mergeHeroMetaPreservingArtwork
 import com.lagradost.cloudstream3.desktop.ui.screens.details.DetailsCache
 import com.lagradost.cloudstream3.desktop.ui.screens.details.DetailsRepository
 import com.lagradost.cloudstream3.desktop.ui.screens.details.HybridEnrichmentService
@@ -14,8 +16,8 @@ import com.lagradost.cloudstream3.desktop.utils.TitleUtils
 import com.lagradost.cloudstream3.fixUrlNull
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.common.logging.AppLogger
-import com.lagradost.common.storage.DesktopDataStore
 import com.lagradost.common.storage.WatchHistory
+import com.lagradost.runtime.executor.SafePluginInvoker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -25,86 +27,24 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 
-private const val MAX_PERSISTED_HERO_CACHE_ENTRIES = 512
-private const val MAX_PERSISTED_HERO_CACHE_KEY_LENGTH = 2048
-private const val HERO_CACHE_KEY_PREFIX = "herometa_"
+private const val HERO_PROVIDER_LOAD_TIMEOUT_MS = 8_000L
 
 class HeroRepositoryImpl : HeroRepository {
     private val prefetchingUrls = ConcurrentHashMap.newKeySet<String>()
+    private val prefetchingHistoryUrls = ConcurrentHashMap.newKeySet<String>()
     private val backgroundSemaphore = Semaphore(3)
-    private val persistedCacheLock = Any()
-    private val persistedCacheEntries = LinkedHashMap<String, Long>()
-    private var persistedCacheInitialized = false
-
-    private fun ensurePersistedCacheBounded() {
-        synchronized(persistedCacheLock) {
-            if (persistedCacheInitialized) return
-
-            val now = System.currentTimeMillis()
-            val allKeys = DesktopDataStore.getAllKeysWithPrefix(HERO_CACHE_KEY_PREFIX)
-            val validEntries = allKeys.mapNotNull { key ->
-                val meta = DesktopDataStore.getKey<HeroMeta>(key)
-                val timestamp = meta?.cachedAtMs
-                if (timestamp == null || timestamp <= 0L || now - timestamp > HERO_CACHE_TTL_MS) {
-                    null
-                } else {
-                    key to timestamp
-                }
-            }
-            val retainedEntries = validEntries.sortedByDescending { it.second }.take(MAX_PERSISTED_HERO_CACHE_ENTRIES)
-            val retainedKeys = retainedEntries.mapTo(HashSet()) { it.first }
-            val removedKeys = allKeys.filterNot(retainedKeys::contains).toSet()
-            if (removedKeys.isNotEmpty()) DesktopDataStore.setKeys(emptyMap(), removedKeys)
-
-            persistedCacheEntries.clear()
-            retainedEntries.forEach { (key, timestamp) -> persistedCacheEntries[key] = timestamp }
-            persistedCacheInitialized = true
-        }
-    }
-
-    private fun storePersistedHeroMeta(cacheKey: String, meta: HeroMeta) {
-        val storageKey = "$HERO_CACHE_KEY_PREFIX$cacheKey"
-        if (storageKey.length > MAX_PERSISTED_HERO_CACHE_KEY_LENGTH) return
-
-        ensurePersistedCacheBounded()
-        synchronized(persistedCacheLock) {
-            val updatedEntries = LinkedHashMap(persistedCacheEntries)
-            updatedEntries[storageKey] = meta.cachedAtMs
-            val removedKeys = buildSet {
-                while (updatedEntries.size > MAX_PERSISTED_HERO_CACHE_ENTRIES) {
-                    val oldestKey = updatedEntries.minByOrNull { it.value }?.key ?: break
-                    updatedEntries.remove(oldestKey)
-                    add(oldestKey)
-                }
-            }
-
-            DesktopDataStore.setKeys(mapOf(storageKey to meta), removedKeys)
-            persistedCacheEntries.clear()
-            persistedCacheEntries.putAll(updatedEntries)
-        }
-    }
-
-    private fun removePersistedHeroMeta(cacheKey: String) {
-        val storageKey = "$HERO_CACHE_KEY_PREFIX$cacheKey"
-        synchronized(persistedCacheLock) {
-            DesktopDataStore.removeKey(storageKey)
-            persistedCacheEntries.remove(storageKey)
-        }
-    }
 
     override fun cleanHeroTitle(title: String): String = TitleUtils.cleanProviderTitle(title).first
 
     override suspend fun prefetchTopHistory(topHistory: List<WatchHistory>, providers: List<MainAPI>) {
         withContext(Dispatchers.IO) {
-            ensurePersistedCacheBounded()
             for (history in topHistory) {
                 val provider = providers.find { it.name == history.apiName }
                 val cacheKey = "${history.apiName}_${history.showUrl}"
-                if (provider != null && !DetailsCache.containsKey(history.showUrl) && HeroCache.get(cacheKey) == null) {
-                    if (!prefetchingUrls.add(cacheKey)) continue
+                if (provider != null && !DetailsCache.containsKey(history.showUrl) && HeroCache.getOrLoadPersisted(cacheKey) == null) {
+                    if (!prefetchingHistoryUrls.add(cacheKey)) continue
                     try {
                         val raw = DetailsRepository.fetchRaw(provider, history.showUrl)
                         if (raw != null) {
@@ -115,7 +55,7 @@ class HeroRepositoryImpl : HeroRepository {
                     } catch (e: Exception) {
                         AppLogger.e("HeroRepository", "Failed to prefetch history item", e)
                     } finally {
-                        prefetchingUrls.remove(cacheKey)
+                        prefetchingHistoryUrls.remove(cacheKey)
                     }
                 }
             }
@@ -126,30 +66,46 @@ class HeroRepositoryImpl : HeroRepository {
         provider: MainAPI?,
         item: SearchResponse,
     ): Flow<HeroUpdate> = callbackFlow {
-        ensurePersistedCacheBounded()
         val cacheKey = "${provider?.name}_${item.url}"
-        var existing = HeroCache.get(cacheKey)
-        if (existing == null) {
-            val persisted = DesktopDataStore.getKey<HeroMeta>("$HERO_CACHE_KEY_PREFIX$cacheKey")
-            if (persisted != null && (System.currentTimeMillis() - persisted.cachedAtMs) < HERO_CACHE_TTL_MS) {
-                existing = persisted
-                HeroCache.put(cacheKey, existing)
-            } else if (persisted != null) {
-                removePersistedHeroMeta(cacheKey)
-            }
-        }
+        var existing = HeroCache.getOrLoadPersisted(cacheKey)
 
-        if (existing != null) {
+        val existingIsFresh = existing?.let { isHeroMetaFresh(it, System.currentTimeMillis()) } == true
+        val existingHasBackdrop = !existing?.backdropUrl.isNullOrBlank()
+        if (existing != null && (existingIsFresh || existingHasBackdrop)) {
             trySend(HeroUpdate.Meta(item.url, existing))
             val colorTarget = existing.backdropUrl ?: provider?.fixUrlNull(item.posterUrl)
             if (colorTarget != null) trySend(HeroUpdate.ColorTarget(item.url, colorTarget))
-            close()
-            return@callbackFlow
+            if (existingIsFresh) {
+                close()
+                return@callbackFlow
+            }
+        } else if (existing != null) {
+            // An expired negative result should not cause a poster to flash while it is retried.
+            HeroCache.remove(cacheKey)
+            existing = null
         }
 
         if (!prefetchingUrls.add(cacheKey)) {
             close()
             return@callbackFlow
+        }
+
+        val (cleanItemTitle, parsedYear) = TitleUtils.cleanProviderTitle(item.name)
+        val metaLock = Any()
+        var bestMeta: HeroMeta? = existing
+        var currentLoaded: LoadResponse? = null
+
+        fun publishMeta(candidate: HeroMeta, persist: Boolean = true): HeroMeta {
+            val merged = synchronized(metaLock) {
+                val proposed = mergeHeroMetaPreservingArtwork(candidate, bestMeta)
+                val stored = if (persist) HeroCache.putAndPersist(cacheKey, proposed) else proposed
+                bestMeta = stored
+                stored
+            }
+            trySend(HeroUpdate.Meta(item.url, merged))
+            val colorTarget = merged.backdropUrl ?: provider?.fixUrlNull(item.posterUrl)
+            if (colorTarget != null) trySend(HeroUpdate.ColorTarget(item.url, colorTarget))
+            return merged
         }
 
         try {
@@ -164,58 +120,139 @@ class HeroRepositoryImpl : HeroRepository {
                     else -> com.lagradost.cloudstream3.TvType.Movie
                 }
 
-                val (dummyTitle, parsedYear) = TitleUtils.cleanProviderTitle(item.name)
-                AppLogger.i("Enrichment", "[HERO] prefetch | raw='${item.name}' | clean='$dummyTitle' | type=$actualType | url=${item.url}")
+                AppLogger.i("Enrichment", "[HERO] prefetch | raw='${item.name}' | clean='$cleanItemTitle' | type=$actualType | url=${item.url}")
 
-                if (provider != null) {
-                    val dummy =
-                        provider.newMovieLoadResponse(
-                            name = item.name,
-                            url = item.url,
-                            type = actualType,
-                            dataUrl = item.url,
-                        ) {
-                            this.posterUrl = item.posterUrl
-                            if (this.year == null && parsedYear != null) this.year = parsedYear
-                        }
-
-                    HybridEnrichmentService.enrich(
-                        loaded = dummy,
-                        url = "dummy_${item.url}",
-                        fetchCast = false,
-                        onScreenshotsLoaded = {},
-                    )
-
-                    val backdropUrl = dummy.backgroundPosterUrl?.takeIf { it.isNotBlank() }?.let { provider.fixUrlNull(it) }
-                    val logoUrl = dummy.logoUrl?.takeIf { it.isNotBlank() }?.let { provider.fixUrlNull(it) }
-                    val title = dummy.name.takeIf { it.isNotBlank() && it != dummyTitle && it != item.name } ?: dummyTitle
-                    val tags = dummy.tags?.take(4) ?: emptyList()
-                    val plot = dummy.plot?.take(200)
-                    val score = dummy.score?.toString()
-
-                    val meta = HeroMeta(title, backdropUrl, logoUrl, tags, plot, score, dummy.year, dummy.type, dummy.contentRating, dummy.duration, cachedAtMs = System.currentTimeMillis())
-                    AppLogger.i("Enrichment", "[HERO] RESULT | title='$title' | backdrop=${backdropUrl != null} | logo=${logoUrl != null} | tags=$tags | score=$score")
-                    HeroCache.put(cacheKey, meta)
-                    storePersistedHeroMeta(cacheKey, meta)
-                    trySend(HeroUpdate.Meta(item.url, meta))
-
-                    val colorTarget = backdropUrl ?: provider.fixUrlNull(item.posterUrl)
-                    if (colorTarget != null) trySend(HeroUpdate.ColorTarget(item.url, colorTarget))
-                } else {
-                    val meta = HeroMeta(dummyTitle, null, null, emptyList(), null, null, null, null, null, null)
-                    HeroCache.put(cacheKey, meta)
-                    trySend(HeroUpdate.Meta(item.url, meta))
+                if (provider == null) {
+                    publishMeta(fallbackHeroMeta(cleanItemTitle, item), persist = false)
+                    return@withPermit
                 }
+
+                val providerDetails = loadProviderHeroDetails(provider, item)
+                val loaded = providerDetails ?: provider.newMovieLoadResponse(
+                    name = item.name,
+                    url = item.url,
+                    type = actualType,
+                    dataUrl = item.url,
+                ) {
+                    this.posterUrl = item.posterUrl
+                    if (this.year == null && parsedYear != null) this.year = parsedYear
+                }
+                currentLoaded = loaded
+                if (loaded.url.isBlank()) loaded.url = item.url
+                if (loaded.posterUrl.isNullOrBlank()) loaded.posterUrl = provider.fixUrlNull(item.posterUrl)
+                loaded.backgroundPosterUrl = provider.fixUrlNull(loaded.backgroundPosterUrl)
+                loaded.logoUrl = provider.fixUrlNull(loaded.logoUrl)
+                if (loaded.year == null && parsedYear != null) loaded.year = parsedYear
+
+                val providerMeta = heroMetaFromResponse(loaded, provider, cleanItemTitle, item.name)
+                if (!providerMeta.backdropUrl.isNullOrBlank()) {
+                    // Publish provider artwork immediately; logo and metadata enrichment continue
+                    // independently after the hero already has its preferred backdrop.
+                    publishMeta(providerMeta)
+                }
+
+                HybridEnrichmentService.enrich(
+                    loaded = loaded,
+                    url = if (providerDetails != null) item.url else "dummy_${item.url}",
+                    fetchCast = false,
+                    onScreenshotsLoaded = {},
+                    onBackdropLoaded = { backdropUrl ->
+                        val normalizedBackdrop = provider.fixUrlNull(backdropUrl)
+                        if (!normalizedBackdrop.isNullOrBlank()) {
+                            // Enrichers mutate the same LoadResponse concurrently. Publish the
+                            // discovered URL over the last stable snapshot; the complete metadata
+                            // is emitted after the pipeline finishes.
+                            val stableBase = synchronized(metaLock) { bestMeta }
+                                ?: fallbackHeroMeta(cleanItemTitle, item)
+                            val progressive = stableBase.copy(
+                                backdropUrl = normalizedBackdrop,
+                                cachedAtMs = System.currentTimeMillis(),
+                            )
+                            publishMeta(progressive)
+                        }
+                    },
+                )
+
+                val enrichedMeta = heroMetaFromResponse(loaded, provider, cleanItemTitle, item.name)
+                val finalMeta = publishMeta(enrichedMeta)
+                AppLogger.i(
+                    "Enrichment",
+                    "[HERO] RESULT | title='${finalMeta.title}' | backdrop=${!finalMeta.backdropUrl.isNullOrBlank()} | logo=${!finalMeta.logoUrl.isNullOrBlank()} | tags=${finalMeta.tags.orEmpty()}",
+                )
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            HeroCache.remove(cacheKey)
             AppLogger.e("Enrichment", "[HERO] CRASHED for '${item.name}' — ${e::class.simpleName}: ${e.message}", e)
+            val retained = synchronized(metaLock) { bestMeta }
+            if (retained != null && !retained.backdropUrl.isNullOrBlank()) {
+                trySend(HeroUpdate.Meta(item.url, retained))
+            } else {
+                val fallback = currentLoaded?.let { loaded ->
+                    provider?.let { heroMetaFromResponse(loaded, it, cleanItemTitle, item.name) }
+                } ?: fallbackHeroMeta(cleanItemTitle, item)
+                // A failure enables the poster fallback for this render, but is not cached as a
+                // confirmed miss; a later visit may retry the lookup.
+                trySend(HeroUpdate.Meta(item.url, fallback.copy(backdropUrl = null, cachedAtMs = 0L)))
+            }
         } finally {
             prefetchingUrls.remove(cacheKey)
         }
         close()
         awaitClose { }
     }.flowOn(Dispatchers.IO)
+
+    private suspend fun loadProviderHeroDetails(provider: MainAPI, item: SearchResponse): LoadResponse? {
+        val providerTimeout = provider.loadTimeoutMs
+            ?.takeIf { it > 0L }
+            ?.coerceAtMost(HERO_PROVIDER_LOAD_TIMEOUT_MS)
+            ?: HERO_PROVIDER_LOAD_TIMEOUT_MS
+        return SafePluginInvoker.invokeOrNull(
+            // MainAPI.load() may be unsupported by a provider's default implementation. Do not
+            // attribute this optional hero probe to the provider-wide circuit breaker.
+            tag = "PluginCall",
+            timeoutMs = providerTimeout,
+            penalizeOnTimeout = false,
+        ) { provider.load(item.url) }
+    }
+
+    private fun heroMetaFromResponse(
+        loaded: LoadResponse,
+        provider: MainAPI,
+        cleanItemTitle: String,
+        rawItemTitle: String,
+    ): HeroMeta {
+        val backdrop = provider.fixUrlNull(loaded.backgroundPosterUrl)?.takeIf { it.isNotBlank() }
+        val logo = provider.fixUrlNull(loaded.logoUrl)?.takeIf { it.isNotBlank() }
+        val title = loaded.name.takeIf {
+            it.isNotBlank() && it != cleanItemTitle && it != rawItemTitle
+        } ?: cleanItemTitle
+        return HeroMeta(
+            title = title,
+            backdropUrl = backdrop,
+            logoUrl = logo,
+            tags = loaded.tags?.take(4) ?: emptyList(),
+            plot = loaded.plot?.take(200),
+            score = loaded.score?.toString(),
+            year = loaded.year,
+            type = loaded.type,
+            contentRating = loaded.contentRating,
+            duration = loaded.duration,
+            cachedAtMs = System.currentTimeMillis(),
+        )
+    }
+
+    private fun fallbackHeroMeta(title: String, item: SearchResponse): HeroMeta = HeroMeta(
+        title = title,
+        backdropUrl = null,
+        logoUrl = null,
+        tags = emptyList(),
+        plot = null,
+        score = item.score?.toString(),
+        year = null,
+        type = item.type,
+        contentRating = null,
+        duration = null,
+        cachedAtMs = 0L,
+    )
 }

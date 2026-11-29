@@ -37,6 +37,7 @@ import coil3.compose.AsyncImage
 import coil3.request.crossfade
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.desktop.data.hero.heroPrefetchIndices
 import com.lagradost.cloudstream3.desktop.ui.DesktopDimens
 import com.lagradost.cloudstream3.desktop.ui.components.LocalDesktopTheme
 import com.lagradost.cloudstream3.desktop.ui.theme.AppearanceConfig
@@ -81,18 +82,45 @@ fun HomeHeroCarousel(
         }
     }
 
-    LaunchedEffect(items) {
-        items.take(8).forEachIndexed { index, item ->
-            if (index > 0) delay(300L)
-            onPrefetchHeroItem(provider, item)
+    LaunchedEffect(displayItems, currentIndex, provider) {
+        heroPrefetchIndices(displayItems.size, currentIndex).forEachIndexed { offset, index ->
+            if (offset > 0) delay(300L)
+            displayItems.getOrNull(index)?.let { item ->
+                onPrefetchHeroItem(provider, item)
+            }
         }
     }
 
-    LaunchedEffect(currentIndex) {
-        val currentItem = displayItems.getOrNull(currentIndex)
-        val currentMeta = currentItem?.let { heroMetaMap[it.url] }
-        val colorSourceUrl = currentMeta?.backdropUrl ?: provider?.fixUrlNull(currentItem?.posterUrl)
+    val selectedItem = displayItems.getOrNull(currentIndex)
+    val selectedMeta = selectedItem?.let { heroMetaMap[it.url] }
+    LaunchedEffect(currentIndex, selectedItem?.url, selectedMeta?.backdropUrl, selectedMeta != null) {
+        val backdrop = selectedMeta?.backdropUrl?.takeIf { it.isNotBlank() }
+        val colorSourceUrl = backdrop
+            ?: if (selectedMeta != null) provider?.fixUrlNull(selectedItem?.posterUrl) else null
         onHeroBackgroundChanged(colorSourceUrl)
+    }
+
+    val platformContext = coil3.compose.LocalPlatformContext.current
+    val preloadedBackdropUrls = remember(displayItems, provider?.name) { mutableSetOf<String>() }
+    LaunchedEffect(currentIndex, displayItems, heroMetaMap, provider) {
+        val imageLoader = coil3.SingletonImageLoader.get(platformContext)
+        heroPrefetchIndices(displayItems.size, currentIndex).forEach { index ->
+            val item = displayItems.getOrNull(index) ?: return@forEach
+            val rawBackdrop = heroMetaMap[item.url]?.backdropUrl?.takeIf { it.isNotBlank() }
+                ?: return@forEach
+            val backdropUrl = provider?.fixUrlNull(rawBackdrop) ?: rawBackdrop
+            val enhancedBackdropUrl =
+                com.lagradost.cloudstream3.desktop.utils.ImageUtils.enhanceBackdropUrl(backdropUrl)
+                    ?: backdropUrl
+            if (preloadedBackdropUrls.add(enhancedBackdropUrl)) {
+                val request = coil3.request.ImageRequest.Builder(platformContext)
+                    .data(enhancedBackdropUrl)
+                    .memoryCachePolicy(coil3.request.CachePolicy.DISABLED)
+                    .decoderFactory(coil3.decode.BlackholeDecoder.Factory())
+                    .build()
+                imageLoader.enqueue(request)
+            }
+        }
     }
 
     val windowInfo = androidx.compose.ui.platform.LocalWindowInfo.current
@@ -159,7 +187,7 @@ fun HomeHeroCarousel(
             val posterUrl = provider?.fixUrlNull(item.posterUrl)
             val meta = heroMetaMap[item.url]
             val backdropUrl = meta?.backdropUrl?.takeIf { it.isNotBlank() }
-            val ambientBg = backdropUrl ?: posterUrl
+            val ambientBg = backdropUrl ?: posterUrl.takeIf { meta != null }
 
             Box(modifier = Modifier.fillMaxSize()) {
                 HeroBackdropLayer(
@@ -273,6 +301,17 @@ private fun HeroBackdropLayer(
             },
     ) {
         val enhancedAmbientBg = remember(ambientBg) { com.lagradost.cloudstream3.desktop.utils.ImageUtils.enhanceBackdropUrl(ambientBg) }
+        if (enhancedAmbientBg == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(Color(0xFF101821), Color(0xFF090C11)),
+                        ),
+                    ),
+            )
+        }
         if (enhancedAmbientBg != null) {
             AsyncImage(
                 model = coil3.request.ImageRequest.Builder(coil3.compose.LocalPlatformContext.current)

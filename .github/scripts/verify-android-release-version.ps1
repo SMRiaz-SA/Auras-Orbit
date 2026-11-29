@@ -4,10 +4,16 @@ param(
 
     [string] $Repository = 'SMRiaz-SA/Auras-Orbit',
 
-    [switch] $AllowPublishedStableRerun
+    [switch] $AllowPublishedStableRerun,
+
+    [switch] $SkipPublishedReleaseCheck
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ($SkipPublishedReleaseCheck -and $env:GITHUB_ACTIONS -ceq 'true') {
+    throw 'The published-release comparison can only be skipped for local builds, not in GitHub Actions.'
+}
 
 function ConvertTo-LegacyAndroidVersionCode([string] $Version) {
     if ($Version -notmatch '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$') {
@@ -82,6 +88,11 @@ $legacyVersion = ($legacyVersionLines[0] -split '=', 2)[1].Trim()
 $legacyCode = ConvertTo-LegacyAndroidVersionCode $legacyVersion
 if ($candidateCode -le $legacyCode) {
     throw "Android release '$ExpectedVersion' (versionCode $candidateCode) must be greater than the explicit legacy Android reference version '$legacyVersion' (versionCode $legacyCode)."
+}
+
+if ($SkipPublishedReleaseCheck) {
+    Write-Host "Local Android release version checks passed: $ExpectedVersion ($candidateCode) matches desktop APP_VERSION and ORBIT_RELEASE_VERSION_NAME, is higher than legacy Android reference $legacyVersion ($legacyCode), and published stable releases were not queried."
+    return
 }
 
 $headers = @{

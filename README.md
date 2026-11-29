@@ -8,18 +8,16 @@ Auras Orbit brings the providers you choose into a personal discovery and watch 
 
 Auras Orbit is an independent client. It does not host media or curate provider catalogs. You choose which extensions and add-ons to use, and their catalogs, links, and availability determine what you can find.
 
-**Current desktop and Android stable release:** **1.0.0.12** (2026-11-23)<br>
-**Latest public release:** **1.0.0.12**<br>
-**Local Android candidate:** **1.0.0.13** (unpublished; desktop remains at 1.0.0.12 with no desktop code changes)<br>
-**Candidate verification (2026-11-28):** The Android-only `1.0.0.13` candidate remains local and unpublished. `:app:testDebugUnitTest` passed all 216 tests and `:app:assembleRelease` succeeded. The APK SHA-256 is `C55540E1A99FD2CF610B76285F8645A4BC17FA3C25B8C88E59CDAFD326A3473E`; it is installed on the TV and Pixel phone AVDs at version code `100000013`. Pixel acceptance passed direct-MP4 preview display/cleanup, hidden-control double-tap rewind/advance, PiP seeks/play/pause/exit, blocked-transfer cancellation cleanup, and fixture playback UI. TV MobLand S1E10 recap was declined without seeking; TalkBack exposed Continue Watching actions and labels. Live-stream interruption testing still needs a suitable provider stream, and the TV document picker resolves only to Android's `DocumentsStub`; **both are unverified, non-blocking follow-ups and neither blocks release**. The connected USB phone was not tested or modified. See the [feature TODO](V1.0.0.13_FEATURE_GAP_TODO.md) for follow-up details, and the [current project status report](PROJECT_STATUS_REPORT_2026-11-28.md) for release disposition. No desktop code changed; desktop remains `1.0.0.12`. Jellyfin, casting, and Zoom remain deferred.<br>
-**Publication status:** No GitHub publication, commit, tag, or release was made.<br>
-**Legacy Android updater reference:** **1.0.0.06**<br>
-**GitHub Releases:** [Windows and Android downloads](https://github.com/SMRiaz-SA/Auras-Orbit/releases)<br>
-**Candidate highlights:** Make Android Home shelf pagination scroll-driven and RTL-aware; improve TV navigation/player behavior; and keep phone Home and title artwork stable while provider backdrops load. These candidate changes are local and unpublished.<br>
+**Latest public desktop and Android release:** **1.0.0.12** (2026-11-23)<br>
+**Coordinated local candidate:** **1.0.0.13**, unpublished (Android version code `100000013`)<br>
+**Candidate scope:** Android Home featured metadata and captions, View All spacing, title-page artwork and navigation updates; desktop Home hero artwork lookup, prefetching and persistent caching. The desktop Help & Manual now documents artwork sources, loading, caching and fallback behavior.<br>
+**Local deliverables:** Windows installer, portable ZIP, Android APK and source ZIP are built and verified locally. Sizes and SHA-256 values are in the [current project status report](PROJECT_STATUS_REPORT_2026-11-29.md). No GitHub release, push or tag was made.<br>
+**Candidate highlights:** Android Home cards show available title logos, metadata and synopsis with asynchronous lookup; captions include type, year and rating, with gold stars and balanced View All grids. Desktop Home checks provider details for backdrops before metadata enrichment, preloads upcoming slides and retains resolved backdrop metadata for later visits. Text or poster fallbacks remain available when artwork is missing.<br>
 **Platform:** Windows 10 or 11, 64-bit; Android phones and TVs<br>
-**Downloads:** Windows installer and portable ZIP plus Android APK are listed on the [GitHub Releases page](https://github.com/SMRiaz-SA/Auras-Orbit/releases).<br>
+**Public downloads:** [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases)<br>
+**Legacy Android updater reference:** **1.0.0.06**<br>
 **Changelog:** [Release history](CHANGELOG.md)<br>
-**Optional integrations:** Jellyfin and casting are deferred and are not requirements for the current Android candidate.<br>
+**Deferred:** Jellyfin, casting and Zoom are outside this candidate.<br>
 
 ## Navigate this guide
 
@@ -137,14 +135,14 @@ For release packaging, the helper script below runs formatting checks, compilati
 ~~~powershell
 git clone https://github.com/SMRiaz-SA/Auras-Orbit.git
 cd Auras-Orbit
-pwsh -File .\.github\scripts\build-local-deliverables.ps1
+pwsh -File .\.github\scripts\build-local-deliverables.ps1 -SkipPublishedReleaseCheck
 ~~~
 
-The full local packaging helper builds and verifies the portable app, Windows installer, Android release APK, and a source ZIP containing the public source tree. It also runs formatting, compilation, JVM and native tests. To refresh only the source ZIP without GitHub version checks, signing setup, builds, or tests, run `powershell -NoProfile -File .github/scripts/build-local-deliverables.ps1 -SourceArchiveOnly -ForceArchives`. The current Android application is in **android/**; **android-reference/** is retained as the legacy compatibility source and updater reference.
+The full local packaging helper builds and verifies the portable app, Windows installer, Android release APK, and a source ZIP containing the public source tree. It also runs formatting, compilation, JVM and native tests. `-SkipPublishedReleaseCheck` skips only the public-release API comparison; local version parity, version bounds, signing, packaging, and artifact checks remain enabled. The switch is rejected in GitHub Actions. To refresh only the source ZIP without a GitHub check, signing setup, builds, or tests, run `powershell -NoProfile -File .github/scripts/build-local-deliverables.ps1 -SourceArchiveOnly -ForceArchives`. The current Android application is in **android/**; **android-reference/** is retained as the legacy compatibility source and updater reference.
 
 GitHub Actions CI runs on pushes to **main**, pull requests, and manual dispatches using GitHub-hosted Windows x64 runners. It checks formatting, runs JVM and native tests, builds and verifies a test portable app, and uploads test reports. The separate release workflow runs for version tags beginning with **v** and attaches the Android APK.
 
-The portable application tree includes the WebView2 SDK and required license and provenance notices under **legal/**. The Gradle wrapper pins its version and distribution checksum. Local Maven repositories are disabled unless explicitly enabled with **-PuseMavenLocal=true**. Set **APP_VERSION** in the repository's **gradle.properties** for the Windows application and installer. The Android release version is set separately with **ORBIT_RELEASE_VERSION_NAME** in **android/gradle.properties**; both release paths compare it with published stable versions and require a strictly higher numeric version.
+The portable application tree includes the WebView2 SDK and required license and provenance notices under **legal/**. The Gradle wrapper pins its version and distribution checksum. Local Maven repositories are disabled unless explicitly enabled with **-PuseMavenLocal=true**. Set **APP_VERSION** in the repository's **gradle.properties** for the Windows application and installer. The Android release version is set separately with **ORBIT_RELEASE_VERSION_NAME** in **android/gradle.properties**; the two values must match, and each must remain above the legacy Android version. Standard invocations also compare with published stable versions; the local-only switch skips that network comparison.
 
 ### Android build foundation
 
@@ -153,10 +151,10 @@ The current Android app has a separate Gradle root in **android/** and retains a
 Build and verify local deliverables from the repository root. The Android build reads the existing local signing properties automatically; environment variables can still override them when needed:
 
 ~~~powershell
-pwsh -File .\.github\scripts\build-local-deliverables.ps1
+pwsh -File .\.github\scripts\build-local-deliverables.ps1 -SkipPublishedReleaseCheck
 ~~~
 
-The helper compares the Android version against published stable GitHub releases, builds **:app:assembleRelease** from **android/**, and verifies the APK's embedded package/version, established legacy signer, native libraries, and ZIP alignment. It writes both the numeric updater asset and generic Android APK under **desktop-app/build/outputs/**. The command builds locally and does not publish a release.
+The helper checks local desktop/Android version parity, builds **:app:assembleRelease** from **android/**, and verifies the APK's embedded package/version, established legacy signer, native libraries, and ZIP alignment. With the default options it also checks published stable releases; `-SkipPublishedReleaseCheck` omits that read-only API request. It writes both the numeric updater asset and generic Android APK under **desktop-app/build/outputs/**. The command builds locally and does not publish a release.
 
 ## Acknowledgements
 

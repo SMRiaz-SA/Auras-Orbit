@@ -1,5 +1,6 @@
 package com.auras.orbit.providers
 
+import android.app.AlertDialog
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
@@ -7,7 +8,9 @@ import android.content.res.Configuration
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
 import android.widget.TextView
+import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -33,13 +36,17 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.plugins.BasePlugin
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -131,6 +138,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
         assertFalse("APIHolder must not already contain this fixture provider",
             APIHolder.INSTANCE.allProviders.any { it === fixtureApi })
         fixtureApi.firstHomePageHasNext = true
+        fixtureApi.pauseFirstHomePage = true
 
         val markerDirectory = File(target.cacheDir, FIXTURE_DIRECTORY_NAME)
         assertTrue("the fixture marker directory is app-private",
@@ -155,9 +163,31 @@ class HomeFeedRouteRetentionInstrumentationTest {
         selectionStore.setSelectedProviderIds(profileId, listOf(providerId), listOf(providerId))
         onMain { invokeRender(shell!!) }
 
-        await("the selected provider Home shelf must arrive") {
-            findText(shell!!, SHELF_TITLE) != null
+        await("the fixture provider must start its initial Home request") {
+            fixtureApi.homeRequests.size == 1
         }
+        val homeScrollBeforeResult = findTagged(shell!!, "route_page_scroll")
+            ?: throw AssertionError("the Home scroll host must be mounted before provider results")
+        val homePageBeforeResult = homeScrollBeforeResult.let { scroll ->
+            (scroll as? ViewGroup)?.getChildAt(0)
+                ?: throw AssertionError("the Home page body must be mounted before provider results")
+        }
+        val featuredHostBeforeResult = findTagged(shell!!, "home_featured_host")
+            ?: throw AssertionError("the stable featured host must be mounted before provider results")
+        fixtureApi.releaseFirstHomePage()
+
+        try {
+            await("the selected provider Home shelf must arrive") {
+                findText(shell!!, SHELF_TITLE) != null
+            }
+        } catch (failure: AssertionError) {
+            throw AssertionError(
+                "Initial Home shelf diagnostics: ${homeFeedDiagnostics(shell!!)}", failure)
+        }
+        assertSame("initial provider results update the existing Home page body",
+            homePageBeforeResult, (homeScrollBeforeResult as ViewGroup).getChildAt(0))
+        assertSame("initial provider results fill the existing featured host",
+            featuredHostBeforeResult, findTagged(shell!!, "home_featured_host"))
         await("Home requests background details for only its selected hero title") {
             var heroBackgroundReady = false
             onMain {
@@ -168,8 +198,12 @@ class HomeFeedRouteRetentionInstrumentationTest {
             }
             heroBackgroundReady
         }
-        assertEquals("the selected hero should load one provider title's metadata",
-            listOf("$FIXTURE_TITLE_URL/short"), fixtureApi.detailsRequests.toList())
+        val initialHeroDetailRequests = fixtureApi.detailsRequests.toList()
+        assertTrue("the selected hero must request its own provider details",
+            initialHeroDetailRequests.contains("$FIXTURE_TITLE_URL/short"))
+        assertEquals("the selected hero and its two prefetch candidates load once",
+            listOf("$FIXTURE_TITLE_URL/short", "$FIXTURE_TITLE_URL/0", "$FIXTURE_TITLE_URL/1"),
+            initialHeroDetailRequests)
         val heroArtworkTags = ArrayList<String>()
         onMain {
             val heroState = readField(shell!!, "homeFeaturedDetailsState")
@@ -186,24 +220,51 @@ class HomeFeedRouteRetentionInstrumentationTest {
         assertTrue("background artwork overlays the poster while preserving poster fallback; "
                 + "targets=$heroArtworkTags",
             heroArtworkTags.size >= 2)
+        val shortTitleTile = findView(shell!!.window.decorView) {
+            it.contentDescription?.toString() == "$TITLE Short, from $PROVIDER_NAME"
+        } ?: throw AssertionError("the provider short-title tile must be mounted")
+        assertNull("hero detail metadata must not supply a Home poster caption year",
+            findView(shortTitleTile) {
+                it is TextView && it.text?.toString() == HERO_DETAILS_YEAR.toString()
+            })
+        val longTitleTile = findView(shell!!.window.decorView) {
+            it.contentDescription?.toString() == "$TITLE 0, from $PROVIDER_NAME"
+        } ?: throw AssertionError("the provider long-shelf first tile must be mounted")
+        assertNotNull("a non-empty provider item year remains visible in its caption",
+            findView(longTitleTile) {
+                it is TextView && it.text?.toString() == "2026"
+            })
         onMain { invokeRender(shell!!) }
         instrumentation.waitForIdleSync()
         assertEquals("recomposing Home with a fresh CS3 adapter must not reload hero details",
-            1, fixtureApi.detailsRequests.size)
+            initialHeroDetailRequests, fixtureApi.detailsRequests.toList())
+        val homePageBeforePagination = (findTagged(shell!!, "route_page_scroll") as? ViewGroup)
+            ?.getChildAt(0)
+            ?: throw AssertionError("the Home page body must remain mounted before pagination")
         instrumentation.waitForIdleSync()
         SystemClock.sleep(750L)
         assertEquals("attaching a short Home rail must not fetch its next page automatically",
             listOf("1:$MAIN_PAGE_NAME"), fixtureApi.homeRequests.toList())
-        val rail = findView(shell!!.window.decorView) {
-            it is RecyclerView && it.tag is String
-                && (it.tag as String).startsWith("provider_rail_view_")
-                && it.adapter?.itemCount == HOME_ITEM_COUNT
-        } as? RecyclerView ?: throw AssertionError("the provider Home rail must be mounted")
+        val rail = findHomeRail(shell!!, LONG_SHELF_TITLE)
+            ?: throw AssertionError("the provider Home rail must be mounted")
+        val siblingRail = findHomeRail(shell!!, SHELF_TITLE)
+            ?: throw AssertionError("the sibling Home rail must be mounted")
+        val railAdapterBeforeAppend = rail.adapter
+            ?: throw AssertionError("the target Home rail adapter must be mounted")
+        val siblingAdapterBeforeAppend = siblingRail.adapter
+            ?: throw AssertionError("the sibling Home rail adapter must be mounted")
+        assertSame("the route scroll remains the original host after initial delivery",
+            homeScrollBeforeResult, findTagged(shell!!, "route_page_scroll"))
+        assertEquals("the target rail begins with its first-page items",
+            HOME_ITEM_COUNT, rail.adapter?.itemCount)
+        assertEquals("the sibling rail has its single first-page item",
+            1, siblingRail.adapter?.itemCount)
         onMain {
             rail.layoutDirection = View.LAYOUT_DIRECTION_RTL
             rail.requestLayout()
         }
         instrumentation.waitForIdleSync()
+        fixtureApi.pauseSecondHomePage = true
         var observedScrollDx = 0
         var laterAdapterItemsWereVisible = false
         onMain {
@@ -227,13 +288,122 @@ class HomeFeedRouteRetentionInstrumentationTest {
         await("scrolling toward the end of an RTL Home rail loads its next page") {
             fixtureApi.homeRequests.size == 2
         }
-        assertEquals("one user scroll loads exactly one Home continuation",
-            listOf("1:$MAIN_PAGE_NAME", "2:$MAIN_PAGE_NAME"), fixtureApi.homeRequests.toList())
+        onMain {
+            val viewAll = findHomeViewAllButton(shell!!, LONG_SHELF_TITLE)
+                ?: throw AssertionError("the target shelf View all action must be mounted")
+            assertTrue("the target shelf opens its expanded View all grid", viewAll.performClick())
+        }
+        await("the expanded Home grid must be mounted while page two is loading") {
+            readField(shell!!, "expandedHomeRailList") is RecyclerView
+        }
+        val expandedList = readField(shell!!, "expandedHomeRailList") as RecyclerView
+        val expandedAdapter = expandedList.adapter
+            ?: throw AssertionError("the expanded Home grid adapter must be mounted")
+        assertEquals("the expanded grid has one loading footer after its first page",
+            HOME_ITEM_COUNT + 1, expandedAdapter.itemCount)
+        assertEquals("the loading footer occupies exactly the final grid row", 1,
+            expandedAdapter.getItemViewType(HOME_ITEM_COUNT))
+        val expandedAdapterChanges = CopyOnWriteArrayList<String>()
+        onMain {
+            expandedAdapter.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
+                override fun onItemRangeInserted(positionStart: Int, itemCount: Int) {
+                    expandedAdapterChanges.add("inserted:$positionStart:$itemCount")
+                }
+
+                override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) {
+                    expandedAdapterChanges.add("removed:$positionStart:$itemCount")
+                }
+
+                override fun onItemRangeChanged(positionStart: Int, itemCount: Int) {
+                    expandedAdapterChanges.add("changed:$positionStart:$itemCount")
+                }
+            })
+        }
+        fixtureApi.releaseSecondHomePage()
+        val expandedState = readField(expandedAdapter, "state")
+            ?: throw AssertionError("the expanded adapter must retain its Home rail state")
+        await("the first page-two attempt updates the existing footer to failure") {
+            readField(expandedState, "failed") == true
+                && expandedAdapterChanges.contains("changed:$HOME_ITEM_COUNT:1")
+        }
+        assertEquals("failure keeps exactly one expanded-grid status footer",
+            HOME_ITEM_COUNT + 1, expandedAdapter.itemCount)
+        assertEquals("the failed status still occupies the final grid row", 1,
+            expandedAdapter.getItemViewType(HOME_ITEM_COUNT))
+        assertEquals("failure changes the existing footer in place",
+            listOf("changed:$HOME_ITEM_COUNT:1"), expandedAdapterChanges.toList())
+
+        fixtureApi.pauseSecondHomePageRetry = true
+        onMain { expandedList.scrollToPosition(HOME_ITEM_COUNT) }
+        await("the failed expanded-grid footer exposes its Retry action") {
+            findView(expandedList) {
+                it is Button && it.text?.toString() == "Retry"
+            } != null
+        }
+        val retryButton = findView(expandedList) {
+            it is Button && it.text?.toString() == "Retry"
+        } as? Button ?: throw AssertionError("the expanded-grid Retry action must be available")
+        onMain { assertTrue("the failed Home page can be retried", retryButton.performClick()) }
+        await("the provider must start the retry request") { fixtureApi.homeRequests.size == 3 }
+        assertEquals("retry keeps exactly one expanded-grid loading footer",
+            HOME_ITEM_COUNT + 1, expandedAdapter.itemCount)
+        assertEquals("retry keeps the status row at the end of the grid", 1,
+            expandedAdapter.getItemViewType(HOME_ITEM_COUNT))
+        assertEquals("failure and retry each update the same footer once", 2,
+            expandedAdapterChanges.count { it == "changed:$HOME_ITEM_COUNT:1" })
+
+        val railViewportBeforeAppend = onMainValue { horizontalRailViewportAnchors(rail) }
+        assertFalse("the target rail has visible item anchors before append",
+            railViewportBeforeAppend.isEmpty())
+        fixtureApi.releaseSecondHomePageRetry()
+        await("the retry appends unique items and removes its loading footer") {
+            rail.adapter?.itemCount == HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT
+                && expandedAdapter.itemCount == HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT
+        }
+        assertEquals("expanded grid removes one footer before the page append",
+            1, expandedAdapterChanges.count { it == "removed:$HOME_ITEM_COUNT:1" })
+        assertEquals("expanded grid receives one precise page-two range insert",
+            1, expandedAdapterChanges.count {
+                it == "inserted:$HOME_ITEM_COUNT:$HOME_NEXT_PAGE_ITEM_COUNT"
+            })
+        assertEquals("failure, retry, and success reuse one expanded footer row",
+            listOf("changed:$HOME_ITEM_COUNT:1", "changed:$HOME_ITEM_COUNT:1",
+                "removed:$HOME_ITEM_COUNT:1",
+                "inserted:$HOME_ITEM_COUNT:$HOME_NEXT_PAGE_ITEM_COUNT"),
+            expandedAdapterChanges.toList())
+        assertEquals("the expanded grid ends with page-two items and no footer",
+            HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT, expandedAdapter.itemCount)
+        assertSame("page-two append keeps the same Home page body",
+            homePageBeforePagination, (homeScrollBeforeResult as ViewGroup).getChildAt(0))
+        assertSame("page-two append keeps the target RecyclerView mounted",
+            rail, findHomeRail(shell!!, LONG_SHELF_TITLE))
+        assertSame("page-two append keeps the target adapter mounted",
+            railAdapterBeforeAppend, rail.adapter)
+        assertSame("page-two append keeps the sibling RecyclerView mounted",
+            siblingRail, findHomeRail(shell!!, SHELF_TITLE))
+        assertSame("page-two append keeps the sibling adapter mounted",
+            siblingAdapterBeforeAppend, siblingRail.adapter)
+        assertTrue("the Home route scroll host remains attached", homeScrollBeforeResult.isAttachedToWindow)
+        assertTrue("the target rail remains attached", rail.isAttachedToWindow)
+        assertTrue("the sibling rail remains attached", siblingRail.isAttachedToWindow)
+        assertEquals("appending preserves visible RTL item positions and screen bounds",
+            railViewportBeforeAppend, onMainValue { horizontalRailViewportAnchors(rail) })
+        assertEquals("the second page is observable as a precise append",
+            HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT, rail.adapter?.itemCount)
+        assertEquals("the user scroll starts one continuation and its explicit retry",
+            listOf("1:$MAIN_PAGE_NAME", "2:$MAIN_PAGE_NAME", "2:$MAIN_PAGE_NAME"),
+            fixtureApi.homeRequests.toList())
         val initialBatch = readField(shell!!, "homeProviderBatch")
         assertNotNull("Home must own a loaded provider batch", initialBatch)
-        assertEquals("the provider receives one initial Home request and one continuation",
-            listOf("1:$MAIN_PAGE_NAME", "2:$MAIN_PAGE_NAME"),
+        assertEquals("the provider receives one initial Home request and retries page two once",
+            listOf("1:$MAIN_PAGE_NAME", "2:$MAIN_PAGE_NAME", "2:$MAIN_PAGE_NAME"),
             fixtureApi.homeRequests.toList())
+        onMain {
+            (readField(shell!!, "expandedHomeRailDialog") as? AlertDialog)?.dismiss()
+        }
+        await("the expanded grid closes before route navigation") {
+            readField(shell!!, "expandedHomeRailDialog") == null
+        }
 
         clickRoute("nav_SEARCH", ShellRoute.SEARCH)
         clickRoute("nav_LIBRARY", ShellRoute.LIBRARY)
@@ -295,7 +465,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 activityBeforeOrientationChange.isDestroyed)
             assertSame("orientation changes retain the same Home provider batch", initialBatch,
                 readField(activityBeforeOrientationChange, "homeProviderBatch"))
-            assertEquals("orientation changes do not repeat Home requests", 2,
+            assertEquals("orientation changes do not repeat Home requests", 3,
                 fixtureApi.homeRequests.size)
         } finally {
             if (!activityBeforeOrientationChange.isDestroyed) {
@@ -306,14 +476,14 @@ class HomeFeedRouteRetentionInstrumentationTest {
         }
 
         invokeMetadataChanged("unrelated-profile")
-        assertEquals("metadata for another profile does not reload this Home feed", 2,
+        assertEquals("metadata for another profile does not reload this Home feed", 3,
             fixtureApi.homeRequests.size)
 
         invokeMetadataChanged(profileId)
         await("a real provider metadata change must refresh Home") {
-            fixtureApi.homeRequests.size == 3 && findText(shell!!, SHELF_TITLE) != null
+            fixtureApi.homeRequests.size == 4 && findText(shell!!, SHELF_TITLE) != null
         }
-        assertEquals("the metadata refresh starts one replacement request", 3,
+        assertEquals("the metadata refresh starts one replacement request", 4,
             fixtureApi.homeRequests.size)
         assertTrue("the metadata refresh replaces the old Home batch",
             readField(shell!!, "homeProviderBatch") !== initialBatch)
@@ -321,6 +491,9 @@ class HomeFeedRouteRetentionInstrumentationTest {
 
     @After
     fun rollbackFixtureAndRestorePreferences() {
+        fixtureApi.releaseFirstHomePage()
+        fixtureApi.releaseSecondHomePage()
+        fixtureApi.releaseSecondHomePageRetry()
         val activity = shell
         if (activity != null && !activity.isDestroyed) {
             onMain { activity.finish() }
@@ -384,7 +557,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
         }
         assertSame("route changes retain the same provider batch", initialBatch,
             readField(shell!!, "homeProviderBatch"))
-        assertEquals("route changes do not reload the selected provider after pagination", 2,
+        assertEquals("route changes do not reload the selected provider after pagination", 3,
             fixtureApi.homeRequests.size)
     }
 
@@ -568,6 +741,137 @@ class HomeFeedRouteRetentionInstrumentationTest {
         instrumentation.runOnMainSync(action)
     }
 
+    private fun <T> onMainValue(action: () -> T): T {
+        var result: T? = null
+        instrumentation.runOnMainSync { result = action() }
+        @Suppress("UNCHECKED_CAST")
+        return result as T
+    }
+
+    private fun findHomeRail(activity: OrbitShellActivity, sectionTitle: String): RecyclerView? {
+        val heading = findText(activity, sectionTitle) ?: return null
+        var parent = heading.parent
+        while (parent is View) {
+            val rail = findView(parent) {
+                it is RecyclerView && it.tag is String
+                    && (it.tag as String).startsWith("provider_rail_view_")
+            } as? RecyclerView
+            if (rail != null) return rail
+            parent = parent.parent
+        }
+        return null
+    }
+
+    private fun findHomeViewAllButton(activity: OrbitShellActivity, sectionTitle: String): View? {
+        val heading = findText(activity, sectionTitle) ?: return null
+        var parent = heading.parent
+        while (parent is View) {
+            val action = findView(parent) {
+                (it.tag as? String)?.startsWith("home_view_all_") == true
+            }
+            if (action != null) return action
+            parent = parent.parent
+        }
+        return null
+    }
+
+    private data class RailViewportAnchor(
+        val adapterPosition: Int,
+        val leftOnScreen: Int,
+        val rightOnScreen: Int,
+    )
+
+    private fun horizontalRailViewportAnchors(rail: RecyclerView): List<RailViewportAnchor> {
+        val layoutManager = rail.layoutManager as? LinearLayoutManager ?: return emptyList()
+        val first = layoutManager.findFirstVisibleItemPosition()
+        val last = layoutManager.findLastVisibleItemPosition()
+        if (first < 0 || last < 0) return emptyList()
+        return listOf(first, last).distinct().mapNotNull { position ->
+            val child = layoutManager.findViewByPosition(position) ?: return@mapNotNull null
+            val location = IntArray(2)
+            child.getLocationOnScreen(location)
+            RailViewportAnchor(position, location[0], location[0] + child.width)
+        }
+    }
+
+    private fun homeFeedDiagnostics(activity: OrbitShellActivity): String = onMainValue {
+        fun field(instance: Any?, name: String): Any? = try {
+            if (instance == null) "<no instance>" else readField(instance, name)
+        } catch (error: Throwable) {
+            "<${error.javaClass.simpleName}: ${error.message}>"
+        }
+
+        fun outcomes(value: Any?): String {
+            val entries = value as? List<*> ?: return value?.toString() ?: "<null>"
+            return entries.joinToString(prefix = "[", postfix = "]") { outcome ->
+                val provider = field(outcome, "provider")
+                val providerId = field(provider, "id")
+                "{id=$providerId, status=${field(outcome, "status")}, message=${field(outcome, "message")}}"
+            }
+        }
+
+        fun rendered(value: Any?): String {
+            val entries = value as? Map<*, *> ?: return value?.toString() ?: "<null>"
+            return entries.entries.joinToString(prefix = "{", postfix = "}") { entry ->
+                val outcome = entry.value
+                "${entry.key}={status=${field(outcome, "status")}, message=${field(outcome, "message")}}"
+            }
+        }
+
+        fun descendantTexts(root: View): String {
+            val labels = ArrayList<String>()
+            fun collect(view: View) {
+                if (view is TextView) view.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.let(labels::add)
+                if (view is ViewGroup) for (index in 0 until view.childCount) {
+                    collect(view.getChildAt(index))
+                }
+            }
+            collect(root)
+            return labels.take(20).joinToString(" | ")
+        }
+
+        val hosts = field(activity, "homeProviderFeedHosts") as? Map<*, *>
+        val hostDetails = hosts?.entries?.joinToString(prefix = "[", postfix = "]") { entry ->
+            val host = entry.value as? View
+            val tag = host?.tag as? String
+            val mounted = tag?.let { findTagged(activity, it) }
+            "{id=${entry.key}, attached=${host?.isAttachedToWindow}, " +
+                "tagMatchesMounted=${host != null && host === mounted}, " +
+                "text=${host?.let(::descendantTexts) ?: "<no host>"}}"
+        } ?: "<no host map>"
+        val feedsHost = field(activity, "homeProviderFeedsHost") as? View
+        val feedsHostTag = feedsHost?.tag as? String
+        val feedsHostMounted = feedsHostTag?.let { findTagged(activity, it) }
+        val shellState = field(activity, "shellState")
+        val route = try {
+            shellState?.javaClass?.getMethod("getRoute")?.invoke(shellState)
+        } catch (error: Throwable) {
+            "<${error.javaClass.simpleName}: ${error.message}>"
+        }
+        val selectedKey = try {
+            OrbitShellActivity::class.java.getDeclaredMethod(
+                "selectedHomeProviderBatchKey", String::class.java).apply { isAccessible = true }
+                .invoke(activity, fixtureProfileId)
+        } catch (error: Throwable) {
+            "<${error.javaClass.simpleName}: ${error.message}>"
+        }
+        listOf(
+            "requests=${fixtureApi.homeRequests.toList()}",
+            "outcomes=${outcomes(field(activity, "homeProviderOutcomes"))}",
+            "profileConfirmed=${field(activity, "profileConfirmed")}",
+            "route=$route",
+            "providerTitleDetailsOpen=${field(activity, "providerTitleDetailsOpen")}",
+            "batchGeneration=${field(activity, "homeProviderBatchGeneration")}",
+            "batchKey=${field(activity, "homeProviderBatchKey")}",
+            "selectedHomeBatchKey=$selectedKey",
+            "feedsHostAttached=${feedsHost?.isAttachedToWindow}, " +
+                "feedsHostTagMatchesMounted=${feedsHost != null && feedsHost === feedsHostMounted}",
+            "providerHosts=$hostDetails",
+            "rendered=${rendered(field(activity, "homeProviderRenderedOutcomes"))}",
+        ).joinToString("; ")
+    }
+
     private data class PreferenceSnapshot(
         val name: String,
         val values: Map<String, Any?>,
@@ -578,7 +882,18 @@ class HomeFeedRouteRetentionInstrumentationTest {
     private class RetentionMainApi : MainAPI() {
         val homeRequests = CopyOnWriteArrayList<String>()
         val detailsRequests = CopyOnWriteArrayList<String>()
+        private val firstHomePageGate = CountDownLatch(1)
+        private val secondHomePageGate = CountDownLatch(1)
+        private val secondHomePageRetryGate = CountDownLatch(1)
+        private val secondHomePageAttempts = AtomicInteger()
         @Volatile var firstHomePageHasNext = false
+        @Volatile var pauseFirstHomePage = false
+        @Volatile var pauseSecondHomePage = false
+        @Volatile var pauseSecondHomePageRetry = false
+
+        fun releaseFirstHomePage() { firstHomePageGate.countDown() }
+        fun releaseSecondHomePage() { secondHomePageGate.countDown() }
+        fun releaseSecondHomePageRetry() { secondHomePageRetryGate.countDown() }
 
         override fun getName(): String = PROVIDER_NAME
         override fun getMainUrl(): String = FIXTURE_PROVIDER_URL
@@ -589,11 +904,33 @@ class HomeFeedRouteRetentionInstrumentationTest {
 
         override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
             homeRequests.add("$page:${request.name}")
+            val pageTwoAttempt = if (page == 2) secondHomePageAttempts.incrementAndGet() else 0
+            if (page == 1 && pauseFirstHomePage) {
+                check(firstHomePageGate.await(30, TimeUnit.SECONDS)) {
+                    "the fixture's initial Home page was not released"
+                }
+            }
+            if (pageTwoAttempt == 1 && pauseSecondHomePage) {
+                check(secondHomePageGate.await(30, TimeUnit.SECONDS)) {
+                    "the fixture's second Home page was not released"
+                }
+            }
+            if (pageTwoAttempt > 1 && pauseSecondHomePageRetry) {
+                check(secondHomePageRetryGate.await(30, TimeUnit.SECONDS)) {
+                    "the fixture's Home page retry was not released"
+                }
+            }
+            if (pageTwoAttempt == 1) {
+                throw IllegalStateException("fixture page-two failure before retry")
+            }
             val shortItem = MovieSearchResponse(
                 "$TITLE Short", "$FIXTURE_TITLE_URL/short", PROVIDER_NAME, TvType.Movie,
-                "https://images.fixture.invalid/hero-poster.jpg", 2026, null, null, emptyMap(), null,
+                "https://images.fixture.invalid/hero-poster.jpg", null, null, null, emptyMap(), null,
             )
-            val items = (0 until HOME_ITEM_COUNT).map { index ->
+            val itemStart = if (page == 1) 0 else HOME_ITEM_COUNT
+            val itemCount = if (page == 1) HOME_ITEM_COUNT else HOME_NEXT_PAGE_ITEM_COUNT
+            val items = (0 until itemCount).map { offset ->
+                val index = itemStart + offset
                 MovieSearchResponse(
                     "$TITLE $index", "$FIXTURE_TITLE_URL/$index", PROVIDER_NAME, TvType.Movie,
                     null, 2026, null, null, emptyMap(), null,
@@ -610,7 +947,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
             detailsRequests.add(url)
             return MovieLoadResponse(
                 "$TITLE Short", url, PROVIDER_NAME, TvType.Movie, url,
-                "https://images.fixture.invalid/poster.jpg", 2026, null, null,
+                "https://images.fixture.invalid/poster.jpg", HERO_DETAILS_YEAR, null, null,
                 emptyList(), null, emptyList(), emptyList(), emptyList(), false,
                 emptyMap(), emptyMap(), HERO_BACKGROUND_URL, null, null, url,
             )
@@ -632,7 +969,9 @@ class HomeFeedRouteRetentionInstrumentationTest {
         private const val LONG_SHELF_TITLE = "Retained Long Route Shelf"
         private const val TITLE = "Retained Provider Title"
         private const val HERO_BACKGROUND_URL = "https://images.fixture.invalid/hero-background.jpg"
+        private const val HERO_DETAILS_YEAR = 2019
         private const val HOME_ITEM_COUNT = 32
+        private const val HOME_NEXT_PAGE_ITEM_COUNT = 3
         private const val EXTENSION_PREFERENCES = "orbit_cloudstream_extensions_v1"
         private const val PROVIDER_PREFERENCES = "orbit_provider_selection_v1"
         private const val PROFILE_PREFERENCES = "orbit_shell_local_profiles_v1"

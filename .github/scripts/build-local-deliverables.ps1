@@ -1,6 +1,7 @@
 param(
     [switch] $ForceArchives,
-    [switch] $SourceArchiveOnly
+    [switch] $SourceArchiveOnly,
+    [switch] $SkipPublishedReleaseCheck
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,6 +13,7 @@ $ErrorActionPreference = 'Stop'
 # 4. Build the Android APK, create versioned archives, then verify all deliverables.
 # 5. Print exact paths, sizes, and SHA-256 hashes without publishing a release.
 # -SourceArchiveOnly skips release checks, signing setup, builds, and tests; -ForceArchives is required to replace an existing ZIP.
+# -SkipPublishedReleaseCheck skips only the GitHub release comparison; local version checks still run.
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 
@@ -22,7 +24,10 @@ if ($null -eq $versionLine) { throw 'ORBIT_RELEASE_VERSION_NAME was not found in
 $version = ($versionLine -split '=', 2)[1].Trim()
 if ($version -notmatch '^\d+(?:\.\d+){2,3}$') { throw "Invalid ORBIT_RELEASE_VERSION_NAME: $version" }
 if (-not $SourceArchiveOnly) {
-    & (Join-Path $PSScriptRoot 'verify-android-release-version.ps1') -ExpectedVersion $version -Repository 'SMRiaz-SA/Auras-Orbit'
+    & (Join-Path $PSScriptRoot 'verify-android-release-version.ps1') `
+        -ExpectedVersion $version `
+        -Repository 'SMRiaz-SA/Auras-Orbit' `
+        -SkipPublishedReleaseCheck:$SkipPublishedReleaseCheck
 }
 
 if (-not $SourceArchiveOnly) {
@@ -215,14 +220,21 @@ function Get-SourceArchiveText([object] $SourceItem) {
     $content = [System.IO.File]::ReadAllText($SourceItem.FullPath)
     $replacements = switch -Exact ($relativePath) {
         'README.md' {
-            @(@{
-                Find = '[Current Orbit status and release evidence](PROJECT_STATUS_REPORT_2026-11-21.md)'
-                Replace = 'Current Orbit status and release evidence (workspace-only; excluded from this source archive)'
-            })
+            @(
+                @{
+                    Find = '[Current Orbit status and release evidence](PROJECT_STATUS_REPORT_2026-11-21.md)'
+                    Replace = 'Current Orbit status and release evidence (workspace-only; excluded from this source archive)'
+                },
+                @{
+                    Find = '[current project status report](PROJECT_STATUS_REPORT_2026-11-29.md)'
+                    Replace = 'current project status report (workspace-only; excluded from this source archive)'
+                }
+            )
         }
         'CHANGELOG.md' {
             @(
                 @{ Find = '[current Orbit status report](PROJECT_STATUS_REPORT_2026-11-21.md)'; Replace = 'current Orbit status report (workspace-only)' },
+                @{ Find = '[the local project status report](PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = 'the local project status report (workspace-only)' },
                 @{ Find = '[local deliverables record](artifacts/release-evidence/LOCAL_DELIVERABLES_2026-11-18.md)'; Replace = 'local deliverables record (workspace-only)' },
                 @{ Find = '[subtitle audit](artifacts/release-evidence/SUBTITLE_COMPATIBILITY_AUDIT_2026-11-20.md)'; Replace = 'subtitle audit (workspace-only)' }
             )
@@ -231,14 +243,25 @@ function Get-SourceArchiveText([object] $SourceItem) {
             @(
                 @{ Find = '[subtitle audit](../artifacts/release-evidence/SUBTITLE_COMPATIBILITY_AUDIT_2026-11-20.md)'; Replace = 'subtitle audit (workspace-only)' },
                 @{ Find = '[local deliverables record](../artifacts/release-evidence/LOCAL_DELIVERABLES_2026-11-18.md)'; Replace = 'local deliverables record (workspace-only)' },
-                @{ Find = '[current Orbit status report](../PROJECT_STATUS_REPORT_2026-11-21.md)'; Replace = 'current Orbit status report (workspace-only)' }
+                @{ Find = '[current Orbit status report](../PROJECT_STATUS_REPORT_2026-11-21.md)'; Replace = 'current Orbit status report (workspace-only)' },
+                @{ Find = '[current project status report](../PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = 'current project status report (workspace-only)' },
+                @{ Find = 'Exact sizes and SHA-256 values are in the current status report.'; Replace = 'Exact sizes and SHA-256 values are recorded in the workspace-only status report.' }
             )
         }
         'android/CHANGELOG.md' {
             @(@{
                 Find = '[Settings acceptance](artifacts/settings-acceptance-2026-11-18/README.md)'
                 Replace = 'Settings acceptance (workspace-only)'
+            }, @{
+                Find = '[local status report](../PROJECT_STATUS_REPORT_2026-11-29.md)'
+                Replace = 'local status report (workspace-only)'
             })
+        }
+        'V1.0.0.13_FEATURE_GAP_TODO.md' {
+            @(
+                @{ Find = '[2026-11-29 status report](PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = '2026-11-29 status report (workspace-only)' },
+                @{ Find = '[current project status report](PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = 'current project status report (workspace-only)' }
+            )
         }
         default { @() }
     }

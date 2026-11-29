@@ -16,10 +16,10 @@ These items remain visible in the [v1.0.0.13 feature checklist](V1.0.0.13_FEATUR
 ## Android candidate
 
 - Version: `1.0.0.13`, version code `100000013`; no version bump was made.
-- Build: `:app:testDebugUnitTest` passed 216 tests; `:app:assembleRelease` succeeded.
-- APK: [app-release.apk](android/app/build/outputs/apk/release/app-release.apk), 71,454,554 bytes.
-- SHA-256: `C55540E1A99FD2CF610B76285F8645A4BC17FA3C25B8C88E59CDAFD326A3473E`.
-- Installed on the TV emulator and Pixel 6 phone AVD. Both were left on Orbit Home with StreamPlay content loaded.
+- Build: `:app:testDebugUnitTest` passed 216 tests before the latest featured-metadata change; `:app:assembleRelease` succeeded afterward. Unit tests were not rerun after that change.
+- APK: [app-release.apk](android/app/build/outputs/apk/release/app-release.apk), 71,470,928 bytes.
+- SHA-256: `65F6F56914A13413A1C5216DE30E8488F4B06434AC108CE898A2FAC5FF8E1F78`.
+- Installed on the TV emulator and Pixel 6 phone AVD at `1.0.0.13` / code `100000013`. Both were left on Orbit Home. New emulator Home check: TV selected featured cards showed artwork/logo/metadata within the 300 ms capture; on phone, a confirmed lookahead item showed fallback title/basic metadata at 300 ms and the complete hero by 1.2 s. No crash or ANR was found in the sampled logs. The phone's roughly one-second transition means prefetch has not yet been shown to eliminate the delay there. Screenshots confirm gold stars on Home hero cards and poster captions on both AVDs. Poster captions align type left, year center, and rating right; the tested StreamPlay Home items omit year although Street Fighter details provides 2026.
 - Pixel AVD acceptance passed direct-MP4 preview display/cleanup, hidden-control double-tap rewind/advance, PiP seek/play/pause and exit, blocked-transfer cancellation cleanup, and Jellyfin fixture playback UI. TV episode playback, navigation, trailer placement, Auto Next, and recap-skip behavior were also exercised.
 - The physical USB phone was not tested or modified; emulator acceptance was accepted for this work.
 

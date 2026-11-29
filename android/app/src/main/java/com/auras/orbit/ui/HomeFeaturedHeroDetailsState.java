@@ -23,7 +23,9 @@ final class HomeFeaturedHeroDetailsState {
 
     boolean detailsAttempted;
     boolean detailsPending;
+    boolean resolveBackdrop;
     ProviderBatch<MediaItem> detailsBatch;
+    MediaItem resolvedDetails;
     ImageView currentOverlay;
     String backgroundPosterUrl = "";
     String backgroundPosterHeaderOriginUrl = "";
@@ -84,14 +86,15 @@ final class HomeFeaturedHeroDetailsState {
 
     boolean applyDetails(MediaItem seed, MediaItem details, boolean selectionCurrent,
             boolean backgroundUsable) {
-        if (!selectionCurrent || !backgroundUsable
-                || !matchesDetailsIdentity(seed, details)
-                || details.backgroundPosterUrl == null
-                || details.backgroundPosterUrl.trim().isEmpty()) return false;
-        backgroundPosterUrl = details.backgroundPosterUrl;
-        backgroundPosterHeaderOriginUrl = details.posterUrl == null || details.posterUrl.trim().isEmpty()
-                ? seed.posterUrl : details.posterUrl;
-        backgroundPosterHeaders = details.posterHeaders;
+        if (!selectionCurrent || !matchesDetailsIdentity(seed, details)) return false;
+        resolvedDetails = details;
+        if (backgroundUsable && details.backgroundPosterUrl != null
+                && !details.backgroundPosterUrl.trim().isEmpty()) {
+            backgroundPosterUrl = details.backgroundPosterUrl;
+            backgroundPosterHeaderOriginUrl = details.posterUrl == null
+                    || details.posterUrl.trim().isEmpty() ? seed.posterUrl : details.posterUrl;
+            backgroundPosterHeaders = details.posterHeaders;
+        }
         return true;
     }
 

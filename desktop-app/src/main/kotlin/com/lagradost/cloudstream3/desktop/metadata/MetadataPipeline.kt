@@ -15,7 +15,6 @@ import com.lagradost.common.performance.PerformanceDiagnosticStage
 import com.lagradost.common.performance.PerformanceDiagnosticStatus
 import com.lagradost.common.performance.PerformanceDiagnostics
 import com.lagradost.common.performance.normalizePerformanceSourceLabel
-import com.lagradost.common.storage.DesktopDataStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -330,10 +329,10 @@ object MetadataPipeline {
                     type = loaded.type,
                     contentRating = loaded.contentRating,
                     duration = loaded.duration,
+                    cachedAtMs = System.currentTimeMillis(),
                 )
                 val cacheKey = "${loaded.apiName}_$urlClean"
-                DesktopDataStore.setKey("herometa_$cacheKey", heroMeta)
-                HeroCache.put(cacheKey, heroMeta)
+                HeroCache.putAndPersist(cacheKey, heroMeta)
 
                 callbacks.onEnrichmentComplete()
                 AppLogger.i(TAG, "✓ Pipeline completed successfully for '${loaded.name}'")
