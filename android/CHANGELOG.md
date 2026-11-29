@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0.14 — stable Android release (2026-11-29)
+
+- **TV only:** fixed inconsistent poster widths across Home provider rails. Six visible cards now share a consistent width, including Home rails without pagination state. This is the only functional fix in the release; phone and desktop functionality are unchanged.
+
+The signed local APK passed package/version, signer, and 16 KB native-library alignment checks. The complete Android unit suite passed; the TV emulator confirmed equal widths on two Home provider rails and working horizontal D-pad focus/scroll. See the [local status report](../PROJECT_STATUS_REPORT_2026-11-29.md). The GitHub tag workflow will rebuild and verify the hosted release assets.
+
 ## 1.0.0.13 — stable Android release (2026-11-29)
 
 - On Android phone and TV Home, featured cards use the title logo when available with the title text as fallback, followed by media type/year, rating, runtime, and synopsis. Rating stars are gold on featured cards and poster captions. Orbit preloads missing metadata for up to two upcoming featured cards across the combined provider list, using a compact profile/provider-scoped memory cache and retaining the asynchronous details fallback.

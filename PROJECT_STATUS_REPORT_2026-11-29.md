@@ -1,21 +1,13 @@
 # Auras Orbit — release validation report
 
 **As of:** 2026-11-29
-
-**Scope:** Coordinated desktop and Android `1.0.0.13` release.
-
-**Publication:** Published on GitHub as [`v1.0.0.13`](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.13) on 2026-11-29.
+**Scope:** Coordinated release `1.0.0.14`.
 
 ## Release disposition
 
-The latest public release is `1.0.0.13`. Desktop `APP_VERSION` and Android `ORBIT_RELEASE_VERSION_NAME` are aligned at `1.0.0.13`; the Android version code is `100000013`. The release tag points to commit `254a2a59b79bfa1ea1fe7d660cbe2d066fcce9b0`. The legacy Android updater reference remains `1.0.0.06`.
+The only functional fix in `1.0.0.14` is Android TV Home provider rail sizing: every TV Home provider rail uses a shared width based on the laid-out viewport, including rails without pagination state. Six cards fit evenly across the screen. Phone and desktop functionality are unchanged. The root desktop version and Android release version are aligned at `1.0.0.14`; Android version code is `100000014`.
 
-The local package helper ran with `-SkipPublishedReleaseCheck` before publication. Its local parity, bounds, legacy-version, signer, and package checks remained enabled. GitHub CI then passed on the release commit, and the tag-triggered release workflow rebuilt and published the hosted artifacts.
-
-## Release scope
-
-- **Desktop Home hero:** Check provider details for a backdrop before metadata-service enrichment; prefetch the selected slide and next two; retain bounded hero metadata and image results for later visits; preserve known-good artwork when refresh data is missing; show a blurred poster only when no backdrop exists. The desktop Help & Manual now has a “Home featured hero artwork” topic describing source order, background loading/cache behavior, the fallback, and availability caveats.
-- **Android:** Current Home featured metadata and captions, View All spacing, title-page artwork and navigation updates, and silent Home rail pagination. The Android README and changelog summarize the platform-specific work; earlier emulator checks are recorded in the historical entries below.
+This report replaces the `.13` validation summary on the main branch. The published `.13` record remains available in the `v1.0.0.13` tag and its release artifacts.
 
 ## Local build outputs
 
@@ -23,37 +15,19 @@ All files are under `desktop-app/build/outputs/`:
 
 | Artifact | Size | SHA-256 |
 | --- | ---: | --- |
-| `Auras-Orbit-Setup.exe` | 229,780,637 bytes | `09938CF57C4429B52B29D9179F912CA5E0FCE22126DDFAA128CA98C6AD666259` |
-| `Auras-Orbit-Portable-1.0.0.13.zip` | 276,104,058 bytes | `CAAE5652FD9CC0C0CBF69693AEBAF727DA08895B57EBB43E8AC5D8178059C8AE` |
-| `Auras-Orbit-Source-1.0.0.13.zip` | 94,147,236 bytes | `D38FAB55BEA886C14521B3EE02404525B801CE1A26CF9E426A80644298749385` |
-| `1.0.0.13.apk` and `Auras-Orbit.apk` | 71,470,943 bytes each | `2A5F7C2ED6C44BB768C76B2834D9F6004678F8FDEB2FAF32D349FB90B81BFF91` |
+| `Auras-Orbit-Setup.exe` | 229,768,758 bytes | `E5A22A131C4FD29695A9973FACC0C820EF5891B584108CA119702CF4ADA02FF0` |
+| `Auras-Orbit-Portable-1.0.0.14.zip` | 276,104,066 bytes | `AA4F669965CE534C89F3F36B10DFB3C5D4BFB2D047D8AAED850DA81014650028` |
+| `Auras-Orbit-Source-1.0.0.14.zip` | 94,149,298 bytes | `69BC5437F1A8EEC0D5A2AFDCD0767132E3A25DFA419CE8176CB88C6EE1804FF5` |
+| `1.0.0.14.apk` and `Auras-Orbit.apk` | 71,470,922 bytes each | `7BD17F03AD4DB7290AA36C412417D2A7C8077017C0E4F6CD6EF412C2B903C68C` |
 
-The APK verifier confirmed package `com.auras.orbit`, version `1.0.0.13`, code `100000013`, the established signer, and 16 KB alignment for all four 64-bit native libraries and the APK ZIP layout. Both APK output copies match the verified release APK.
-
-## Published GitHub assets
-
-The release workflow rebuilt these files from the tagged commit. The two Android APK names are byte-identical. The workflow does not attach the curated local source ZIP; GitHub provides its generated source ZIP and tarball for the tag.
-
-| Asset | Size | SHA-256 |
-| --- | ---: | --- |
-| `Auras-Orbit-Setup.exe` | 229,766,007 bytes | `10F2BF7CA222E3213E6E5309696C691DF35CB18C5E4A0243D7C9DC83DBA5AEFD` |
-| `Auras-Orbit-Portable-1.0.0.13.zip` | 276,104,071 bytes | `7BF685D4D7A3217F73BD4C94257F44EF83AECBB7145CFCEC6D92CA45B2118EEC` |
-| `1.0.0.13.apk` and `Auras-Orbit.apk` | 71,470,943 bytes each | `D80E205C93C426891F9E9204B6B5C26D6A92BF06396F807BADBB75AD6EF43B38` |
-
-The hosted Windows and APK builds have different SHA-256 values from the local artifacts above because the release workflow rebuilt them on GitHub Actions. The workflow's package/version, signer, native-library, alignment, and distribution checks passed before upload.
+The APK verifier confirmed package `com.auras.orbit`, version `1.0.0.14`, code `100000014`, the established signer, and 16 KB alignment for all four 64-bit native libraries. Both APK output copies are byte-identical.
 
 ## Verification
 
-- The local delivery build passed formatting, desktop compilation, shared module tests, `:library:jvmTest`, `:desktop-app:test`, `:desktop-app:nativeTest`, native bridge compilation, Windows distributable creation, installer compilation, and portable/legal-inventory checks. Desktop and shared JVM reports contain 342 tests with zero failures, errors, or skips.
-- Android `:app:testDebugUnitTest` passed 223 tests with zero failures, errors, or skips; `:app:assembleRelease` succeeded.
-- GitHub [CI run 95](https://github.com/SMRiaz-SA/Auras-Orbit/actions/runs/46265205662) and [Build and Release run 24](https://github.com/SMRiaz-SA/Auras-Orbit/actions/runs/46266309611) both completed successfully.
-- The exact local APK was installed on the phone and TV AVDs and launched to Home; provider content loaded without a fatal app error or ANR. Phone Search navigation was smoke-checked. TV D-pad visual focus legibility was not part of this smoke check.
-- The final packaged desktop app showed version `1.0.0.13`; its Help & Manual search returned the new Home hero artwork topic, and the article showed the corrected backdrop/enrichment order and fallback explanation.
-- Android release compilation emitted pre-existing deprecation and redundant-condition warnings in trailer/provider compatibility code. Desktop compilation emitted a redundant safe-call warning and Coil experimental-API opt-in warnings in the updated Home hero carousel; the build and tests passed.
-- The Windows installer is unsigned; Windows may show a SmartScreen warning. The release workflow itself completed and published the installer successfully.
+- Android `:app:testDebugUnitTest` passed 225 tests with zero failures, errors, or skips.
+- The local delivery helper passed formatting, desktop compilation and tests, shared-module tests, native tests, Windows distribution creation, installer compilation, legal-inventory checks, Android release packaging, and artifact verification.
+- The installable Android APK and Windows portable archive contain no `.cs3` provider package or repository file; the app releases ship without preinstalled plugins or repositories.
+- The TV emulator ran version `1.0.0.14`. Two Home provider rails showed six full-width cards each; every measured card was 248 px wide. D-pad focus moved across the row, and moving right beyond the sixth card scrolled to the next item while retaining focus.
+- The TV emulator remains open on the Home provider rails.
 
-## Open follow-ups and deferred work
-
-The TV emulator local-file picker and live-stream interruption recovery remain unverified, non-blocking follow-ups. The owner has confirmed they are not release blockers. Jellyfin, casting, and Zoom remain deferred.
-
-See [the feature checklist](V1.0.0.13_FEATURE_GAP_TODO.md) and platform changelogs for the full scope and historical device evidence. Jellyfin, casting, and Zoom remain deferred.
+The GitHub tag workflow will rebuild and verify the hosted Windows and Android release assets. Its publication result and hosted hashes will be recorded after it completes.

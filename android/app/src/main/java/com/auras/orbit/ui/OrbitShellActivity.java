@@ -5688,6 +5688,8 @@ public final class OrbitShellActivity extends Activity implements
         ShellRoute route = shellState.getRoute();
         HomeFeedWindow railWindow = HomeFeedWindow.providerRail(route, items.size(),
                 providerRailPages.getOrDefault(railKey, 0));
+        boolean fitSixCardsAcross = TvHomeRailCardSizingPolicy
+                .shouldFitSixCardsAcross(television, route);
         if (route == ShellRoute.HOME) providerRailPages.remove(railKey);
         else providerRailPages.put(railKey, railWindow.page);
         RecyclerView scroll = new RecyclerView(this);
@@ -5709,8 +5711,16 @@ public final class OrbitShellActivity extends Activity implements
         scroll.setLayoutManager(layoutManager);
         ProviderMediaRailAdapter adapter = new ProviderMediaRailAdapter(items,
                 railWindow.start, railWindow.end, television, showSourceAttribution, width,
-                television && homeRailState != null, homeRailState);
+                fitSixCardsAcross, homeRailState);
         scroll.setAdapter(adapter);
+        if (fitSixCardsAcross) {
+            scroll.addOnLayoutChangeListener((view, left, top, right, bottom,
+                    oldLeft, oldTop, oldRight, oldBottom) -> {
+                int availableWidthPx = right - left - view.getPaddingLeft()
+                        - view.getPaddingRight();
+                adapter.updateHomeRailViewportWidth(availableWidthPx, scroll);
+            });
+        }
         if (homeRailState != null) homeRailAdapters.put(homeRailState.key, adapter);
         int savedFirstPosition = providerRailFirstVisiblePositions.getOrDefault(railKey, 0);
         if (savedFirstPosition > 0 && savedFirstPosition < adapter.getItemCount()) {
@@ -5951,6 +5961,7 @@ public final class OrbitShellActivity extends Activity implements
         private final boolean showSourceAttribution;
         private final int width;
         private final boolean fitSixCardsAcross;
+        private final TvHomeRailCardSizingPolicy tvHomeRailCardSizingPolicy;
         private final HomeRailState homeRailState;
 
         ProviderMediaRailAdapter(List<ProviderRailItem> items, int start, int end,
@@ -5963,6 +5974,16 @@ public final class OrbitShellActivity extends Activity implements
             this.showSourceAttribution = showSourceAttribution;
             this.width = width;
             this.fitSixCardsAcross = fitSixCardsAcross;
+            if (fitSixCardsAcross) {
+                int viewportWidthDp = televisionScreenWidthDp() - televisionRailWidthDp()
+                        - 2 * televisionPageHorizontalPaddingDp()
+                        - 2 * TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP;
+                this.tvHomeRailCardSizingPolicy = new TvHomeRailCardSizingPolicy(
+                        dp(Math.max(0, viewportWidthDp)), TV_HOME_POSTERS_VISIBLE_COUNT,
+                        dp(TV_PROVIDER_RAIL_CARD_GAP_DP), dp(1));
+            } else {
+                this.tvHomeRailCardSizingPolicy = null;
+            }
             this.homeRailState = homeRailState;
         }
 
@@ -5972,20 +5993,7 @@ public final class OrbitShellActivity extends Activity implements
             content.setFocusable(false);
             content.setClipChildren(false);
             int gapPx = dp(television ? TV_PROVIDER_RAIL_CARD_GAP_DP : 9);
-            int cardWidthPx = dp(width);
-            if (fitSixCardsAcross) {
-                int viewportWidthDp = televisionScreenWidthDp() - televisionRailWidthDp()
-                        - 2 * televisionPageHorizontalPaddingDp()
-                        - 2 * TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP;
-                int fallbackAvailableWidthPx = dp(Math.max(0, viewportWidthDp));
-                int measuredAvailableWidthPx = parent.getMeasuredWidth()
-                        - parent.getPaddingLeft() - parent.getPaddingRight();
-                int availableWidthPx = measuredAvailableWidthPx >= fallbackAvailableWidthPx / 2
-                        ? measuredAvailableWidthPx : fallbackAvailableWidthPx;
-                int visibleGapWidthPx = (TV_HOME_POSTERS_VISIBLE_COUNT - 1) * gapPx;
-                cardWidthPx = Math.max(dp(1),
-                        (availableWidthPx - visibleGapWidthPx) / TV_HOME_POSTERS_VISIBLE_COUNT);
-            }
+            int cardWidthPx = currentCardWidthPx();
             RecyclerView.LayoutParams params = new RecyclerView.LayoutParams(cardWidthPx,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             params.rightMargin = gapPx;
@@ -5994,6 +6002,7 @@ public final class OrbitShellActivity extends Activity implements
         }
 
         @Override public void onBindViewHolder(ProviderMediaRailViewHolder holder, int position) {
+            applyCurrentCardWidth(holder.itemView);
             holder.content.removeAllViews();
             ProviderRailItem railItem = items.get(start + position);
             if (railItem == null || railItem.item == null) return;
@@ -6003,6 +6012,34 @@ public final class OrbitShellActivity extends Activity implements
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
+        @Override public void onViewAttachedToWindow(ProviderMediaRailViewHolder holder) {
+            super.onViewAttachedToWindow(holder);
+            applyCurrentCardWidth(holder.itemView);
+        }
+
+        private int currentCardWidthPx() {
+            return tvHomeRailCardSizingPolicy == null
+                    ? dp(width) : tvHomeRailCardSizingPolicy.getCardWidthPx();
+        }
+
+        private void applyCurrentCardWidth(View itemView) {
+            if (!fitSixCardsAcross) return;
+            ViewGroup.LayoutParams params = itemView.getLayoutParams();
+            if (params == null || params.width == currentCardWidthPx()) return;
+            params.width = currentCardWidthPx();
+            itemView.setLayoutParams(params);
+        }
+
+        void updateHomeRailViewportWidth(int availableWidthPx, RecyclerView rail) {
+            if (tvHomeRailCardSizingPolicy == null
+                    || !tvHomeRailCardSizingPolicy.updateForLaidOutViewport(availableWidthPx)) {
+                return;
+            }
+            for (int index = 0; index < rail.getChildCount(); index++) {
+                applyCurrentCardWidth(rail.getChildAt(index));
+            }
+        }
+
         @Override public void onViewRecycled(ProviderMediaRailViewHolder holder) {
             holder.content.removeAllViews();
             super.onViewRecycled(holder);
@@ -6010,6 +6047,43 @@ public final class OrbitShellActivity extends Activity implements
 
         @Override public int getItemCount() {
             return homeRailState == null ? Math.max(0, end - start) : items.size();
+        }
+    }
+
+    static final class TvHomeRailCardSizingPolicy {
+        private final int visibleCardCount;
+        private final int cardGapPx;
+        private final int minimumCardWidthPx;
+        private int cardWidthPx;
+
+        static boolean shouldFitSixCardsAcross(boolean television, ShellRoute route) {
+            return television && route == ShellRoute.HOME;
+        }
+
+        TvHomeRailCardSizingPolicy(int availableWidthPx, int visibleCardCount, int cardGapPx,
+                int minimumCardWidthPx) {
+            this.visibleCardCount = Math.max(1, visibleCardCount);
+            this.cardGapPx = Math.max(0, cardGapPx);
+            this.minimumCardWidthPx = Math.max(1, minimumCardWidthPx);
+            this.cardWidthPx = calculateCardWidth(availableWidthPx);
+        }
+
+        int getCardWidthPx() {
+            return cardWidthPx;
+        }
+
+        boolean updateForLaidOutViewport(int availableWidthPx) {
+            if (availableWidthPx <= 0) return false;
+            int updatedWidthPx = calculateCardWidth(availableWidthPx);
+            if (updatedWidthPx == cardWidthPx) return false;
+            cardWidthPx = updatedWidthPx;
+            return true;
+        }
+
+        private int calculateCardWidth(int availableWidthPx) {
+            int totalGapWidthPx = (visibleCardCount - 1) * cardGapPx;
+            return Math.max(minimumCardWidthPx,
+                    (availableWidthPx - totalGapWidthPx) / visibleCardCount);
         }
     }
 

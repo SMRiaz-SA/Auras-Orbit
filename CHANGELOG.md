@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0.14 — stable release (2026-11-29)
+
+- **TV only:** fixed inconsistent poster widths across Home provider rails. Six visible cards now share a consistent width, including Home rails without pagination state. This is the only functional fix in the release; phone and desktop functionality are unchanged.
+
+The local release package and Android unit suite passed. The GitHub tag workflow will rebuild and verify the hosted assets. Artifact details are in [the local project status report](PROJECT_STATUS_REPORT_2026-11-29.md).
+
 ## 1.0.0.13 — stable release (2026-11-29)
 
 - Desktop Home hero lookup checks provider details for a supplied backdrop before metadata-service enrichment and then merges enriched title/artwork details. It preloads the selected and next two hero backdrops, keeps a bounded persistent metadata cache, preserves good artwork when a refresh misses, and uses a blurred poster only when no backdrop is available. New artwork can take time on the first visit; the desktop Help & Manual explains the loading and fallback behavior.

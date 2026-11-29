@@ -4,7 +4,7 @@ This directory is the canonical Android Gradle project. The separate `android-re
 
 ## Version and variants
 
-The latest public Android and desktop release is `1.0.0.13` (Android version code `100000013`), published under tag [`v1.0.0.13`](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.13). The root `APP_VERSION` and Android `ORBIT_RELEASE_VERSION_NAME` match. `LEGACY_ANDROID_APP_VERSION=1.0.0.06` remains the separate reference app's updater baseline. The Android release version code is derived from the numeric version components. Stable release builds keep application ID `com.auras.orbit` for the legacy updater path.
+The latest public Android and desktop release is `1.0.0.14` (Android version code `100000014`), published under tag [`v1.0.0.14`](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.14). The root `APP_VERSION` and Android `ORBIT_RELEASE_VERSION_NAME` match. `LEGACY_ANDROID_APP_VERSION=1.0.0.06` remains the separate reference app's updater baseline. The Android release version code is derived from the numeric version components. Stable release builds keep application ID `com.auras.orbit` for the legacy updater path.
 
 Debug and diagnostic variants use version name `0.1.0-shell`; diagnostic variants apply their configured application ID suffixes. The `cs3Acceptance` variant uses `.cs3acceptance`. These variants are for development and acceptance work, not stable release delivery.
 
@@ -23,6 +23,10 @@ Local stable builds automatically read the existing update-compatible signer fro
 ## Stable release — 2026-11-23
 
 The public `1.0.0.12` release (2026-11-23) makes Home provider shelf pagination wait for horizontal scrolling into the final seven adapter items, with RTL-aware end detection, instead of prefetching adjacent posters or requesting another page as soon as a rail mounts. Android Home hero cards use provider background artwork when available for the selected title, while keeping its poster visible as a fallback. The Android Release APK keeps the existing update-compatible signer and application ID. The release workflow checks package/version metadata, signer, native libraries, and 16 KB alignment before attaching an APK to the project [GitHub Releases page](https://github.com/SMRiaz-SA/Auras-Orbit/releases).
+
+## Stable coordinated release — 1.0.0.14 (2026-11-29)
+
+The only functional fix in this release is for Android TV Home provider rails: all six visible posters now use a consistent width, including Home rails without pagination state. Phone and desktop functionality are unchanged. The TV emulator check confirmed six equal-width cards across multiple provider rails, horizontal scrolling, and D-pad focus movement. Build and acceptance details are in the [current project status report](../PROJECT_STATUS_REPORT_2026-11-29.md).
 
 ## Stable coordinated release — 1.0.0.13 (2026-11-29)
 
