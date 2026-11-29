@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0.13 — local Android candidate (unpublished)
+## 1.0.0.13 — stable Android release (2026-11-29)
 
 - On Android phone and TV Home, featured cards use the title logo when available with the title text as fallback, followed by media type/year, rating, runtime, and synopsis. Rating stars are gold on featured cards and poster captions. Orbit preloads missing metadata for up to two upcoming featured cards across the combined provider list, using a compact profile/provider-scoped memory cache and retaining the asynchronous details fallback.
 - Home poster captions on phone and TV place the media type at left, the year at center, and the rating at the right; rating stars are gold and visible provider attribution is removed. Year appears when the provider's Home feed item supplies it.
@@ -9,7 +9,7 @@
 - Move the Home hero logo and its text-title fallback upward together on TV and phone. Hide provider and media-kind labels on movie title pages; show only an available series status. Remove provider attribution from Home View All headings and spoken card labels while retaining the existing type/year/rating captions.
 - Keep Home rail pagination silent while more titles load; retry messaging remains available after a failed request.
 
-Latest local coordinated package (2026-11-29): Android `:app:testDebugUnitTest` passed 223 tests with zero failures, errors, or skips, and `:app:assembleRelease` succeeded at `1.0.0.13` / code `100000013`. APK SHA-256 is `2A5F7C2ED6C44BB768C76B2834D9F6004678F8FDEB2FAF32D349FB90B81BFF91` (71,470,943 bytes). The APK passed signer, package/version, and 16 KB native-library alignment verification. This packaging pass did not install the APK on devices. Coordinated desktop changes and Windows artifacts are recorded in the repository-root [changelog](../CHANGELOG.md) and [local status report](../PROJECT_STATUS_REPORT_2026-11-29.md). Everything remains local; no GitHub release, tag, or push was made.
+Published under tag [`v1.0.0.13`](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.13). Android `:app:testDebugUnitTest` passed 223 tests with zero failures, errors, or skips. The exact local APK passed signer, package/version, and 16 KB native-library alignment verification and was installed on the phone and TV AVDs for a launch/Home smoke check. GitHub Actions rebuilt and verified the hosted release APKs; local and published APK hashes are recorded separately in the [release status report](../PROJECT_STATUS_REPORT_2026-11-29.md). Coordinated desktop changes are in the repository-root [changelog](../CHANGELOG.md).
 
 Earlier local build (2026-11-29; silent Home rail pagination): `:app:assembleRelease` succeeded at unchanged `1.0.0.13` / code `100000013`. APK SHA-256 was `20382D7351AC42E3C072B1B200BA5245E47310E3BBA4B129690BB69E231E5E52` (71,470,941 bytes). Replaced the app in place on the connected Huawei phone, Pixel phone AVD, and TV AVD; app data was preserved. No unit tests were run. No desktop changes, version bump, commit, tag, GitHub publication, or release.
 
@@ -23,7 +23,7 @@ Final local Android build and device evidence (2026-11-27): `:app:assembleReleas
 
 Latest grouped local rebuild later on 2026-11-27 supersedes that APK: 190 unit tests passed, `:app:assembleRelease` succeeded, and SHA-256 is `8FFF7B70D1C0BD8D087D5C3D6CC0EF817CB926644A6C31220F77A3D1ACCC72E8`. The same `1.0.0.13` version was installed on the TV emulator, Pixel 6 phone AVD, and USB-connected JLN-LX1. Phone Home and title-page bottom fades now match TV's subtle 8%-edge fade; left-side text scrims are unchanged. The AVD has zero enabled providers, so provider-art appearance was not verified there. Profile-scope and saved source-preference helper tests passed, while runtime acceptance remains open. StreamplayForAuras v719 replacement is blocked pending a reachable HTTP(S) repository. No desktop code changed; this candidate remains unpublished.
 
-Added an app-native local `.cs3` update path to replace a previously installed plugin when its repository endpoint cannot serve the package. The flow requires the original registered repository and exact installed plugin identity, accepts only a matching plugin class/name at a higher manifest version, stages and validates the archive, and uses the same rollback-aware package transaction. Profile enablement is preserved; active plugin cleanup/reload follows the existing update lifecycle. Device acceptance remains pending; the candidate is still local and unpublished.
+Added an app-native local `.cs3` update path to replace a previously installed plugin when its repository endpoint cannot serve the package. The flow requires the original registered repository and exact installed plugin identity, accepts only a matching plugin class/name at a higher manifest version, stages and validates the archive, and uses the same rollback-aware package transaction. Profile enablement is preserved; active plugin cleanup/reload follows the existing update lifecycle. Device acceptance was pending when this local-build entry was written; the change is included in the coordinated release.
 
 - Normalize typography across non-Home TV pages, including Downloads and Settings, with fluid page-title, heading, body, supporting, metadata, and action sizes. Home and phone sizing stay unchanged.
 - Add profile-scoped **Resume/Play** actions to movie and series title pages. Resume the saved episode, advance to the next playable episode at 90% completion, and offer **Start Over** from a long press without jumping to S1E1.
@@ -40,7 +40,7 @@ Added an app-native local `.cs3` update path to replace a previously installed p
 - Close the TV title-page hero-to-supporting-section gap to 8dp when no body content intervenes; retain a 12dp gap after episode content.
 - Keep the TV hero image's left text scrim and replace the full-width dark bottom fade with a subtle narrow edge fade on Home and title pages. Phone fade review is tracked in the feature todo.
 
-This file records Android-specific changes. Coordinated desktop changes are recorded in the repository-root changelog. The candidate is local and unpublished; no GitHub release or tag was made.
+This file records Android-specific changes. Coordinated desktop changes are recorded in the repository-root changelog. Historical local-build notes below describe the state at the time each build was recorded; the current stable release is `1.0.0.13`.
 
 ## 1.0.0.12 — 2026-11-23
 

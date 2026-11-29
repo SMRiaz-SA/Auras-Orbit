@@ -4,7 +4,7 @@ This directory is the canonical Android Gradle project. The separate `android-re
 
 ## Version and variants
 
-The latest public Android and desktop release is `1.0.0.12` (Android version code `100000012`). The coordinated local desktop and Android candidate is `1.0.0.13` (Android version code `100000013`); it remains unpublished. The root `APP_VERSION` and Android `ORBIT_RELEASE_VERSION_NAME` match. `LEGACY_ANDROID_APP_VERSION=1.0.0.06` remains the separate reference app's updater baseline. The Android release version code is derived from the numeric version components. Stable release builds keep application ID `com.auras.orbit` for the legacy updater path.
+The latest public Android and desktop release is `1.0.0.13` (Android version code `100000013`), published under tag [`v1.0.0.13`](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.13). The root `APP_VERSION` and Android `ORBIT_RELEASE_VERSION_NAME` match. `LEGACY_ANDROID_APP_VERSION=1.0.0.06` remains the separate reference app's updater baseline. The Android release version code is derived from the numeric version components. Stable release builds keep application ID `com.auras.orbit` for the legacy updater path.
 
 Debug and diagnostic variants use version name `0.1.0-shell`; diagnostic variants apply their configured application ID suffixes. The `cs3Acceptance` variant uses `.cs3acceptance`. These variants are for development and acceptance work, not stable release delivery.
 
@@ -24,15 +24,15 @@ Local stable builds automatically read the existing update-compatible signer fro
 
 The public `1.0.0.12` release (2026-11-23) makes Home provider shelf pagination wait for horizontal scrolling into the final seven adapter items, with RTL-aware end detection, instead of prefetching adjacent posters or requesting another page as soon as a rail mounts. Android Home hero cards use provider background artwork when available for the selected title, while keeping its poster visible as a fallback. The Android Release APK keeps the existing update-compatible signer and application ID. The release workflow checks package/version metadata, signer, native libraries, and 16 KB alignment before attaching an APK to the project [GitHub Releases page](https://github.com/SMRiaz-SA/Auras-Orbit/releases).
 
-## Local coordinated candidate — 1.0.0.13 (unpublished)
+## Stable coordinated release — 1.0.0.13 (2026-11-29)
 
-The local candidate includes the current Android Home, View All, title-page and player changes together with the desktop Home hero artwork/cache update. Android's current Home captions use the provider feed's year when present; missing years remain blank. The View All grid uses balanced gutters while retaining its three-column phone layout and existing card dimensions. Prior phone/TV emulator acceptance and the non-blocking TV picker and live-stream follow-ups are recorded in the [current project status report](../PROJECT_STATUS_REPORT_2026-11-29.md) and [feature checklist](../V1.0.0.13_FEATURE_GAP_TODO.md).
+The release includes the Android Home, View All, title-page and player changes together with the desktop Home hero artwork/cache update. Android's Home captions use the provider feed's year when present; missing years remain blank. The View All grid uses balanced gutters while retaining its three-column phone layout and existing card dimensions. Emulator checks, published asset hashes, and the non-blocking TV picker and live-stream follow-ups are recorded in the [release status report](../PROJECT_STATUS_REPORT_2026-11-29.md) and [feature checklist](../V1.0.0.13_FEATURE_GAP_TODO.md).
 
 Local release artifacts are built without publishing: the Android APK is `app/build/outputs/apk/release/app-release.apk`; the versioned APK copy, portable Windows ZIP, installer, and source ZIP are under `../desktop-app/build/outputs/`. Exact sizes and SHA-256 values are in the current status report. The existing signing setup and application ID remain in use. The local delivery helper supports `-SkipPublishedReleaseCheck`, which skips only the public-release API comparison while retaining local version checks; default release/CI behavior is unchanged.
 
 The featured Home card uses the title logo when available with a text fallback, then shows media type/year, rating, runtime, and synopsis on both phone and TV. Rating stars are gold on featured cards and poster captions. Missing metadata is fetched asynchronously and prefetched for up to two upcoming cards across the combined provider carousel. Home poster captions place media type left, year centered, and rating right without provider attribution; the year is shown when the Home feed item supplies it.
 
-Latest Android candidate package and test counts are recorded in the current local deliverables report; earlier device checks remain in the changelog. Jellyfin, casting, and Zoom remain deferred. No GitHub release or tag was made.
+The hosted release workflow rebuilt and verified the published APKs from the release tag. Local package hashes and hosted release hashes are listed separately in the current status report because the hosted workflow rebuilds the binaries. Jellyfin, casting, and Zoom remain deferred.
 
 ## Subtitle implementation
 

@@ -8,16 +8,16 @@ Auras Orbit brings the providers you choose into a personal discovery and watch 
 
 Auras Orbit is an independent client. It does not host media or curate provider catalogs. You choose which extensions and add-ons to use, and their catalogs, links, and availability determine what you can find.
 
-**Latest public desktop and Android release:** **1.0.0.12** (2026-11-23)<br>
-**Coordinated local candidate:** **1.0.0.13**, unpublished (Android version code `100000013`)<br>
-**Candidate scope:** Android Home featured metadata and captions, View All spacing, title-page artwork and navigation updates; desktop Home hero artwork lookup, prefetching and persistent caching. The desktop Help & Manual now documents artwork sources, loading, caching and fallback behavior.<br>
-**Local deliverables:** Windows installer, portable ZIP, Android APK and source ZIP are built and verified locally. Sizes and SHA-256 values are in the [current project status report](PROJECT_STATUS_REPORT_2026-11-29.md). No GitHub release, push or tag was made.<br>
-**Candidate highlights:** Android Home cards show available title logos, metadata and synopsis with asynchronous lookup; captions include type, year and rating, with gold stars and balanced View All grids. Desktop Home checks provider details for backdrops before metadata enrichment, preloads upcoming slides and retains resolved backdrop metadata for later visits. Text or poster fallbacks remain available when artwork is missing.<br>
+**Latest public desktop and Android release:** **1.0.0.13** (2026-11-29; Android version code `100000013`)<br>
+**Release tag:** [`v1.0.0.13`](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.13)<br>
+**Release scope:** Android Home featured metadata and captions, View All spacing, title-page artwork and navigation updates; desktop Home hero artwork lookup, prefetching and persistent caching. The desktop Help & Manual documents artwork sources, loading, caching and fallback behavior.<br>
+**Published downloads:** Windows installer, portable ZIP, and Android APKs (`1.0.0.13.apk` and `Auras-Orbit.apk`). Published asset sizes and SHA-256 values are in the [release status report](PROJECT_STATUS_REPORT_2026-11-29.md).<br>
+**Release highlights:** Android Home cards show available title logos, metadata and synopsis with asynchronous lookup; captions include type, year and rating, with gold stars and balanced View All grids. Desktop Home checks provider details for backdrops before metadata enrichment, preloads upcoming slides and retains resolved backdrop metadata for later visits. Text or poster fallbacks remain available when artwork is missing.<br>
 **Platform:** Windows 10 or 11, 64-bit; Android phones and TVs<br>
 **Public downloads:** [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases)<br>
 **Legacy Android updater reference:** **1.0.0.06**<br>
 **Changelog:** [Release history](CHANGELOG.md)<br>
-**Deferred:** Jellyfin, casting and Zoom are outside this candidate.<br>
+**Deferred:** Jellyfin, casting and Zoom remain deferred.<br>
 
 ## Navigate this guide
 

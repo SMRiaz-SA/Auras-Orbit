@@ -1,12 +1,12 @@
 # Changelog
 
-## 1.0.0.13 — coordinated local candidate (unpublished)
+## 1.0.0.13 — stable release (2026-11-29)
 
 - Desktop Home hero lookup checks provider details for a supplied backdrop before metadata-service enrichment and then merges enriched title/artwork details. It preloads the selected and next two hero backdrops, keeps a bounded persistent metadata cache, preserves good artwork when a refresh misses, and uses a blurred poster only when no backdrop is available. New artwork can take time on the first visit; the desktop Help & Manual explains the loading and fallback behavior.
 - Android Home featured cards show available title logos, metadata and synopsis while details load. Home poster captions align media type, year and rating; stars are gold and provider attribution is removed. Android Home View All pages use balanced gutters without changing card size or column count.
 - Android phone and TV title pages use matching logos with text fallback, the phone Home list uses the approved centered labels, and Home rail loading remains silent while more titles load.
 
-Latest local build (2026-11-29): coordinated Windows and Android `1.0.0.13` deliverables built and verified. Android `:app:testDebugUnitTest` passed 223 tests with zero failures, errors, or skips; the desktop release build, its test tasks, and APK package checks passed. Artifact paths and SHA-256 values are in [the local project status report](PROJECT_STATUS_REPORT_2026-11-29.md). These artifacts remain local; no tag, push, GitHub publication, or public release was made. This packaging pass did not install the newly built APK on devices.
+Published as [`v1.0.0.13`](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.13). GitHub Actions passed the main-branch CI and full release workflow, which rebuilt, verified, and uploaded the Windows installer, portable ZIP, and both Android APK names. The exact local APK was also installed and smoke-checked on the phone and TV AVDs. Local and published asset sizes and SHA-256 values are recorded separately in the [release status report](PROJECT_STATUS_REPORT_2026-11-29.md).
 
 Earlier Android-only local build records follow; they describe prior APK builds and device installs, not the coordinated package above.
 
@@ -62,7 +62,7 @@ Latest local rebuild on 2026-11-27: `:app:testDebugUnitTest` passed 190 tests wi
 - Add phone-only optional automatic PiP with a direct PiP action and setting, plus play/pause and 10-second seek actions. Add left/right double-tap seeking and a seek-time/frame preview for supported headerless direct MP4 sources; other streams retain time-only seeking. TV controls remain unchanged.
 - Keep neutral Home artwork visible while the selected title's direct or details-backed backdrop is loading; reveal its poster only when no backdrop is available or resolution fails. TV transition is verified. On the physical phone, movie and series title pages were seen switching from poster to landscape artwork as details arrived; the Home hero remains unverified because the provider Home feed timed out during the check.
 
-This coordinated candidate includes Android and desktop changes. Desktop Home hero metadata/artwork caching is summarized above; Android source implementation and device acceptance are tracked in the [feature checklist](V1.0.0.13_FEATURE_GAP_TODO.md). The candidate remains unpublished.
+This coordinated release includes Android and desktop changes. Desktop Home hero metadata/artwork caching is summarized above; Android source implementation and remaining device follow-ups are tracked in the [feature checklist](V1.0.0.13_FEATURE_GAP_TODO.md).
 
 ## 1.0.0.12 — 2026-11-23
 
