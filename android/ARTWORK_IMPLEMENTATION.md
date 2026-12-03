@@ -49,6 +49,6 @@ No desktop source files changed.
 
 ## Revert record
 
-The verified implementation is recorded in the local Git commit noted below. To roll back the code and its changelog entries, run `git revert <implementation-commit>` from the project root. This is a local operation; nothing is pushed or published. The release APK is a generated local artifact and is not tracked by Git.
+The verified implementation is recorded in local commit `f064fdd`. To roll back the code and its changelog entries, run `git revert f064fdd` from the project root. This is a local operation; nothing is pushed or published. The release APK is a generated local artifact and is not tracked by Git.
 
-**Implementation commit:** Pending local commit.
+**Implementation commit:** `f064fdd` (`fix(android): unify artwork handling`).
