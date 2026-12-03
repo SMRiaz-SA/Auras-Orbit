@@ -1,8 +1,8 @@
 # Android artwork pipeline repair
 
-**Status:** Implemented and locally built as Orbit Android 1.0.0.16. Automated checks and release installation passed. The requested provider search/play acceptance flow is blocked because the TV AVD has no provider sources configured.
+**Status:** Implemented and locally built as Orbit Android 1.0.0.16. Automated checks, release installation, and the provider-backed TV acceptance flow passed.
 
-**Scope:** Android phone and TV application only. No desktop implementation changes and no GitHub operations.
+**Scope:** Android phone and TV application only. No desktop source changes or GitHub writes. The user-provided `aurasrepo` short URL was used only to configure a provider on the TV AVD.
 
 ## Findings
 
@@ -43,7 +43,7 @@ No desktop source files changed.
 - TV AVD instrumentation passed on Android 16: partial-metadata preservation (1/1), and resume-artwork compare-and-set (2/2) in separate filtered runs.
 - The release build passed: `:app:assembleRelease "-PORBIT_RELEASE_VERSION_NAME=1.0.0.16"`.
 - `android/app/build/outputs/apk/release/app-release.apk` reports package `com.auras.orbit`, version name `1.0.0.16`, and version code `100000016`; its SHA-256 is `43020CBFC7F4295B215EE14759DD6007C09567F768DF0C80CFB4570FF86C19ED`. `apksigner` verified v1 and v2 signatures. The APK installed and launched on `emulator-5554` (`AurasOrbitPreviewTV`).
-- On-screen verification confirmed that the installed app launches to Search/Home and renders the empty provider state without crashing. The AVD showed `Sources 0` and `All enabled 0`. Because no provider source was installed, the *Star Trek: Strange New Worlds* save-to-Watching and S01E04 playback scenario could not be executed. No provider repository was added because the available configured installation shortcuts point to GitHub.
+- On `AurasOrbitPreviewTV` (`emulator-5554`, Android 16), the user-provided `aurasrepo` shortcut resolved to `SMRiaz-SA/Auras-Orbit-Extensions`; `StreamplayForAuras` v729 was enabled for the `Test` profile. Searching *Star Trek: Strange New Worlds* opened its provider title page with series artwork and episode stills. The title was saved with status **Watching** and its poster appeared in the Library Watching grid. S01E04, “Memento Mori,” played from the ready `[4K] Vidlink - MP4` source (53:53 duration; playback advanced to 0:04). After returning Home, Continue Watching displayed the S01E04 still and episode label. This resolves the provider setup blocker from the initial emulator pass.
 - The connected instrumentation runner had previously removed the user-installed package during teardown. The release APK was installed afterward; the AVD now has a temporary local profile named `Test` created during the first-run check.
 - `git diff --check` passed after implementation and documentation changes.
 

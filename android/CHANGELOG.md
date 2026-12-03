@@ -11,6 +11,7 @@ These notes cover published Android releases and local builds. Published version
 - Continue Watching can fill a missing episode image from available episode artwork and keeps that image attached to the episode whose progress is current.
 - Provider sources appear as link callbacks arrive on title and episode pages. Details and season downloads use the provider's bounded link-resolution timeout, and partial results remain visible but unavailable if resolution ends early.
 - DRM-protected provider links remain visible with a clear unavailable explanation; Orbit Android does not offer them as ordinary playable streams.
+- TV AVD acceptance verified Star Trek: Strange New Worlds saved with its poster in Watching, S01E04 playback start, and its episode still in Continue Watching.
 
 ## [1.0.0.15](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.15)
 
