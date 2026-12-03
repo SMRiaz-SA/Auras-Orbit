@@ -26,7 +26,7 @@ import java.net.URISyntaxException;
 /** Profile-scoped local lists, resume state, and collections for the Orbit shell. */
 public final class LocalLibraryStore extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "orbit_local_library.db";
-    private static final int DATABASE_VERSION = 7;
+    private static final int DATABASE_VERSION = 8;
 
     private static final String TABLE_TITLES = "saved_titles";
     private static final String TABLE_PLAYBACK = "playback_progress";
@@ -39,7 +39,8 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
     private static final String PROVIDER_LIBRARY_ARTWORK_REFERENCE_PREFIX =
             "orbit-library-artwork:";
     private static final String[] ROW_METADATA_TIE_FIELDS = {
-            "source_id", "title", "creator", "media_type", "detail_url", "poster_url", "year", "synopsis"
+            "source_id", "title", "creator", "media_type", "detail_url", "poster_url", "year", "synopsis",
+            "score"
     };
     private static final String[] ROW_RESUME_TEXT_TIE_FIELDS = {
             "resume_episode_id", "resume_episode_title"
@@ -88,6 +89,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 + "poster_url TEXT NOT NULL DEFAULT '',"
                 + "year TEXT NOT NULL DEFAULT '',"
                 + "synopsis TEXT NOT NULL DEFAULT '',"
+                + "score TEXT NOT NULL DEFAULT '',"
                 + "saved_at INTEGER NOT NULL,"
                 + "favorite INTEGER NOT NULL DEFAULT 0,"
                 + "watch_status TEXT NOT NULL DEFAULT 'NONE',"
@@ -152,6 +154,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         }
         if (oldVersion < 6) createEpisodeWatchStateTable(db);
         if (oldVersion < 7) createRecentSearchesTable(db);
+        if (oldVersion < 8) addTextColumnIfMissing(db, TABLE_TITLES, "score");
     }
 
     private static void createEpisodeWatchStateTable(SQLiteDatabase db) {
@@ -244,6 +247,8 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             initial.put("poster_url", clean(title.posterUrl));
             initial.put("year", clean(title.year));
             initial.put("synopsis", clean(title.synopsis));
+            String score = clean(title.score);
+            if (!score.isEmpty()) initial.put("score", score);
             initial.put("saved_at", now);
             db.insertWithOnConflict(TABLE_TITLES, null, initial, SQLiteDatabase.CONFLICT_IGNORE);
 
@@ -256,6 +261,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             metadata.put("poster_url", clean(title.posterUrl));
             metadata.put("year", clean(title.year));
             metadata.put("synopsis", clean(title.synopsis));
+            if (!score.isEmpty()) metadata.put("score", score);
             db.update(TABLE_TITLES, metadata, "profile_id=? AND stable_id=?",
                     new String[]{profileId, title.stableId});
             copyProgressToSavedTitle(db, profileId, title.stableId);
@@ -263,6 +269,18 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         } finally {
             db.endTransaction();
         }
+    }
+
+    /** Fills a missing provider score without changing any other saved-title data. */
+    public synchronized boolean updateSavedTitleScore(String profileId, String stableId, String score) {
+        if (isBlank(profileId) || isBlank(stableId)) return false;
+        String cleanScore = clean(score);
+        if (cleanScore.isEmpty()) return false;
+        ContentValues values = new ContentValues();
+        values.put("score", cleanScore);
+        return getWritableDatabase().update(TABLE_TITLES, values,
+                "profile_id=? AND stable_id=? AND (score IS NULL OR TRIM(score)='')",
+                new String[]{profileId, stableId}) > 0;
     }
 
     public synchronized List<SavedTitle> getSavedTitles(String profileId) {
@@ -349,16 +367,17 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
     public synchronized List<SavedTitle> getContinueWatching(String profileId, int limit) {
         if (limit <= 0) return Collections.emptyList();
         if (isBlank(profileId)) return Collections.emptyList();
-        String sql = "SELECT p.* FROM " + TABLE_PLAYBACK + " p LEFT JOIN " + TABLE_TITLES
-                + " s ON p.profile_id=s.profile_id AND p.stable_id=s.stable_id"
+        ArrayList<SavedTitle> titles = new ArrayList<>();
+        String sql = "SELECT p.*, CASE WHEN p.source_id=s.source_id THEN s.detail_url ELSE '' END"
+                + " AS saved_detail_url FROM " + TABLE_PLAYBACK + " p LEFT JOIN "
+                + TABLE_TITLES + " s ON p.profile_id=s.profile_id AND p.stable_id=s.stable_id"
                 + " WHERE p.profile_id=? AND p.progress_ms>0"
                 + " AND (p.duration_ms<=0 OR p.progress_ms<p.duration_ms)"
                 + " AND COALESCE(s.watch_status, p.watch_status)<>?"
                 + " ORDER BY p.updated_at DESC LIMIT ?";
-        ArrayList<SavedTitle> titles = new ArrayList<>();
         try (Cursor cursor = getReadableDatabase().rawQuery(sql,
                 new String[]{profileId, STATUS_COMPLETED, Integer.toString(limit)})) {
-            while (cursor.moveToNext()) titles.add(readTitle(cursor));
+            while (cursor.moveToNext()) titles.add(readPlaybackTitle(cursor));
         }
         return Collections.unmodifiableList(titles);
     }
@@ -366,10 +385,13 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
     /** Returns one title's playback row, including completed rows, without loading the rail. */
     public synchronized SavedTitle getPlaybackProgress(String profileId, String stableId) {
         if (isBlank(profileId) || isBlank(stableId)) return null;
-        try (Cursor cursor = getReadableDatabase().query(TABLE_PLAYBACK, null,
-                "profile_id=? AND stable_id=?", new String[]{profileId, stableId},
-                null, null, null, "1")) {
-            return cursor.moveToFirst() ? readTitle(cursor) : null;
+        String sql = "SELECT p.*, CASE WHEN p.source_id=s.source_id THEN s.detail_url ELSE '' END"
+                + " AS saved_detail_url FROM " + TABLE_PLAYBACK + " p LEFT JOIN "
+                + TABLE_TITLES + " s ON p.profile_id=s.profile_id AND p.stable_id=s.stable_id"
+                + " WHERE p.profile_id=? AND p.stable_id=? LIMIT 1";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql,
+                new String[]{profileId, stableId})) {
+            return cursor.moveToFirst() ? readPlaybackTitle(cursor) : null;
         }
     }
 
@@ -611,7 +633,20 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             }
             values.put("creator", creator);
             values.put("media_type", clean(title.mediaType).isEmpty() ? "UNKNOWN" : clean(title.mediaType));
-            values.put("detail_url", clean(title.detailUrl));
+            String detailUrl = clean(title.detailUrl);
+            if (detailUrl.isEmpty()) {
+                ContentValues previous = findRow(db, TABLE_PLAYBACK,
+                        "profile_id=? AND stable_id=? AND source_id=?",
+                        new String[]{profileId, title.stableId, clean(title.sourceId)});
+                detailUrl = previous == null ? "" : clean(previous.getAsString("detail_url"));
+            }
+            if (detailUrl.isEmpty()) {
+                ContentValues saved = findRow(db, TABLE_TITLES,
+                        "profile_id=? AND stable_id=? AND source_id=?",
+                        new String[]{profileId, title.stableId, clean(title.sourceId)});
+                detailUrl = saved == null ? "" : clean(saved.getAsString("detail_url"));
+            }
+            values.put("detail_url", detailUrl);
             values.put("poster_url", clean(title.posterUrl));
             values.put("year", clean(title.year));
             values.put("synopsis", clean(title.synopsis));
@@ -641,6 +676,8 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             savedProgress.put("resume_season", season);
             savedProgress.put("resume_episode_number", episodeNumber);
             savedProgress.put("updated_at", now);
+            String score = clean(title.score);
+            if (!score.isEmpty()) savedProgress.put("score", score);
             db.update(TABLE_TITLES, savedProgress, "profile_id=? AND stable_id=?",
                     new String[]{profileId, title.stableId});
             db.setTransactionSuccessful();
@@ -962,6 +999,9 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                         cursor.getString(cursor.getColumnIndexOrThrow("poster_url"))));
                 row.put("year", cursor.getString(cursor.getColumnIndexOrThrow("year")));
                 row.put("synopsis", cursor.getString(cursor.getColumnIndexOrThrow("synopsis")));
+                if (TABLE_TITLES.equals(table)) {
+                    row.put("score", cursor.getString(cursor.getColumnIndexOrThrow("score")));
+                }
                 row.put("savedAt", cursor.getLong(cursor.getColumnIndexOrThrow("saved_at")));
                 row.put("favorite", cursor.getInt(cursor.getColumnIndexOrThrow("favorite")) != 0);
                 row.put("watchStatus", cursor.getString(cursor.getColumnIndexOrThrow("watch_status")));
@@ -1056,7 +1096,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             JSONObject row = requiredObject(rows, index);
             String profileId = row.getString("profileId");
             String stableId = row.getString("stableId");
-            ContentValues incoming = titleValues(row);
+            ContentValues incoming = titleValues(row, saved);
             ContentValues current = findRow(db, table, "profile_id=? AND stable_id=?",
                     new String[]{profileId, stableId});
             if (current == null) {
@@ -1077,6 +1117,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                         "year", "synopsis");
                 copyNonEmpty(incoming, merged, "poster_url");
                 copyNonEmpty(incoming, merged, "creator");
+                if (saved) copyNonEmpty(incoming, merged, "score");
                 copy(incoming, merged, "progress_ms", "duration_ms", "resume_episode_id",
                         "resume_episode_title", "resume_season", "resume_episode_number");
                 mergeResumeArtworkReference(incoming, current, merged);
@@ -1090,6 +1131,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 copyNonEmpty(incoming, merged, "poster_url");
                 mergeResumeArtworkReference(incoming, current, merged);
                 copyNonEmpty(incoming, merged, "creator");
+                if (saved) copyNonEmpty(incoming, merged, "score");
                 if (saved) copy(incoming, merged, "watch_status");
             }
             db.update(table, merged, "profile_id=? AND stable_id=?", new String[]{profileId, stableId});
@@ -1242,7 +1284,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         copyProgressToSavedTitle(db, profileId, stableId);
     }
 
-    private static ContentValues titleValues(JSONObject row) throws JSONException {
+    private static ContentValues titleValues(JSONObject row, boolean saved) throws JSONException {
         ContentValues values = new ContentValues();
         values.put("profile_id", row.getString("profileId"));
         values.put("stable_id", row.getString("stableId"));
@@ -1254,6 +1296,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         values.put("poster_url", row.getString("posterUrl"));
         values.put("year", row.getString("year"));
         values.put("synopsis", row.getString("synopsis"));
+        if (saved) values.put("score", clean(row.optString("score", "")));
         values.put("saved_at", row.getLong("savedAt"));
         values.put("favorite", row.getBoolean("favorite") ? 1 : 0);
         values.put("watch_status", row.getString("watchStatus"));
@@ -1405,6 +1448,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
     }
 
     private static SavedTitle readTitle(Cursor cursor) {
+        int scoreIndex = cursor.getColumnIndex("score");
         return new SavedTitle(cursor.getString(cursor.getColumnIndexOrThrow("stable_id")),
                 cursor.getString(cursor.getColumnIndexOrThrow("source_id")),
                 cursor.getString(cursor.getColumnIndexOrThrow("title")),
@@ -1414,6 +1458,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 cursor.getString(cursor.getColumnIndexOrThrow("year")),
                 cursor.getString(cursor.getColumnIndexOrThrow("synopsis")),
                 cursor.getString(cursor.getColumnIndexOrThrow("creator")),
+                scoreIndex < 0 ? "" : cursor.getString(scoreIndex),
                 cursor.getLong(cursor.getColumnIndexOrThrow("saved_at")),
                 cursor.getInt(cursor.getColumnIndexOrThrow("favorite")) != 0,
                 cursor.getString(cursor.getColumnIndexOrThrow("watch_status")),
@@ -1426,6 +1471,20 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 cursor.getInt(cursor.getColumnIndexOrThrow("resume_season")),
                 cursor.getInt(cursor.getColumnIndexOrThrow("resume_episode_number")),
                 cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")));
+    }
+
+    private static SavedTitle readPlaybackTitle(Cursor cursor) {
+        SavedTitle title = readTitle(cursor);
+        int savedDetailUrlIndex = cursor.getColumnIndex("saved_detail_url");
+        if (!isBlank(title.detailUrl) || savedDetailUrlIndex < 0) return title;
+        String savedDetailUrl = clean(cursor.getString(savedDetailUrlIndex));
+        if (savedDetailUrl.isEmpty()) return title;
+        return new SavedTitle(title.stableId, title.sourceId, title.title, title.mediaType,
+                savedDetailUrl, title.posterUrl, title.year, title.synopsis, title.creator,
+                title.score, title.savedAt, title.favorite, title.watchStatus, title.progressMs,
+                title.durationMs, title.resumeEpisodeId, title.resumeEpisodeTitle,
+                title.resumeArtworkRef, title.resumeSeason, title.resumeEpisodeNumber,
+                title.updatedAt);
     }
 
     private static String normalizeStatus(String status) {
@@ -1470,6 +1529,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         public final String year;
         public final String synopsis;
         public final String creator;
+        public final String score;
         public final long savedAt;
         public final boolean favorite;
         public final String watchStatus;
@@ -1484,17 +1544,24 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
 
         public SavedTitle(String stableId, String sourceId, String title, String mediaType,
                 String detailUrl, String posterUrl, String year, String synopsis) {
-            this(stableId, sourceId, title, mediaType, detailUrl, posterUrl, year, synopsis, "");
+            this(stableId, sourceId, title, mediaType, detailUrl, posterUrl, year, synopsis, "", "");
         }
 
         public SavedTitle(String stableId, String sourceId, String title, String mediaType,
                 String detailUrl, String posterUrl, String year, String synopsis, String creator) {
-            this(stableId, sourceId, title, mediaType, detailUrl, posterUrl, year, synopsis, creator,
+            this(stableId, sourceId, title, mediaType, detailUrl, posterUrl, year, synopsis, creator, "");
+        }
+
+        public SavedTitle(String stableId, String sourceId, String title, String mediaType,
+                String detailUrl, String posterUrl, String year, String synopsis, String creator,
+                String score) {
+            this(stableId, sourceId, title, mediaType, detailUrl, posterUrl, year, synopsis, creator, score,
                     0L, false, STATUS_NONE, 0L, 0L, "", "", "", -1, -1, 0L);
         }
 
         private SavedTitle(String stableId, String sourceId, String title, String mediaType,
-                String detailUrl, String posterUrl, String year, String synopsis, String creator, long savedAt,
+                String detailUrl, String posterUrl, String year, String synopsis, String creator, String score,
+                long savedAt,
                 boolean favorite, String watchStatus, long progressMs, long durationMs,
                 String resumeEpisodeId, String resumeEpisodeTitle, String resumeArtworkRef,
                 int resumeSeason,
@@ -1508,6 +1575,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             this.year = year;
             this.synopsis = synopsis;
             this.creator = cleanCreator(creator);
+            this.score = clean(score);
             this.savedAt = savedAt;
             this.favorite = favorite;
             this.watchStatus = watchStatus;

@@ -139,12 +139,12 @@ foreach ($archive in $archiveTargets) {
 $sourceItems = [System.Collections.Generic.List[object]]::new()
 $seenSourcePaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 # Keep the source bundle focused; omit archived project material, local evidence, and generated artifacts.
-$excludedPath = '(^|/)(\.git|\.gradle|\.kotlin|build|out|dist|node_modules|\.idea|AurasOrbitData|shared_prefs|Independence|artifacts)(/|$)'
+$excludedPath = '(^|/)(\.git|\.gradle|\.kotlin|build|build-local-\d+(?:\.\d+){2,3}|out|dist|node_modules|\.idea|AurasOrbitData|shared_prefs|Independence|artifacts)(/|$)'
 $excludedLocalEvidence = '(^|/)(Independence|artifacts)(/|$)'
 # These two top-level paths are local decompiler residue, not source inputs.
 $excludedTopLevelResidue = '^(?:app-debug|-)(?:/|$)'
 $excludedSecret = '(^|/)(\.env(?:\..*)?|local\.properties|keystore\.properties|settings\.json|auth_tokens(?:\..*)?|tracker_credentials(?:\..*)?|[^/]*\.(?:db|sqlite|sqlite3)(?:-shm|-wal)?|[^/]*\.(?:jks|keystore|p12|pfx|pem|key))$'
-$excludedLocalOnlyMarkdown = '(^|/)[^/]*(?:PLAN|DESIGN|EXECUTION|DIRECTION|INTEGRATIONS)[^/]*\.md$'
+$excludedLocalOnlyMarkdown = '(^|/)(?:(?:[^/]*(?:PLAN|DESIGN|EXECUTION|DIRECTION|INTEGRATIONS)[^/]*)|RESEARCH_CHECKLIST|[^/]*LOCAL_NOTE[^/]*)\.md$'
 $excludedStatusReport = '(^|/)PROJECT_STATUS_REPORT_\d{4}-\d{2}-\d{2}\.md$'
 
 function Add-SourceFile([string] $BaseDirectory, [string] $RelativePath, [string] $ArchivePrefix) {
@@ -226,15 +226,31 @@ function Get-SourceArchiveText([object] $SourceItem) {
                     Replace = 'Current Orbit status and release evidence (workspace-only; excluded from this source archive)'
                 },
                 @{
-                    Find = '[current project status report](PROJECT_STATUS_REPORT_2026-11-29.md)'
-                    Replace = 'current project status report (workspace-only; excluded from this source archive)'
+                    Find = '[2026-11-29 published release report](PROJECT_STATUS_REPORT_2026-11-29.md)'
+                    Replace = '2026-11-29 published release report (workspace-only; excluded from this source archive)'
+                },
+                @{
+                    Find = '[2026-12-01 local progress report](PROJECT_STATUS_REPORT_2026-12-01.md)'
+                    Replace = '2026-12-01 local progress report (workspace-only; excluded from this source archive)'
+                },
+                @{
+                    Find = '[2026-12-02 project status report](PROJECT_STATUS_REPORT_2026-12-02.md)'
+                    Replace = '2026-12-02 project status report (workspace-only; excluded from this source archive)'
+                },
+                @{
+                    Find = '[2026-12-03 project status report](PROJECT_STATUS_REPORT_2026-12-03.md)'
+                    Replace = '2026-12-03 project status report (workspace-only; excluded from this source archive)'
                 }
             )
         }
         'CHANGELOG.md' {
             @(
+                @{ Find = '[2026-12-02 project status report](PROJECT_STATUS_REPORT_2026-12-02.md)'; Replace = '2026-12-02 project status report (workspace-only; excluded from this source archive)' },
+                @{ Find = '[2026-12-03 project status report](PROJECT_STATUS_REPORT_2026-12-03.md)'; Replace = '2026-12-03 project status report (workspace-only; excluded from this source archive)' },
+                @{ Find = '[RESEARCH_CHECKLIST.md](RESEARCH_CHECKLIST.md)'; Replace = 'Hindmoviez research checklist (workspace-only)' },
                 @{ Find = '[current Orbit status report](PROJECT_STATUS_REPORT_2026-11-21.md)'; Replace = 'current Orbit status report (workspace-only)' },
-                @{ Find = '[the local project status report](PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = 'the local project status report (workspace-only)' },
+                @{ Find = '[2026-11-29 published release report](PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = '2026-11-29 published release report (workspace-only; excluded from this source archive)' },
+                @{ Find = '[2026-12-01 local progress report](PROJECT_STATUS_REPORT_2026-12-01.md)'; Replace = '2026-12-01 local progress report (workspace-only; excluded from this source archive)' },
                 @{ Find = '[local deliverables record](artifacts/release-evidence/LOCAL_DELIVERABLES_2026-11-18.md)'; Replace = 'local deliverables record (workspace-only)' },
                 @{ Find = '[subtitle audit](artifacts/release-evidence/SUBTITLE_COMPATIBILITY_AUDIT_2026-11-20.md)'; Replace = 'subtitle audit (workspace-only)' }
             )
@@ -244,8 +260,10 @@ function Get-SourceArchiveText([object] $SourceItem) {
                 @{ Find = '[subtitle audit](../artifacts/release-evidence/SUBTITLE_COMPATIBILITY_AUDIT_2026-11-20.md)'; Replace = 'subtitle audit (workspace-only)' },
                 @{ Find = '[local deliverables record](../artifacts/release-evidence/LOCAL_DELIVERABLES_2026-11-18.md)'; Replace = 'local deliverables record (workspace-only)' },
                 @{ Find = '[current Orbit status report](../PROJECT_STATUS_REPORT_2026-11-21.md)'; Replace = 'current Orbit status report (workspace-only)' },
-                @{ Find = '[current project status report](../PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = 'current project status report (workspace-only)' },
-                @{ Find = 'Exact sizes and SHA-256 values are in the current status report.'; Replace = 'Exact sizes and SHA-256 values are recorded in the workspace-only status report.' }
+                @{ Find = '[2026-11-29 published release report](../PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = '2026-11-29 published release report (workspace-only; excluded from this source archive)' },
+                @{ Find = '[2026-12-01 local progress report](../PROJECT_STATUS_REPORT_2026-12-01.md)'; Replace = '2026-12-01 local progress report (workspace-only; excluded from this source archive)' },
+                @{ Find = '[2026-12-02 project status report](../PROJECT_STATUS_REPORT_2026-12-02.md)'; Replace = '2026-12-02 project status report (workspace-only; excluded from this source archive)' },
+                @{ Find = '[2026-12-03 project status report](../PROJECT_STATUS_REPORT_2026-12-03.md)'; Replace = '2026-12-03 project status report (workspace-only; excluded from this source archive)' }
             )
         }
         'android/CHANGELOG.md' {
@@ -253,14 +271,41 @@ function Get-SourceArchiveText([object] $SourceItem) {
                 Find = '[Settings acceptance](artifacts/settings-acceptance-2026-11-18/README.md)'
                 Replace = 'Settings acceptance (workspace-only)'
             }, @{
-                Find = '[local status report](../PROJECT_STATUS_REPORT_2026-11-29.md)'
-                Replace = 'local status report (workspace-only)'
+                Find = '[2026-12-01 local progress report](../PROJECT_STATUS_REPORT_2026-12-01.md)'
+                Replace = '2026-12-01 local progress report (workspace-only; excluded from this source archive)'
+            }, @{
+                Find = '[2026-12-02 project status report](../PROJECT_STATUS_REPORT_2026-12-02.md)'
+                Replace = '2026-12-02 project status report (workspace-only; excluded from this source archive)'
+            }, @{
+                Find = '[2026-12-03 project status report](../PROJECT_STATUS_REPORT_2026-12-03.md)'
+                Replace = '2026-12-03 project status report (workspace-only; excluded from this source archive)'
+            }, @{
+                Find = '[2026-12-03 report](../PROJECT_STATUS_REPORT_2026-12-03.md)'
+                Replace = '2026-12-03 report (workspace-only; excluded from this source archive)'
+            }, @{
+                Find = '[2026-11-29 release report](../PROJECT_STATUS_REPORT_2026-11-29.md)'
+                Replace = '2026-11-29 release report (workspace-only; excluded from this source archive)'
+            }, @{
+                Find = '[2026-11-29 published release report](../PROJECT_STATUS_REPORT_2026-11-29.md)'
+                Replace = '2026-11-29 published release report (workspace-only; excluded from this source archive)'
+            }, @{
+                Find = '[release status report](../PROJECT_STATUS_REPORT_2026-11-29.md)'
+                Replace = 'release status report (workspace-only; excluded from this source archive)'
             })
         }
-        'V1.0.0.13_FEATURE_GAP_TODO.md' {
+        'ANDROID_FEATURE_GAP_REGISTER.md' {
             @(
-                @{ Find = '[2026-11-29 status report](PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = '2026-11-29 status report (workspace-only)' },
-                @{ Find = '[current project status report](PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = 'current project status report (workspace-only)' }
+                @{ Find = '[2026-12-02 project status report](PROJECT_STATUS_REPORT_2026-12-02.md)'; Replace = '2026-12-02 project status report (workspace-only; excluded from this source archive)' },
+                @{ Find = '[research checklist](RESEARCH_CHECKLIST.md)'; Replace = 'research checklist (workspace-only)' },
+                @{ Find = '[2026-12-01 status report](PROJECT_STATUS_REPORT_2026-12-01.md)'; Replace = '2026-12-01 status report (workspace-only; excluded from this source archive)' },
+                @{ Find = '[2026-11-29 release report](PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = '2026-11-29 release report (workspace-only; excluded from this source archive)' },
+                @{ Find = '[2026-11-29 status report](PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = '2026-11-29 status report (workspace-only; excluded from this source archive)' },
+                @{ Find = '[current project status report](PROJECT_STATUS_REPORT_2026-11-29.md)'; Replace = 'current project status report (workspace-only; excluded from this source archive)' }
+            )
+        }
+        'desktop-app/README.md' {
+            @(
+                @{ Find = '[2026-12-03 status report](../PROJECT_STATUS_REPORT_2026-12-03.md)'; Replace = '2026-12-03 status report (workspace-only; excluded from this source archive)' }
             )
         }
         default { @() }

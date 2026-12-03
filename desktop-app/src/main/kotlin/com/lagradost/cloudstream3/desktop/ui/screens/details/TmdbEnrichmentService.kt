@@ -35,7 +35,7 @@ object TmdbRateLimiter {
 // signature and swap the single call site in HybridEnrichmentService.
 object TmdbEnrichmentService {
     internal val TMDB_API_KEY: String
-        get() = com.lagradost.common.storage.DesktopDataStore.getKey<String>("tmdb_api_key")?.takeIf { it.isNotBlank() } ?: "3828864585df9d4f006c09403eb9a888"
+        get() = com.lagradost.common.storage.DesktopDataStore.getKey<String>("tmdb_api_key")?.takeIf { it.isNotBlank() } ?: "e6333b32409e02a4a6eba6fb7ff866bb"
 
     private val dummyApi = object : com.lagradost.cloudstream3.MainAPI() {
         override var name = "TMDB"

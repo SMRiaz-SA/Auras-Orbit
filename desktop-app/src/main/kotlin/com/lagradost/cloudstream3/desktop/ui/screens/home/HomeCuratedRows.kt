@@ -58,6 +58,8 @@ fun HomeLibraryRow(
     CategoryRowWithHeader(
         title = "My Library",
         itemCount = sortedBookmarks.size.coerceAtLeast(1),
+        keyboardItemCount = sortedBookmarks.size.coerceAtMost(30),
+        isHomeNavigationRow = true,
         onViewAll = onViewAll,
         rowContentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         headerPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 4.dp),
@@ -87,13 +89,16 @@ fun HomeLibraryRow(
                 }
             }
         } else {
-            items(sortedBookmarks.take(30), key = { "${it.apiName}:${it.url}" }) { bookmark ->
+            val displayedBookmarks = sortedBookmarks.take(30)
+            items(displayedBookmarks.size, key = { index -> "${displayedBookmarks[index].apiName}:${displayedBookmarks[index].url}" }) { index ->
+                val bookmark = displayedBookmarks[index]
                 val response = remember(bookmark) { BookmarkSearchResponse(bookmark) }
                 PosterCard(
                     item = response,
                     provider = providersByName[bookmark.apiName],
                     onClick = { onOpenBookmark(bookmark, false) },
                     onPlayClick = { onOpenBookmark(bookmark, true) },
+                    keyboardRowIndex = index,
                 )
             }
         }
@@ -127,17 +132,22 @@ private fun HomePinnedCustomListRows(
         CategoryRowWithHeader(
             title = list.name,
             itemCount = entries.size,
+            keyboardItemCount = entries.size.coerceAtMost(30),
+            isHomeNavigationRow = true,
             onViewAll = onViewAll,
             rowContentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             headerPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 4.dp),
         ) {
-            items(entries.take(30), key = DesktopBookmark::id) { bookmark ->
+            val displayedEntries = entries.take(30)
+            items(displayedEntries.size, key = { index -> displayedEntries[index].id }) { index ->
+                val bookmark = displayedEntries[index]
                 val response = remember(bookmark) { BookmarkSearchResponse(bookmark) }
                 PosterCard(
                     item = response,
                     provider = providersByName[bookmark.apiName],
                     onClick = { onOpenBookmark(bookmark, false) },
                     onPlayClick = { onOpenBookmark(bookmark, true) },
+                    keyboardRowIndex = index,
                 )
             }
         }
@@ -424,6 +434,8 @@ private fun HomeDiscoveryRow(
     CategoryRowWithHeader(
         title = title,
         itemCount = state.items.size.coerceAtLeast(1),
+        keyboardItemCount = state.items.size.coerceAtMost(30),
+        isHomeNavigationRow = true,
         onViewAll = onViewAll.takeIf { hasItems },
         trailingHeaderExtra = if (hasItems && state.failedSourceCount > 0) {
             {
@@ -436,12 +448,15 @@ private fun HomeDiscoveryRow(
         headerPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 4.dp),
     ) {
         if (hasItems) {
-            items(state.items.take(30), key = { "${it.providerName}:${it.response.url}" }) { homeItem ->
+            val displayedItems = state.items.take(30)
+            items(displayedItems.size, key = { index -> "${displayedItems[index].providerName}:${displayedItems[index].response.url}" }) { index ->
+                val homeItem = displayedItems[index]
                 PosterCard(
                     item = homeItem.response,
                     provider = providersByName[homeItem.providerName],
                     onClick = { onOpenItem(homeItem, false) },
                     onPlayClick = { onOpenItem(homeItem, true) },
+                    keyboardRowIndex = index,
                 )
             }
         }

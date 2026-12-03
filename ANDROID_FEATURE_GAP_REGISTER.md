@@ -1,6 +1,102 @@
-# Version 1.0.0.13 — execution plan, decisions, and feature gaps
+# Orbit Android feature gap register and acceptance history
 
-## Execution priorities — build first
+> **Current status (2026-12-02):** The coordinated local candidate targets Android 1.0.0.15 / version code 100000015; .14 remains the latest published release. The refreshed candidate is built and installed on TV emulator emulator-5554, where Orbit is open at Home. Package/build evidence is recorded in the [2026-12-02 project status report](PROJECT_STATUS_REPORT_2026-12-02.md). This register preserves dated .14 acceptance evidence and the older .13 checklist below.
+
+## 1.0.0.15 local candidate — Android scope (2026-12-02)
+
+The local candidate carries forward the Android playback, Continue Watching, Library/My Lists, saved-rating, and phone settings changes accepted against existing .14 builds on 2026-12-01. Their emulator evidence below remains tied to those .14 artifacts. The .15 package includes episode artwork refresh and fallback behavior: Edit display details can fetch stills from the saved, accepted TMDB series link; matching stills overlay provider episodes, relative provider poster paths are normalized, and cards fall back to series backdrop then poster when episode artwork is absent. This affects display metadata and does not replace or reorder provider playback episodes. The TV player episode drawer now receives stills matched by season/episode, and its full-width vertical cards copy the title page's 16:9 artwork and caption style with a consistent teal lower focus line. Still loading is lazy and bounded, with retained episode/series art and the Orbit mark as fallbacks. The .15 source also includes the Extensions overview and Search changes, TV Sources and Continue Watching dialogs, TV episode catalogue drawer separate from the capped Next queue, and separate scrollable genre/classification rows on phone and TV title pages. The refreshed APK builds successfully and is installed; these specific screens have not received runtime review. The coordinated desktop update is documented in the root [changelog](CHANGELOG.md) and local status report. No StreamPlay or Hindmoviez resolver change is included.
+
+### Episode artwork — earlier 1.0.0.15 TV check (2026-12-02)
+
+An earlier .15 Release APK (SHA-256 852EF360FC636D3CE5BA8E6C4C83B407EDDA53F7646E9BCFB96F392D2B182D8A), built for source snapshot bf2cc0e, was installed on emulator-5554. In Search → Dar-E-Nijaat, the saved TMDB link was visible and S1 E35, E36, and E37 showed the series-art fallback. This verifies fallback presentation on that earlier build for episodes without episode-specific images. The refreshed APK retains this fallback implementation, but it was not rechecked after rebuilding. This does not establish that refreshing TMDB supplies stills for those episodes or explain why episode-specific artwork is absent. Current APK identity is in the [2026-12-02 status report](PROJECT_STATUS_REPORT_2026-12-02.md).
+
+### Built .15 Android UI changes — runtime review pending
+
+The refreshed .15 APK includes the shared TV/phone CloudStream extensions overview cleanup and Search presentation; TV Sources retains its two-pane layout and pinned Apply & play action with a direct D-pad path. TV Continue Watching long press uses the compact Orbit-styled dialog with episode/progress context and both Cancel and remote Back dismissal. The TV player includes a season-filtered episode catalogue drawer separate from the capped Next queue, with current-episode focus, provider-backed selection, progress preservation, and bounded payload. Its vertically stacked, equal-width 16:9 cards reuse the title page's still/title/caption hierarchy and teal lower focus line; the drawer loads exact-match TMDB stills lazily and falls back to retained art. Phone and TV movie/series details show provider genre/classification chips in a separate horizontally scrollable row below the actions. The phone Sources dialog and Continue Watching sheet are unchanged. Build, package identity, and emulator Home launch are confirmed; screen-specific runtime acceptance remains open.
+Hindmoviez remains a separate pending research check, including independent desktop and Android behavior. See the [research checklist](RESEARCH_CHECKLIST.md); no current release or emulator record establishes that Hindmoviez is fixed or working.
+
+## Historical same-version Android follow-up — 1.0.0.14 (2026-12-01)
+
+The accepted local Android source includes locator-aware, profile-scoped Continue Watching recovery; numeric sequential episode ordering with stale end-callback protection; Android TV player focus/layout updates and bottom-row Speed/Fit/subtitle-delay controls; and phone Playback settings that cycle Speed and Fit in place. At the time, these changes did not bump the app version or change desktop behavior; they are carried into the local `.15` candidate. The concise change summary is in the [Android changelog](android/CHANGELOG.md); the dated local project snapshot is in the [2026-12-01 status report](PROJECT_STATUS_REPORT_2026-12-01.md). Published artifact sizes and hashes remain in the [2026-11-29 release report](PROJECT_STATUS_REPORT_2026-11-29.md).
+
+The same-version local Library follow-up now uses the Home poster width and 2:3 artwork across saved-title list grids, collection title grids, Recently saved, and Home My Lists. Captions sit below the artwork with media type, year when present, gold-star provider rating when available, and a progress-only status such as `0% Watched`; they omit raw source IDs and redundant list names. Provider ratings are stored as optional saved-title metadata and can be filled only from an exact provider/stable-ID match in Home feeds. Saved-title clicks reuse the same provider Details screen as Home and Search and return to the originating page. Top-right card menus remove a title from a list or collection; Recently saved offers a confirmed Remove title action. TV cards retain only the teal lower focus underline.
+
+### Android TV player bottom controls — complete (2026-12-01)
+
+The dedicated TV **Options** action is replaced by direct **Speed** and **Fit** controls plus a **Subs** action for the subtitle-delay panel. Speed cycles through 0.75×, 1×, 1.25×, and 1.5×. Fit cycles Fit → Fill → Zoom → Fit. Subs opens a compact in-player panel with ±0.25-second adjustments and Reset. The phone player behavior is unchanged and was not part of this TV check.
+
+- [x] `:app:assembleRelease` succeeded without a version bump; the installed APK on `emulator-5554` matched the local APK SHA-256.
+- [x] D-pad runtime checks confirmed the Speed and Fit cycles, subtitle-delay adjustment/reset, and focus returning to Subs after the panel closes. At the end of that TV player check, the emulator was left on Iron Man at Speed 1×, Fit, and Subs 0.00s.
+
+### Phone player settings — complete (2026-12-01)
+
+The rounded phone Playback settings sheet now cycles Speed (1× → 1.25× → 1.5× → 0.75× → 1×) and Fit (Fit → Fill → Zoom → Fit) in place. The existing inline subtitle-delay controls remain in the sheet.
+
+- [x] The focused phone instrumentation passed both checks on `AurasOrbitPhoneAudit`: all four Speed states and all three Fit states update the actual Media3 player state, and neither control opens a nested choice dialog. The tests dismiss the Playback sheet before finishing the player.
+- [x] `:app:assembleDebug` and `:app:assembleDebugAndroidTest` succeeded. A phone-only `adb shell am instrument` run passed 2 tests with 0 failures; the final log contained no `WindowLeaked` diagnostic. The command output and filtered logcat are in the [acceptance evidence bundle](android/artifacts/phone-playback-settings-acceptance-2026-12-01/README.md). Android remains `1.0.0.14` / code `100000014`.
+- [!] The earlier Gradle connected-test cleanup uninstalled Orbit from `AurasOrbitRev005P0Phone16k` and cleared its local profile data. Snapshot restore failed and Android backup is disabled, so that profile could not be restored. A later Gradle connected-test attempt selected both attached AVDs and hit a debug-versus-release version-code downgrade on TV; its cleanup also removed the TV release package. The TV app was reinstalled at the same version and its profile data was reset; it now has a fresh `Inspection` profile at Home with no sources selected. Final verification ran directly on the phone AVD. For the phone playback-settings inspection, `AurasOrbitPhoneAudit` is open on `emulator-5556` with its existing `Torrent QA` profile; no Home sources are selected. See the status report for the renderer inspection.
+
+### Active follow-ups — non-blocking
+
+- **TV local-file import:** the picker resolves to Android TV's framework `DocumentsStub` and returns without a selectable file UI. This remains unverified and does not block release.
+- **Real-provider live recovery:** a real provider interruption remains unverified because no suitable live source was available. Local CMAF/HLS fixtures do not claim provider acceptance; this remains non-blocking.
+- **Phone Home metadata timing:** the observed featured-card metadata transition was about one second; prefetch has not been shown to eliminate that delay. Keep it tracked as a performance follow-up.
+- **Phone and TV Library card review — complete:** on the `AurasOrbitRev005P0Phone16k` (`emulator-5556`) and `AurasTVAudit` (`emulator-5554`) AVDs, StreamPlay-backed Library cards and Home My Lists cards were checked with matching list content. Phone Library grids and Home rails use 114dp, 2:3 posters; TV Library cards and Home rails use 248 × 372 px posters. Captions showed card title, type, rating, and progress; the TV pass also showed the year. Home and Library card taps opened the normal provider Details page and returned to the originating page. **Remove from list** worked on both form factors. Temporary test titles were removed, leaving both profiles with zero saved titles; both emulators were returned to Home with two sources available. See the 2026-12-01 local progress report for the missing-year recovery case and exact-match safeguards.
+
+Jellyfin, casting, and Zoom remain deferred. The historical .13 plan and its dated evidence below are retained for traceability; older candidate status and unchecked historical acceptance steps are not current release instructions.
+
+## Continue Watching and sequential Next — same-version acceptance complete
+
+The locator-first Continue Watching repair, guarded Details recovery, and sequential episode-queue fix are implemented. The same-version Android `1.0.0.14` APK (version code `100000014`) was rebuilt, verified, and installed on both TV and phone AVDs. The release signer and 16 KB alignment checks passed; all 225 unit tests passed. APK SHA-256: `1F6AE2F20A087B61AD1BEF2DA25E62B021D3C894E6FAA389066BFAAC5AB37071`. No version bump, desktop change, GitHub push, or release was made.
+
+- [x] TV emulator: long-press an unsaved Continue Watching series item and choose **Details**. The provider title page opened with **Resume · S1 · E1** and the matching episode selected; it did not start playback. The visible **My List** action confirmed the tested title was unsaved.
+- [x] TV emulator: choose **Resume** for the saved S1E1 item. Orbit opened the matching series and player; video played. Advance to S1E2, return Home, and confirm the Continue Watching card changes to **S1 · E02 · Adrift**.
+- [x] TV emulator: choose Continue Watching **Resume** again for S1E2. The player opened at **S1 · E2 — Adrift** with a playable HLS source, and playback advanced from the saved position. The app remained open on Home afterward.
+- [x] No app crash or ANR was observed during this TV session. Initial provider fallback requests logged DNS capacity/timeouts; retry returned a playable source. This session did not change the bounded DNS policy.
+
+Acceptance evidence on both AVDs: `Cs3ProviderFlowInstrumentationTest#fakeCs3ProviderFlowsThroughHomeUniversalSearchAndDetails`, `#continueWatchingResumeRequiresTheSavedProviderIdentity`, `#continueWatchingDetailsRecoveryRequiresOneExactCurrentListing`, and `LocalLibraryStoreResumeLocatorInstrumentationTest` each passed on TV and phone. Sampled post-test and post-install logs contained no Orbit fatal exception or ANR.
+
+- [x] Provider movie Continue Watching Resume preserves its saved 12-second position and active profile/provider identity on TV and phone AVDs.
+- [x] Unsaved Details recovery accepts one exact current provider match with a usable locator; ambiguous and missing matches return to Search recovery without starting playback or loading links.
+- [x] Details can open a changed stable ID without attaching old progress or starting playback. Resume remains bound to the exact saved stable ID.
+- [x] Legacy progress with no locator uses strict title-search fallback; failure recovery does not leave a stale Details sheet or start a nonmatching title.
+- [x] Profile/provider isolation blocks a saved item's playback when its source is unavailable in the active profile. Locator values are not emitted in sampled provider logs.
+- [x] Phone AVD: the provider movie Continue Watching route passed end-to-end. The series resume-target test selected the saved S1E3 and preserved its exact provider payload; the full series Continue Watching UI route was not separately replayed on phone. Emulator testing is the accepted target; no USB phone rerun was needed.
+
+### Reported Tracker S1E8 → S1E11 Next-episode jump — resolved
+
+- [x] The queue builder no longer skips sequential episodes just because they are already marked watched, and sorts provider episodes by numeric season/episode coordinates. A deliberately unsorted S1E8, E11, E12, E9, E10 fixture with E9/E10 marked watched now gives E9 as the next queue item. The focused test passed on both TV and phone AVDs.
+- [x] The separate player callback test passed on both AVDs: a stale E8 end notification is ignored during E9 preparation and again after E9 is ready and playing; E10 remains next.
+- [x] A final release APK was rebuilt and installed in place on both AVDs as `1.0.0.14` / code `100000014`; Orbit launched to Home on both. This emulator regression is synthetic and does not claim playback through the live Tracker provider.
+
+## Post-1.0.0.14 follow-up — Android TV player (2026-11-30)
+
+**Historical player-control note:** The 2026-11-30 entries below record the prior bottom row that still included **Options**. On 2026-12-01 it was replaced by the direct-cycle controls documented at the top of this register; phone and desktop behavior remain unchanged.
+
+This dated follow-up supplements the historical `.13` record below. Its scope is Android TV only; desktop behavior is unchanged. The TV changes are implemented locally without a version bump: Android remains `1.0.0.14` (version code `100000014`). The rebuilt APK is installed and Orbit is open on the TV emulator. Phone Playback settings have a separate follow-up above.
+
+### Priority 1 — Keep remote navigation usable after Skip intro/recap — complete
+
+- [x] Reproduced the paused skip case with a deterministic direct-MP4 TV fixture. The skip sought to the segment end, remained paused, restored focus to Play/Pause, and resumed only after a second remote activation.
+- [x] Added an explicit TV focus handoff before skip activation and restored focus when a focused skip prompt disappears as playback passes its segment. Playback state is preserved.
+- [x] Verified the paused skip flow and D-pad traversal from Play/Pause through the timeline and Sources, Captions, Tracks, and Options. The focused TV instrumentation test passed (1 test, 0 failures). The player layout/navigation TV instrumentation test also passed (1 test, 0 failures). Back behavior remains covered by the existing TV acceptance checks.
+
+**Resolution:** Orbit's `activatePrompt()` sought to the segment end and refreshed prompt visibility without explicitly moving TV focus. Since `updateTimeAndPrompts()` hides the skip button when the playhead leaves its segment, focus could be stranded on a removed control. Orbit now moves focus to Play/Pause before activating the skip and restores it when the prompt disappears. This follows CloudStream's TV focus handoff pattern and Android TV's predictable D-pad navigation guidance.
+
+References: [Orbit prompt activation and focus recovery](android/app/src/main/java/com/auras/orbit/player/OrbitPlayerActivity.java#L3799), [CloudStream skip focus handoff](android-reference/app/src/main/java/com/lagradost/cloudstream3/ui/player/FullScreenPlayer.kt#L1205), [CloudStream TV skip focus links](android-reference/app/src/main/res/layout/player_custom_layout_tv.xml#L328).
+
+### Priority 2 — TV Play/Pause and timeline layout — complete
+
+- [x] Moved TV Play/Pause into the timeline row before elapsed time: `[Play/Pause] [elapsed time] [seek bar] [duration]`.
+- [x] Removed the visible center **Rewind 10s** and **Forward 10s** controls on TV. The phone transport layout and hidden-controls D-pad seeking path remain unchanged.
+- [x] Kept the top Back/Restart/queued Next controls and lower Sources/Captions/Tracks/Options actions. TV focus traversal through Play/Pause, timeline, and each lower action passed the focused instrumentation check.
+- [x] Verified TV control bounds and alignment, compact Play/Pause sizing, 8sp elapsed-time text, and focus styling. Existing TV acceptance covers the final-minute Next and no-next behaviors; this change does not alter their playback logic.
+
+**Verification note:** The two named TV instrumentation tests passed individually. A whole-class invocation was not green because two phone-only tests were counted as failures on the TV runner and the shared setup test could not find its CONNECT control before reaching player assertions; the isolated TV player test passed on rerun. No version bump, release, or GitHub action was performed.
+
+## Historical .13 release-candidate plan — status at time of packaging
+
+This section preserves the original `.13` packaging checklist and its status before the `.13` and `.14` releases. The accepted local `.14` work and current non-blocking follow-ups are recorded above; do not treat this older candidate snapshot as current release instructions.
 
 The coordinated local release target is desktop and Android `1.0.0.13` (Android version code `100000013`). Local artifacts and automated checks are complete. The latest public release remains `1.0.0.12`; this candidate is local and unpublished. The final local handoff uses a commit to leave the worktree clean; do not tag, push, or publish to GitHub. Jellyfin, casting, and Zoom remain deferred. The TV local-file picker and live-stream interruption runtime checks below remain unverified follow-ups; the owner has confirmed that neither is a release blocker. The newly built APK was not installed on devices during this packaging pass; prior emulator acceptance is recorded separately below and in the [2026-11-29 status report](PROJECT_STATUS_REPORT_2026-11-29.md).
 
@@ -43,7 +139,7 @@ The coordinated local release target is desktop and Android `1.0.0.13` (Android 
 - [x] Pixel AVD blocked-transfer cancellation instrumentation passed: the operation reported canceled only after the worker disconnected and removed staging; no installed package or transaction remained.
 - [x] Manual source choice, provider-aware labels, saved preference on reopen, and fallback after the initially selected source failed were observed on the Pixel AVD. The player later reopened on the saved source and rendered video.
 - [x] Bounded live-recovery policy unit coverage passed for retry bounds/backoff, nested network failures, transient HTTP 408/425/429/5xx, permanent 401/404, and cancellation/permanent local errors.
-- [ ] **Non-blocking follow-up — live recovery runtime:** no suitable live stream was available for brief and sustained interruption testing, so runtime recovery remains unverified. The retry-policy unit tests passed. This does not block release.
+- [ ] **Non-blocking follow-up — real provider live recovery:** the local CMAF/HLS runtime fixture passed brief-interruption recovery, bounded sustained failure, and cancel-on-exit tests on both TV and phone AVDs (3 tests per device). A real provider stream interruption remains unverified because no suitable live source was available. The owner confirmed this follow-up does not block release.
 - [x] Trailer playback succeeded on phone and TV. On Pixel, returning from trailer left MobLand at Resume S1 E5, confirming trailer playback did not replace episode progress/history.
 - [x] Pixel phone Skip intro sought from 4:36 to about 5:23; playback continued.
 - [x] TV recap prompt was verified on MobLand S1E10 (“The Beast in Me”). Leaving “Skip recap” unselected let playback continue from the prompt through the recap segment; at 1:35 the prompt had disappeared and the player timeline had advanced naturally. This confirms declining the skip does not seek.
@@ -194,6 +290,7 @@ The attempt to serve the supplied v719 package through a temporary local feed wa
 - **Approved and implemented Android TV Home typography:** poster titles are 14sp and caption metadata is 11sp. Titles stay within two lines with ellipsis. The caption row places media type left, year centered, and rating right. These Home sizes remain separate from the responsive roles used on other TV pages.
 - **Approved and implemented Android TV Home labels:** My Lists is 14sp; its list tabs are 13sp; Continue Watching and provider section names are 14sp. Remove the redundant provider-attribution line below provider names. These are distinct from the poster-caption sizes above.
 - **TV review:** player D-pad/focus handling, 10-second seek behavior, control sizing, and memory were accepted on the emulator. The six-poster interactive mockup currently has the **Teal focus** variant selected; treat that as mockup state, not approval to replace the actual TV left-rail focus or add a poster outline. Phone decisions do not approve TV player changes.
+- **Approved TV player timeline layout (2026-11-30):** place the elapsed time and total duration above the seek bar, aligned to its left and right ends. Show only the time values; do not display an “Elapsed” label. Play/Pause is an icon-only button with no circular background, centered vertically with the seek bar.
 
 ## Decisions recorded for Continue Watching
 

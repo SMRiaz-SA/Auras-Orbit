@@ -43,7 +43,13 @@ subprojects {
         configure<com.diffplug.gradle.spotless.SpotlessExtension> {
             kotlin {
                 target("**/*.kt")
-                targetExclude("build/**/*.kt", "**/bin/**/*.kt", "bin/**/*.kt")
+                targetExclude(
+                    "build/**/*.kt",
+                    "build-local-*/**/*.kt",
+                    "**/build-local-*/**/*.kt",
+                    "**/bin/**/*.kt",
+                    "bin/**/*.kt"
+                )
                 ktlint().editorConfigOverride(mapOf(
                     "ktlint_standard_filename" to "disabled",
                     "ktlint_standard_value-parameter-comment" to "disabled",

@@ -1,0 +1,6 @@
+I/TestRunner( 4684): run started: 2 tests
+I/TestRunner( 4684): started: screenFitCyclesInsideSettingsWithoutNestedDialog(com.auras.orbit.player.PhonePlaybackSettingsInstrumentationTest)
+I/TestRunner( 4684): finished: screenFitCyclesInsideSettingsWithoutNestedDialog(com.auras.orbit.player.PhonePlaybackSettingsInstrumentationTest)
+I/TestRunner( 4684): started: playbackSpeedCyclesInsideSettingsWithoutNestedDialog(com.auras.orbit.player.PhonePlaybackSettingsInstrumentationTest)
+I/TestRunner( 4684): finished: playbackSpeedCyclesInsideSettingsWithoutNestedDialog(com.auras.orbit.player.PhonePlaybackSettingsInstrumentationTest)
+I/TestRunner( 4684): run finished: 2 tests, 0 failed, 0 ignored

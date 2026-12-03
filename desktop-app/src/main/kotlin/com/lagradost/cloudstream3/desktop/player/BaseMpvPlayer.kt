@@ -26,7 +26,7 @@ internal fun extractVideoHost(url: String): String? {
     }
 }
 
-private val ISO_639_LANG_MAP = mapOf(
+internal val ISO_639_LANG_MAP = mapOf(
     "eng" to "English", "en" to "English",
     "spa" to "Spanish", "es" to "Spanish",
     "fra" to "French", "fre" to "French", "fr" to "French",
@@ -100,11 +100,16 @@ internal fun cleanTrackDisplayName(
     title = JUNK_PREFIX_REGEX.replace(title, "").trim()
     title = title.replace(Regex("""^[-\s_–—:|\[\](){}]+|[-\s_–—:|\[\](){}]+$"""), "").trim()
 
+    if (type == "sub") {
+        return SubtitleDisplayNameFormatter.format(
+            language = rawLang,
+            title = title,
+            isForced = isForced,
+            fallbackOrdinal = id,
+        )
+    }
+
     val lowerTitle = title.lowercase()
-    val forcedDetected = isForced || lowerTitle.contains("forced")
-    val sdhDetected = lowerTitle.contains("sdh") || lowerTitle.contains("cc") || lowerTitle.contains("hearing impaired") || lowerTitle.contains("hi")
-    val pgsDetected = codec?.contains("pgs", ignoreCase = true) == true || lowerTitle.contains("pgs")
-    val vobsubDetected = codec?.contains("vobsub", ignoreCase = true) == true || lowerTitle.contains("vobsub")
 
     var baseName = when {
         title.isNotBlank() && title.length >= 2 && !title.matches(Regex("""^\d+$""")) -> {
@@ -129,29 +134,7 @@ internal fun cleanTrackDisplayName(
         }
     }
 
-    if (type == "sub") {
-        val extraTags = mutableListOf<String>()
-        if (forcedDetected && !baseName.contains("Forced", ignoreCase = true)) {
-            extraTags.add("Forced")
-        } else if (isDefault && !baseName.contains("Default", ignoreCase = true) && !forcedDetected) {
-            extraTags.add("Default")
-        }
-        if (sdhDetected && !baseName.contains("SDH", ignoreCase = true)) {
-            extraTags.add("SDH")
-        }
-        if (pgsDetected && !baseName.contains("PGS", ignoreCase = true)) {
-            extraTags.add("PGS")
-        } else if (vobsubDetected && !baseName.contains("VobSub", ignoreCase = true)) {
-            extraTags.add("VobSub")
-        }
-        if (isExternal && !baseName.contains("External", ignoreCase = true)) {
-            extraTags.add("External")
-        }
-
-        if (extraTags.isNotEmpty()) {
-            baseName = "$baseName [${extraTags.joinToString(", ")}]"
-        }
-    } else if (type == "audio") {
+    if (type == "audio") {
         val ch = channels?.trim()
         if (!ch.isNullOrBlank() && !baseName.contains(ch, ignoreCase = true)) {
             val friendlyChannel = when (ch) {

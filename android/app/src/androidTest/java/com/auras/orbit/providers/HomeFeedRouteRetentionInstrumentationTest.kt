@@ -5,7 +5,10 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.os.SystemClock
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -34,12 +37,22 @@ import com.lagradost.cloudstream3.MovieLoadResponse
 import com.lagradost.cloudstream3.MovieSearchResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.plugins.BasePlugin
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -79,6 +92,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
     private var shell: OrbitShellActivity? = null
     private var fixtureTransaction: OrbitCs3HostServices.LoadTransaction? = null
     private var fixtureMarker: File? = null
+    private var heroArtworkFixture: HeroArtworkFixtureServer? = null
 
     @Before
     fun launchIsolatedShell() {
@@ -137,8 +151,12 @@ class HomeFeedRouteRetentionInstrumentationTest {
         assertFalse("the fixture plugin must not already own a runtime handle", runtime.isLoaded(pluginId))
         assertFalse("APIHolder must not already contain this fixture provider",
             APIHolder.INSTANCE.allProviders.any { it === fixtureApi })
+        heroArtworkFixture = HeroArtworkFixtureServer()
+        fixtureApi.heroBackgroundUrl = heroArtworkFixture!!.url("/hero-background.png")
+        fixtureApi.heroLogoUrl = heroArtworkFixture!!.url("/hero-logo.png")
         fixtureApi.firstHomePageHasNext = true
         fixtureApi.pauseFirstHomePage = true
+        fixtureApi.pauseSelectedHeroDetails = true
 
         val markerDirectory = File(target.cacheDir, FIXTURE_DIRECTORY_NAME)
         assertTrue("the fixture marker directory is app-private",
@@ -188,6 +206,33 @@ class HomeFeedRouteRetentionInstrumentationTest {
             homePageBeforeResult, (homeScrollBeforeResult as ViewGroup).getChildAt(0))
         assertSame("initial provider results fill the existing featured host",
             featuredHostBeforeResult, findTagged(shell!!, "home_featured_host"))
+        await("the selected hero details request must reach the controlled provider") {
+            fixtureApi.selectedHeroDetailsStartedAtMs.get() > 0L
+        }
+        val detailsDispatchAfterHomeResponseMs = fixtureApi.selectedHeroDetailsStartedAtMs.get()
+            - fixtureApi.firstHomePageReleasedAtMs.get()
+        assertTrue("Orbit should dispatch selected hero details promptly after Home responds; "
+                + "dispatch=" + detailsDispatchAfterHomeResponseMs + "ms",
+            detailsDispatchAfterHomeResponseMs in 0L..1_000L)
+        val heroBeforeDetails = onMainValue {
+            readField(shell!!, "homeFeaturedHeroViewState")
+                ?: throw AssertionError("the selected Home hero must be mounted")
+        }
+        assertEquals("Home immediately renders the provider title while details are pending",
+            "$TITLE Short", onMainValue { readField(heroBeforeDetails, "title") }
+                .let { (it as? TextView)?.text?.toString() })
+        assertEquals("Home immediately renders seed metadata while details are pending",
+            "MOVIE", onMainValue { readField(heroBeforeDetails, "meta") }
+                .let { (it as? TextView)?.text?.toString() })
+        assertTrue("the controlled details response has not completed yet",
+            fixtureApi.selectedHeroDetailsCompletedAtMs.get() == 0L)
+        SystemClock.sleep(CONTROLLED_HERO_DETAILS_DELAY_MS)
+        val seedMetadataRemainsVisible = onMainValue {
+            (readField(heroBeforeDetails, "meta") as? TextView)?.text?.toString() == "MOVIE"
+        }
+        assertTrue("the provider delay leaves the seed metadata visible",
+            seedMetadataRemainsVisible)
+        fixtureApi.releaseSelectedHeroDetails()
         await("Home requests background details for only its selected hero title") {
             var heroBackgroundReady = false
             onMain {
@@ -197,6 +242,50 @@ class HomeFeedRouteRetentionInstrumentationTest {
                     } == true)
             }
             heroBackgroundReady
+        }
+        val controlledProviderDelayMs = fixtureApi.selectedHeroDetailsCompletedAtMs.get()
+            - fixtureApi.selectedHeroDetailsStartedAtMs.get()
+        val orbitApplyDelayMs = SystemClock.elapsedRealtime()
+            - fixtureApi.selectedHeroDetailsReleasedAtMs.get()
+        assertTrue("the fixture enforces the controlled provider delay; elapsed="
+                + controlledProviderDelayMs + "ms",
+            controlledProviderDelayMs >= CONTROLLED_HERO_DETAILS_DELAY_MS)
+        assertTrue("Orbit should apply hero metadata shortly after the provider responds; "
+                + "post-release=" + orbitApplyDelayMs + "ms",
+            orbitApplyDelayMs <= 1_000L)
+        await("all selected hero metadata and local artwork assets render") {
+            onMainValue {
+                val heroState = readField(shell!!, "homeFeaturedHeroViewState")
+                val meta = readField(heroState!!, "meta") as? TextView
+                val description = readField(heroState, "description") as? TextView
+                val backdrop = readField(heroState, "backdrop") as? android.widget.ImageView
+                val logo = readField(heroState, "logo") as? android.widget.ImageView
+                val title = readField(heroState, "title") as? TextView
+                val detailsState = readField(shell!!, "homeFeaturedDetailsState")
+                readField(detailsState!!, "resolvedDetails") != null
+                    && meta?.text?.contains(HERO_DETAILS_YEAR.toString()) == true
+                    && meta.text.contains("42 min")
+                    && description?.text?.toString() == HERO_DETAILS_OVERVIEW
+                    && backdrop?.drawable != null && logo?.drawable != null
+                    && title?.visibility == View.GONE
+            }
+        }
+        val completeHeroReadyDelayMs = SystemClock.elapsedRealtime()
+            - fixtureApi.selectedHeroDetailsReleasedAtMs.get()
+        assertTrue("Orbit should render metadata and local artwork shortly after details respond; "
+                + "post-release=" + completeHeroReadyDelayMs + "ms",
+            completeHeroReadyDelayMs <= 1_500L)
+        assertTrue("the local backdrop fixture must be requested",
+            heroArtworkFixture!!.hasServed("/hero-background.png"))
+        assertTrue("the local logo fixture must be requested",
+            heroArtworkFixture!!.hasServed("/hero-logo.png"))
+        Log.i("OrbitHeroTiming", "controlledProviderDelayMs=" + controlledProviderDelayMs
+                + " metadataApplyAfterReleaseMs=" + orbitApplyDelayMs
+                + " fullHeroAfterReleaseMs=" + completeHeroReadyDelayMs
+                + " detailsDispatchAfterHomeResponseMs=" + detailsDispatchAfterHomeResponseMs)
+        await("the selected hero and its two lookahead requests are dispatched") {
+            listOf("$FIXTURE_TITLE_URL/short", "$FIXTURE_TITLE_URL/0", "$FIXTURE_TITLE_URL/1")
+                .all(fixtureApi.detailsRequests::contains)
         }
         val initialHeroDetailRequests = fixtureApi.detailsRequests.toList()
         assertTrue("the selected hero must request its own provider details",
@@ -494,6 +583,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
         fixtureApi.releaseFirstHomePage()
         fixtureApi.releaseSecondHomePage()
         fixtureApi.releaseSecondHomePageRetry()
+        fixtureApi.releaseSelectedHeroDetails()
         val activity = shell
         if (activity != null && !activity.isDestroyed) {
             onMain { activity.finish() }
@@ -543,6 +633,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
             if (fixtureProfileWritten && profileSnapshot != null) {
                 restorePreferences(profileSnapshot!!, profilePreferences)
             }
+            heroArtworkFixture?.close()
+            heroArtworkFixture = null
             assertFalse("the test never enables the CS3 canary", BuildConfig.CS3_CANARY_BUILD)
         } catch (error: Throwable) {
             val previous = cleanupFailure
@@ -885,15 +977,30 @@ class HomeFeedRouteRetentionInstrumentationTest {
         private val firstHomePageGate = CountDownLatch(1)
         private val secondHomePageGate = CountDownLatch(1)
         private val secondHomePageRetryGate = CountDownLatch(1)
+        private val selectedHeroDetailsGate = CountDownLatch(1)
         private val secondHomePageAttempts = AtomicInteger()
+        val firstHomePageReleasedAtMs = AtomicLong(0L)
+        val selectedHeroDetailsStartedAtMs = AtomicLong(0L)
+        val selectedHeroDetailsReleasedAtMs = AtomicLong(0L)
+        val selectedHeroDetailsCompletedAtMs = AtomicLong(0L)
+        @Volatile var heroBackgroundUrl = HERO_BACKGROUND_URL
+        @Volatile var heroLogoUrl = ""
         @Volatile var firstHomePageHasNext = false
         @Volatile var pauseFirstHomePage = false
         @Volatile var pauseSecondHomePage = false
         @Volatile var pauseSecondHomePageRetry = false
+        @Volatile var pauseSelectedHeroDetails = false
 
-        fun releaseFirstHomePage() { firstHomePageGate.countDown() }
+        fun releaseFirstHomePage() {
+            firstHomePageReleasedAtMs.compareAndSet(0L, SystemClock.elapsedRealtime())
+            firstHomePageGate.countDown()
+        }
         fun releaseSecondHomePage() { secondHomePageGate.countDown() }
         fun releaseSecondHomePageRetry() { secondHomePageRetryGate.countDown() }
+        fun releaseSelectedHeroDetails() {
+            selectedHeroDetailsReleasedAtMs.compareAndSet(0L, SystemClock.elapsedRealtime())
+            selectedHeroDetailsGate.countDown()
+        }
 
         override fun getName(): String = PROVIDER_NAME
         override fun getMainUrl(): String = FIXTURE_PROVIDER_URL
@@ -945,12 +1052,105 @@ class HomeFeedRouteRetentionInstrumentationTest {
 
         override suspend fun load(url: String): LoadResponse? {
             detailsRequests.add(url)
+            if (pauseSelectedHeroDetails && url == "$FIXTURE_TITLE_URL/short") {
+                selectedHeroDetailsStartedAtMs.compareAndSet(0L, SystemClock.elapsedRealtime())
+                check(selectedHeroDetailsGate.await(30, TimeUnit.SECONDS)) {
+                    "the selected hero details request was not released"
+                }
+                selectedHeroDetailsCompletedAtMs.set(SystemClock.elapsedRealtime())
+            }
             return MovieLoadResponse(
                 "$TITLE Short", url, PROVIDER_NAME, TvType.Movie, url,
-                "https://images.fixture.invalid/poster.jpg", HERO_DETAILS_YEAR, null, null,
-                emptyList(), null, emptyList(), emptyList(), emptyList(), false,
-                emptyMap(), emptyMap(), HERO_BACKGROUND_URL, null, null, url,
+                "https://images.fixture.invalid/poster.jpg", HERO_DETAILS_YEAR,
+                HERO_DETAILS_OVERVIEW, null,
+                emptyList(), HERO_DETAILS_RUNTIME_MINUTES, emptyList(), emptyList(), emptyList(), false,
+                emptyMap(), emptyMap(), heroBackgroundUrl, heroLogoUrl, null, url,
             )
+        }
+    }
+
+    /** Small test-only image server; no external image service or network timing is involved. */
+    private class HeroArtworkFixtureServer : Closeable {
+        private val images = mapOf(
+            "/hero-background.png" to solidPng(80, 45, Color.BLUE),
+            "/hero-logo.png" to solidPng(80, 20, Color.WHITE),
+        )
+        private val socket = ServerSocket(0, 4,
+            InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+        private val requests = CopyOnWriteArrayList<String>()
+        @Volatile private var closed = false
+        private val thread = Thread(::serve, "orbit-home-hero-artwork-fixture").apply {
+            isDaemon = true
+        }
+
+        init {
+            socket.soTimeout = 500
+            thread.start()
+        }
+
+        fun url(path: String): String {
+            require(images.containsKey(path))
+            return "http://127.0.0.1:${socket.localPort}$path"
+        }
+
+        fun hasServed(path: String): Boolean = requests.contains(path)
+
+        override fun close() {
+            closed = true
+            try {
+                socket.close()
+            } catch (_: Exception) { }
+            try {
+                thread.join(1_000L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+
+        private fun serve() {
+            while (!closed) {
+                try {
+                    socket.accept().use { client ->
+                        client.soTimeout = 3_000
+                        val reader = BufferedReader(InputStreamReader(
+                            client.getInputStream(), StandardCharsets.US_ASCII))
+                        val request = reader.readLine()?.split(' ')
+                        while (!reader.readLine().isNullOrEmpty()) { }
+                        val path = request?.getOrNull(1).orEmpty()
+                        val body = images[path]
+                        if (body != null) requests.add(path)
+                        val status = if (body == null) "404 Not Found" else "200 OK"
+                        val output = client.getOutputStream()
+                        output.write(("HTTP/1.1 $status\r\n"
+                            + "Content-Type: image/png\r\n"
+                            + "Content-Length: ${body?.size ?: 0}\r\n"
+                            + "Connection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII))
+                        if (body != null) output.write(body)
+                        output.flush()
+                    }
+                } catch (_: SocketTimeoutException) {
+                    // Poll the close flag so fixture cleanup does not wait on accept().
+                } catch (_: SocketException) {
+                    if (!closed) throw AssertionError("hero artwork fixture socket failed")
+                } catch (error: Throwable) {
+                    if (!closed) throw AssertionError("hero artwork fixture failed", error)
+                }
+            }
+        }
+
+        private fun solidPng(width: Int, height: Int, color: Int): ByteArray {
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(color)
+            return try {
+                ByteArrayOutputStream().use { output ->
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                        "the tiny hero artwork fixture must encode"
+                    }
+                    output.toByteArray()
+                }
+            } finally {
+                bitmap.recycle()
+            }
         }
     }
 
@@ -969,7 +1169,10 @@ class HomeFeedRouteRetentionInstrumentationTest {
         private const val LONG_SHELF_TITLE = "Retained Long Route Shelf"
         private const val TITLE = "Retained Provider Title"
         private const val HERO_BACKGROUND_URL = "https://images.fixture.invalid/hero-background.jpg"
+        private const val CONTROLLED_HERO_DETAILS_DELAY_MS = 750L
         private const val HERO_DETAILS_YEAR = 2019
+        private const val HERO_DETAILS_RUNTIME_MINUTES = 42
+        private const val HERO_DETAILS_OVERVIEW = "Controlled provider synopsis for timing."
         private const val HOME_ITEM_COUNT = 32
         private const val HOME_NEXT_PAGE_ITEM_COUNT = 3
         private const val EXTENSION_PREFERENCES = "orbit_cloudstream_extensions_v1"

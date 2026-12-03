@@ -11,8 +11,9 @@ Auras Orbit is an independent client. It does not host media or curate provider 
 **Latest public desktop and Android release:** **1.0.0.14** (2026-11-29; Android version code `100000014`)<br>
 **Release tag:** [`v1.0.0.14`](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.14)<br>
 **Release scope:** The only functional fix is for Android TV Home provider rails: six visible posters now use a consistent width. Phone and desktop functionality are unchanged.<br>
-**Published downloads:** Windows installer, portable ZIP, and Android APKs (`1.0.0.14.apk` and `Auras-Orbit.apk`). Artifact sizes and SHA-256 values are in the [current project status report](PROJECT_STATUS_REPORT_2026-11-29.md).<br>
-**Release highlights:** Android TV Home provider rails use a shared card width based on the laid-out viewport, including Home rails without pagination state. Phone Home, Search, and desktop behavior are unchanged.<br>
+**Published downloads:** Windows installer, portable ZIP, and Android APKs (`1.0.0.14.apk` and `Auras-Orbit.apk`). Artifact sizes and SHA-256 values are in the [2026-11-29 published release report](PROJECT_STATUS_REPORT_2026-11-29.md).<br>
+**Current unreleased candidate:** Coordinated desktop and Android version **1.0.0.15** (Android version code 100000015). Its source may be pushed to `main`; no release tag or public release assets have been published. The candidate keeps provider links under **Sources**, video/audio choices under **Tracks**, and subtitles under **Subtitles/CC**; current build checks and artifact status are recorded in the [2026-12-03 project status report](PROJECT_STATUS_REPORT_2026-12-03.md).<br>
+**Latest public release highlights:** Android TV Home provider rails use a shared card width based on the laid-out viewport, including Home rails without pagination state. Phone Home, Search, and desktop behavior were unchanged in `.14`.<br>
 **Platform:** Windows 10 or 11, 64-bit; Android phones and TVs<br>
 **Public downloads:** [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases)<br>
 **Legacy Android updater reference:** **1.0.0.06**<br>

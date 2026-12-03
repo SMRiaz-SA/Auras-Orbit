@@ -13,7 +13,10 @@ import com.auras.orbit.metadata.TitleCatalogRecord;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Disposable, metadata-only, Android-owned cache. This database is intentionally separate
@@ -23,12 +26,15 @@ import java.util.Locale;
  */
 public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
     public static final String DATABASE_NAME = "orbit_metadata_cache.db";
-    public static final int SCHEMA_VERSION = 1;
+    public static final int SCHEMA_VERSION = 2;
     private static final long FRESH_MS = 6L * 60 * 60_000L;
     private static final long STALE_MS = 7L * 24 * 60 * 60_000L;
     private static final long RETAIN_MS = 30L * 24 * 60 * 60_000L;
     private static final int MAX_SNAPSHOTS = 2500;
     private static final long MAX_BYTES = 8L * 1024L * 1024L;
+    private static final long EPISODE_ARTWORK_RETAIN_MS = 30L * 24 * 60 * 60_000L;
+    private static final int MAX_EPISODE_ARTWORK_SNAPSHOTS = 1000;
+    private static final long MAX_EPISODE_ARTWORK_BYTES = 4L * 1024L * 1024L;
 
     public static final class Display {
         public final String title;
@@ -92,14 +98,32 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
                 + "verified_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,"
                 + "PRIMARY KEY(catalog_scope,field,origin,locale,source_ref))");
         db.execSQL("CREATE INDEX catalog_expiry ON catalog_field(expires_at_ms)");
+        createEpisodeArtworkTables(db);
     }
 
-    /** The cache is disposable; no schema upgrade may touch the Library or corrections DB. */
+    private static void createEpisodeArtworkTables(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS episode_artwork_snapshot ("
+                + "source_key TEXT NOT NULL CHECK(length(source_key)=64),"
+                + "catalog_id INTEGER NOT NULL CHECK(catalog_id>0),"
+                + "profile_scope TEXT NOT NULL CHECK(length(profile_scope)=64),"
+                + "fetched_ms INTEGER NOT NULL, retain_until_ms INTEGER NOT NULL,"
+                + "measured_bytes INTEGER NOT NULL CHECK(measured_bytes>0),"
+                + "PRIMARY KEY(source_key,catalog_id))");
+        db.execSQL("CREATE INDEX IF NOT EXISTS episode_artwork_retention "
+                + "ON episode_artwork_snapshot(retain_until_ms)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS episode_artwork_item ("
+                + "source_key TEXT NOT NULL, catalog_id INTEGER NOT NULL,"
+                + "season_number INTEGER NOT NULL CHECK(season_number BETWEEN 0 AND 999),"
+                + "episode_number INTEGER NOT NULL CHECK(episode_number BETWEEN 1 AND 9999),"
+                + "still_url_public TEXT NOT NULL CHECK(length(still_url_public)<=2048),"
+                + "PRIMARY KEY(source_key,catalog_id,season_number,episode_number),"
+                + "FOREIGN KEY(source_key,catalog_id) REFERENCES episode_artwork_snapshot(source_key,catalog_id) ON DELETE CASCADE)");
+    }
+
+    /** Additive only within the disposable cache; Library and user decisions stay separate. */
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
         if (oldVersion >= newVersion) return;
-        db.execSQL("DROP TABLE IF EXISTS catalog_field");
-        db.execSQL("DROP TABLE IF EXISTS source_display");
-        onCreate(db);
+        if (oldVersion < 2) createEpisodeArtworkTables(db);
     }
 
     /** An untrusted provider's content is never persisted beyond a safe display projection. */
@@ -210,6 +234,102 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
                 title, synopsis, year, poster, backdrop);
     }
 
+    /** Cached public TMDB still URLs keyed only by an exact saved provider title and TMDB ID. */
+    public Map<Long, String> readEpisodeArtwork(String profileId, String providerId,
+            MediaItem seed, int catalogId, long nowMs) {
+        if (seed == null || profileId == null || providerId == null || catalogId <= 0) return null;
+        String source = sourceKey(profileId, providerId, seed.stableId, seed.detailUrl);
+        try (Cursor snapshot = getReadableDatabase().query("episode_artwork_snapshot",
+                new String[]{"retain_until_ms"},
+                "source_key=? AND catalog_id=?", new String[]{source, Integer.toString(catalogId)},
+                null, null, null, "1")) {
+            if (!snapshot.moveToFirst() || snapshot.getLong(0) < nowMs) return null;
+        }
+        HashMap<Long, String> artwork = new HashMap<>();
+        try (Cursor rows = getReadableDatabase().query("episode_artwork_item",
+                new String[]{"season_number", "episode_number", "still_url_public"},
+                "source_key=? AND catalog_id=?", new String[]{source, Integer.toString(catalogId)},
+                null, null, null)) {
+            while (rows.moveToNext()) {
+                String url = verifiedPublicArtwork(rows.getString(2));
+                if (url.isEmpty()) continue;
+                long key = ((long) rows.getInt(0) << 32)
+                        | (rows.getInt(1) & 0xffffffffL);
+                artwork.put(key, url);
+            }
+        }
+        return Collections.unmodifiableMap(artwork);
+    }
+
+    /** Stores only public still URLs; no episode payload or provider action data is persisted. */
+    public void saveEpisodeArtwork(String profileId, String providerId, MediaItem seed,
+            int catalogId, Map<Long, String> artwork, long nowMs) {
+        if (seed == null || profileId == null || providerId == null || catalogId <= 0
+                || artwork == null || artwork.size() > 5000) return;
+        String source = sourceKey(profileId, providerId, seed.stableId, seed.detailUrl);
+        long measured = 256L;
+        HashMap<Long, String> accepted = new HashMap<>();
+        for (Map.Entry<Long, String> item : artwork.entrySet()) {
+            long key = item.getKey() == null ? -1L : item.getKey();
+            int season = (int) (key >>> 32);
+            int episode = (int) key;
+            String url = verifiedPublicArtwork(item.getValue());
+            if (season < 0 || season > 999 || episode < 1 || episode > 9999 || url.isEmpty()) continue;
+            accepted.put(key, url);
+            measured += 2L * url.length() + 96L;
+        }
+        ContentValues snapshot = new ContentValues();
+        snapshot.put("source_key", source);
+        snapshot.put("catalog_id", catalogId);
+        snapshot.put("profile_scope", digest(profileId));
+        snapshot.put("fetched_ms", nowMs);
+        snapshot.put("retain_until_ms", nowMs + EPISODE_ARTWORK_RETAIN_MS);
+        snapshot.put("measured_bytes", measured);
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        Throwable primaryFailure = null;
+        try {
+            db.delete("episode_artwork_snapshot", "source_key=? AND catalog_id=?",
+                    new String[]{source, Integer.toString(catalogId)});
+            db.insertOrThrow("episode_artwork_snapshot", null, snapshot);
+            for (Map.Entry<Long, String> item : accepted.entrySet()) {
+                long key = item.getKey();
+                ContentValues row = new ContentValues();
+                row.put("source_key", source);
+                row.put("catalog_id", catalogId);
+                row.put("season_number", (int) (key >>> 32));
+                row.put("episode_number", (int) key);
+                row.put("still_url_public", item.getValue());
+                db.insertOrThrow("episode_artwork_item", null, row);
+            }
+            pruneEpisodeArtworkLocked(db, nowMs);
+            db.setTransactionSuccessful();
+        } catch (RuntimeException | Error failure) {
+            primaryFailure = failure;
+            throw failure;
+        } finally { endTransactionPreservingFailure(db, primaryFailure); }
+    }
+
+    private static void pruneEpisodeArtworkLocked(SQLiteDatabase db, long nowMs) {
+        db.delete("episode_artwork_snapshot", "retain_until_ms<?", new String[]{Long.toString(nowMs)});
+        try (Cursor stats = db.rawQuery("SELECT COUNT(*), COALESCE(SUM(measured_bytes),0) "
+                + "FROM episode_artwork_snapshot", null)) {
+            if (!stats.moveToFirst()) return;
+            long count = stats.getLong(0), bytes = stats.getLong(1);
+            if (count <= MAX_EPISODE_ARTWORK_SNAPSHOTS && bytes <= MAX_EPISODE_ARTWORK_BYTES) return;
+            try (Cursor oldest = db.rawQuery("SELECT source_key,catalog_id,measured_bytes "
+                    + "FROM episode_artwork_snapshot ORDER BY fetched_ms ASC", null)) {
+                while ((count > MAX_EPISODE_ARTWORK_SNAPSHOTS
+                        || bytes > MAX_EPISODE_ARTWORK_BYTES) && oldest.moveToNext()) {
+                    db.delete("episode_artwork_snapshot", "source_key=? AND catalog_id=?",
+                            new String[]{oldest.getString(0), Integer.toString(oldest.getInt(1))});
+                    bytes -= oldest.getLong(2);
+                    count--;
+                }
+            }
+        }
+    }
+
     public void resetCacheOnly() {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
@@ -217,6 +337,8 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
         try {
             db.delete("catalog_field", null, null);
             db.delete("source_display", null, null);
+            db.delete("episode_artwork_item", null, null);
+            db.delete("episode_artwork_snapshot", null, null);
             db.setTransactionSuccessful();
         } catch (RuntimeException | Error failure) {
             primaryFailure = failure;
@@ -236,6 +358,8 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
     public void clearProfile(String profileId) {
         if (profileId == null) return;
         getWritableDatabase().delete("source_display", "profile_scope=?",
+                new String[]{digest(profileId)});
+        getWritableDatabase().delete("episode_artwork_snapshot", "profile_scope=?",
                 new String[]{digest(profileId)});
     }
 

@@ -22,6 +22,7 @@ import com.auras.orbit.metadata.TitleCatalogRecord;
 import com.auras.orbit.metadata.TmdbApiKeyStore;
 import com.auras.orbit.metadata.TmdbTrailerRepository;
 import com.auras.orbit.metadata.TmdbTrailerVideo;
+import com.auras.orbit.metadata.TmdbEpisodeArtworkRepository;
 import com.auras.orbit.metadata.TmdbTitleMetadataRepository;
 import com.auras.orbit.metadata.MetadataFieldPolicy;
 import com.auras.orbit.providers.DetailsRequestSingleFlight;
@@ -41,7 +42,11 @@ import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 
 public final class OrbitApplication extends Application {
     private static final long PROFILE_PROVIDER_QUIESCE_TIMEOUT_MS = 15_000L;
@@ -55,6 +60,8 @@ public final class OrbitApplication extends Application {
     private OrbitMetadataUserDecisions metadataUserDecisions;
     private final TmdbTitleMetadataRepository tmdbTitleMetadataRepository = new TmdbTitleMetadataRepository();
     private final TmdbTrailerRepository tmdbTrailerRepository = new TmdbTrailerRepository();
+    private final TmdbEpisodeArtworkRepository tmdbEpisodeArtworkRepository =
+            new TmdbEpisodeArtworkRepository();
     private final DetailsRequestSingleFlight<TitleCatalogRecord> tmdbTitleSingleFlight =
             new DetailsRequestSingleFlight<>();
     private final ExecutorService metadataCatalogWorker = new ThreadPoolExecutor(
@@ -67,6 +74,12 @@ public final class OrbitApplication extends Application {
     private final ExecutorService metadataTrailerWorker = new ThreadPoolExecutor(
             1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(8), runnable -> {
         Thread worker = new Thread(runnable, "orbit-tmdb-trailer");
+        worker.setDaemon(true);
+        return worker;
+    }, new ThreadPoolExecutor.AbortPolicy());
+    private final ExecutorService metadataEpisodeArtworkWorker = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(8), runnable -> {
+        Thread worker = new Thread(runnable, "orbit-tmdb-episode-artwork");
         worker.setDaemon(true);
         return worker;
     }, new ThreadPoolExecutor.AbortPolicy());
@@ -405,6 +418,135 @@ public final class OrbitApplication extends Application {
                 }
             });
         } catch (RuntimeException rejected) { mainHandler.post(() -> callback.accept(null)); }
+    }
+
+    /** Reads a cached display-only overlay for this exact saved link; never fetches the network. */
+    public void readCachedProviderTmdbEpisodeArtwork(String profileId, String providerId,
+            com.auras.orbit.providers.MediaItem seed,
+            OrbitMetadataUserDecisions.TmdbLink expectedLink,
+            Consumer<Map<Long, String>> callback) {
+        if (callback == null) return;
+        if (!isEligibleTmdbEpisodeArtworkLink(seed, expectedLink)
+                || profileId == null || providerId == null) {
+            mainHandler.post(() -> callback.accept(null));
+            return;
+        }
+        try {
+            metadataWorker.execute(() -> {
+                Map<Long, String> cached = null;
+                if (isCurrentTmdbEpisodeArtworkLink(profileId, providerId, seed, expectedLink)) {
+                    try {
+                        cached = metadataCacheDatabase.readEpisodeArtwork(profileId, providerId,
+                                seed, expectedLink.id, System.currentTimeMillis());
+                    } catch (android.database.sqlite.SQLiteDatabaseCorruptException corrupt) {
+                        metadataCacheDatabase.recoverCorruptCache(this);
+                    } catch (RuntimeException ignored) { /* Optional display cache. */ }
+                }
+                final Map<Long, String> result = isCurrentTmdbEpisodeArtworkLink(
+                        profileId, providerId, seed, expectedLink) ? cached : null;
+                mainHandler.post(() -> callback.accept(result));
+            });
+        } catch (RuntimeException rejected) { mainHandler.post(() -> callback.accept(null)); }
+    }
+
+    /** Refreshes stills only for provider episode coordinates and a current exact series link. */
+    public void refreshProviderTmdbEpisodeArtwork(String profileId, String providerId,
+            com.auras.orbit.providers.MediaItem seed,
+            OrbitMetadataUserDecisions.TmdbLink expectedLink, Set<Long> providerPositions,
+            Consumer<Map<Long, String>> callback) {
+        if (callback == null) return;
+        if (!isEligibleTmdbEpisodeArtworkLink(seed, expectedLink)
+                || profileId == null || providerId == null
+                || providerPositions == null || providerPositions.isEmpty()) {
+            mainHandler.post(() -> callback.accept(null));
+            return;
+        }
+        final Set<Long> positions = Collections.unmodifiableSet(new HashSet<>(providerPositions));
+        tmdbEpisodeArtworkRepository.cancelActiveCall();
+        try {
+            metadataEpisodeArtworkWorker.execute(() -> {
+                Map<Long, String> result = null;
+                if (isCurrentTmdbEpisodeArtworkLink(profileId, providerId, seed, expectedLink)) {
+                    try {
+                        Map<Long, String> refreshed = tmdbEpisodeArtworkRepository.load(
+                                expectedLink.id, positions);
+                        if (isCurrentTmdbEpisodeArtworkLink(profileId, providerId, seed, expectedLink)) {
+                            Map<Long, String> cached = null;
+                            boolean cacheReadFailed = false;
+                            try {
+                                cached = metadataCacheDatabase.readEpisodeArtwork(profileId,
+                                        providerId, seed, expectedLink.id,
+                                        System.currentTimeMillis());
+                            } catch (android.database.sqlite.SQLiteDatabaseCorruptException corrupt) {
+                                cacheReadFailed = true;
+                                metadataCacheDatabase.recoverCorruptCache(this);
+                            } catch (RuntimeException ignored) {
+                                cacheReadFailed = true;
+                            }
+                            if (isCurrentTmdbEpisodeArtworkLink(profileId, providerId,
+                                    seed, expectedLink)) {
+                                if (cacheReadFailed) {
+                                    // Display the fresh subset, but never persist it as a complete
+                                    // snapshot when other cached seasons could not be read.
+                                    result = refreshed == null ? null
+                                            : Collections.unmodifiableMap(new HashMap<>(refreshed));
+                                } else {
+                                    HashMap<Long, String> merged = new HashMap<>();
+                                    if (cached != null) merged.putAll(cached);
+                                    for (Long position : positions) {
+                                        if (position != null) merged.remove(position);
+                                    }
+                                    if (refreshed != null) merged.putAll(refreshed);
+                                    metadataCacheDatabase.saveEpisodeArtwork(profileId, providerId,
+                                            seed, expectedLink.id, merged, System.currentTimeMillis());
+                                    result = Collections.unmodifiableMap(merged);
+                                }
+                            } else {
+                                result = null;
+                            }
+                        } else {
+                            result = null;
+                        }
+                    } catch (Exception | LinkageError ignored) {
+                        result = null;
+                    }
+                }
+                final Map<Long, String> delivered = isCurrentTmdbEpisodeArtworkLink(
+                        profileId, providerId, seed, expectedLink) ? result : null;
+                mainHandler.post(() -> callback.accept(delivered));
+            });
+        } catch (RuntimeException rejected) { mainHandler.post(() -> callback.accept(null)); }
+    }
+
+    /** Stops the active Retrofit season-details call when the title page is replaced or closed. */
+    public void cancelTmdbEpisodeArtworkNetwork() {
+        tmdbEpisodeArtworkRepository.cancelActiveCall();
+    }
+
+    private static boolean isEligibleTmdbEpisodeArtworkLink(
+            com.auras.orbit.providers.MediaItem seed,
+            OrbitMetadataUserDecisions.TmdbLink link) {
+        return seed != null && seed.kind == com.auras.orbit.providers.MediaKind.SERIES
+                && link != null && !link.rejected && link.id > 0
+                && "SERIES".equals(link.kind);
+    }
+
+    private boolean isCurrentTmdbEpisodeArtworkLink(String profileId, String providerId,
+            com.auras.orbit.providers.MediaItem seed,
+            OrbitMetadataUserDecisions.TmdbLink expected) {
+        if (profileId == null || !profileId.equals(getActiveProfileId())
+                || cs3PluginRuntime == null
+                || !profileId.equals(cs3PluginRuntime.getActiveProfileId())
+                || seed == null || metadataUserDecisions == null) return false;
+        try {
+            OrbitMetadataUserDecisions.TmdbLink current = metadataUserDecisions.readTmdbLink(
+                    profileId, providerId, seed.stableId, seed.detailUrl, seed.kind.name());
+            return current != null && expected != null && current.id == expected.id
+                    && current.revision == expected.revision
+                    && current.rejected == expected.rejected
+                    && current.kind.equals(expected.kind)
+                    && !current.rejected && "SERIES".equals(current.kind);
+        } catch (RuntimeException unavailable) { return false; }
     }
 
     /**
@@ -895,6 +1037,8 @@ public final class OrbitApplication extends Application {
         metadataWorker.shutdownNow();
         metadataCatalogWorker.shutdownNow();
         metadataTrailerWorker.shutdownNow();
+        tmdbEpisodeArtworkRepository.cancelActiveCall();
+        metadataEpisodeArtworkWorker.shutdownNow();
         if (metadataCacheDatabase != null) metadataCacheDatabase.close();
         if (metadataUserDecisions != null) metadataUserDecisions.close();
         libraryArchiveExecutor.shutdownNow();

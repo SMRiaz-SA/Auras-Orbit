@@ -289,6 +289,8 @@ fun CategoryRowWithHeader(
     title: String,
     modifier: Modifier = Modifier,
     itemCount: Int,
+    keyboardItemCount: Int = itemCount,
+    isHomeNavigationRow: Boolean = false,
     scrollStep: Int = 4,
     isInfinite: Boolean = false,
     onViewAll: (() -> Unit)? = null,
@@ -301,6 +303,11 @@ fun CategoryRowWithHeader(
     content: LazyListScope.() -> Unit,
 ) {
     val listState = rememberLazyListState()
+    val keyboardRowNavigation = rememberDesktopKeyboardRowNavigation(
+        listState = listState,
+        itemCount = keyboardItemCount,
+        registerWithHomeFocusEntry = isHomeNavigationRow,
+    )
     val scope = rememberCoroutineScope()
     val canScrollBack by remember { derivedStateOf { listState.canScrollBackward } }
     val canScrollForward by remember { derivedStateOf { listState.canScrollForward } }
@@ -378,16 +385,18 @@ fun CategoryRowWithHeader(
                 }
             }
 
-            LazyRow(
-                state = listState,
-                // fillMaxWidth() so the list extends edge-to-edge; contentPadding indents items
-                // to align with the header. clipToBounds=false lets the last card peek fully
-                // without being hard-cut by the container boundary.
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = rowContentPadding,
-                horizontalArrangement = Arrangement.spacedBy(itemSpacing),
-                content = content,
-            )
+            CompositionLocalProvider(LocalDesktopKeyboardRowNavigation provides keyboardRowNavigation) {
+                LazyRow(
+                    state = listState,
+                    // fillMaxWidth() so the list extends edge-to-edge; contentPadding indents items
+                    // to align with the constrained header above. clipToBounds=false lets the last card peek fully
+                    // without being hard-cut by the container boundary.
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = rowContentPadding,
+                    horizontalArrangement = Arrangement.spacedBy(itemSpacing),
+                    content = content,
+                )
+            }
         }
     }
 }

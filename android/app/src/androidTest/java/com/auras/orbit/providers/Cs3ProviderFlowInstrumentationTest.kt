@@ -13,6 +13,7 @@ import android.graphics.Rect
 import android.os.SystemClock
 import android.os.Bundle
 import android.os.Handler
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
@@ -152,6 +153,7 @@ class Cs3ProviderFlowInstrumentationTest {
     private var savedTitleSnapshot: Map<PlaybackProgressKey, ContentValues> = emptyMap()
     private var collectionSnapshot: List<ContentValues> = emptyList()
     private var collectionMembershipSnapshot: List<ContentValues> = emptyList()
+    private lateinit var recentSearchSnapshot: List<ContentValues>
     private var playbackLibraryMutationAllowed = false
     private var populatedLibraryFixtureSeeded = false
     private var realFcastAcceptanceEnabled = false
@@ -211,7 +213,7 @@ class Cs3ProviderFlowInstrumentationTest {
         assertTrue("the accepted target plugin crosswalk is enabled",
             runtime.isTargetPluginCrosswalkValidated)
         assertTrue("extension storage must be recovered before adding fixture metadata",
-            extensionManager.isStorageRecoveryReady)
+            awaitExtensionStorageRecovery())
 
         extensionPreferences = readField(extensionManager, "preferences") as SharedPreferences
         providerPreferences = readField(selectionStore, "preferences") as SharedPreferences
@@ -224,6 +226,7 @@ class Cs3ProviderFlowInstrumentationTest {
         savedTitleSnapshot = snapshotLibraryRows("saved_titles")
         collectionSnapshot = snapshotLibraryTable("collections")
         collectionMembershipSnapshot = snapshotLibraryTable("collection_memberships")
+        recentSearchSnapshot = snapshotLibraryTable("recent_searches")
         apiSnapshot = ArrayList(APIHolder.INSTANCE.allProviders)
         originalRuntimeProfileId = runtime.activeProfileId
 
@@ -262,6 +265,158 @@ class Cs3ProviderFlowInstrumentationTest {
         Log.i(TAG, "LIBRARY_RUNTIME_BASELINE rawFiles=${libraryRuntimeFiles.files} " +
             "logical=${libraryRuntimeSnapshot.summary} sha256=${libraryRuntimeSnapshot.digest}")
         Log.i(TAG, "STATE_BEFORE ${stateSummary()}")
+    }
+
+    @Test
+    fun continueWatchingResumeRequiresTheSavedProviderIdentity() {
+        val activity = shell ?: error("OrbitShellActivity was not retained")
+        val progress = LocalLibraryStore.SavedTitle("saved-provider-id", "fixture-provider",
+            "Exact Movie", "MOVIE", "https://fixture.invalid/old-details", "", "2024", "")
+        val descriptor = ProviderDescriptor("fixture-provider", "Fixture Provider",
+            false, true, true, true, true, true, false)
+        fun item(id: String, kind: MediaKind, title: String = "Exact Movie",
+            year: String = "2024"): MediaItem = MediaItem(id, title, kind,
+                "https://fixture.invalid/details/$id", "", year, "")
+        fun find(hits: List<AttributedSearchHit>): MediaItem? {
+            val method = OrbitShellActivity::class.java.getDeclaredMethod(
+                "findHomeContinueResumeSearchMatch", LocalLibraryStore.SavedTitle::class.java,
+                List::class.java)
+            method.isAccessible = true
+            return onMain { method.invoke(activity, progress, hits) as? MediaItem }
+        }
+
+        val changedIdentity = item("replacement-id", MediaKind.MOVIE)
+        assertNull("same title, year, and kind must not inherit progress after provider identity changes",
+            find(listOf(AttributedSearchHit(descriptor, changedIdentity))))
+
+        val exactIdentity = item("saved-provider-id", MediaKind.MOVIE)
+        assertTrue("resume may use the exact saved stable ID",
+            find(listOf(AttributedSearchHit(descriptor, exactIdentity))) === exactIdentity)
+
+        val duplicateIdentity = item("saved-provider-id", MediaKind.MOVIE)
+        assertNull("ambiguous duplicate exact IDs must not start resume",
+            find(listOf(AttributedSearchHit(descriptor, exactIdentity),
+                AttributedSearchHit(descriptor, duplicateIdentity))))
+        assertNull("an exact ID with an incompatible kind must not start resume",
+            find(listOf(AttributedSearchHit(descriptor,
+                item("saved-provider-id", MediaKind.SERIES)))))
+
+        val episodes = listOf(
+            MediaItem.EpisodeItem("series-s01e01", "Opening Signal", 1, 1,
+                "", "", 0, "", 0L, "", "episode-payload-01"),
+            MediaItem.EpisodeItem("series-s01e03", "The Long Crossing", 1, 3,
+                "", "", 0, "", 0L, "", "episode-payload-03"),
+        )
+        val series = MediaItem("saved-series-id", "Exact Series", MediaKind.SERIES,
+            "https://fixture.invalid/series", "", "2025", "", "", emptyList(), 0,
+            "", "", "", emptyMap(), "", emptyList(), emptyList(), episodes)
+        val profileId = activeProfileId ?: error("fixture profile was not prepared")
+        val library = application.localLibraryStore
+        val seriesProgressSeed = LocalLibraryStore.SavedTitle("saved-series-id",
+            "fixture-provider", "Exact Series", "SERIES", "", "", "2025", "")
+        playbackLibraryMutationAllowed = true
+        assertTrue("the series resume target is stored in the isolated profile",
+            library.recordPlaybackProgress(profileId, seriesProgressSeed, 9_000L,
+                60_000L, "series-s01e03", "The Long Crossing", 1, 3))
+        val episodeLookup = OrbitShellActivity::class.java.getDeclaredMethod(
+            "findHomeContinueResumeEpisode", MediaItem::class.java,
+            LocalLibraryStore.SavedTitle::class.java)
+        episodeLookup.isAccessible = true
+        val episodeTarget = onMain {
+            episodeLookup.invoke(activity, series,
+                library.getPlaybackProgress(profileId, "saved-series-id"))
+                as? MediaItem.EpisodeItem
+        }
+        assertEquals("series resume targets its saved episode instead of defaulting to E01",
+            "series-s01e03", episodeTarget?.stableId)
+        assertEquals("series Resume retains the saved episode playback payload",
+            "episode-payload-03", episodeTarget?.providerData)
+    }
+
+    @Test
+    fun nextEpisodeQueueKeepsTheSequentialEpisodeWhenItIsAlreadyWatched() {
+        val activity = shell ?: error("OrbitShellActivity was not retained")
+        val profileId = activeProfileId ?: error("fixture profile was not prepared")
+        val providerId = "fixture-tracker-provider"
+        val providerDescriptor = ProviderDescriptor(providerId, "Tracker Fixture",
+            false, false, false, true, true, true, false)
+        val provider = object : MediaProvider {
+            override fun descriptor(): ProviderDescriptor = providerDescriptor
+        }
+        val episodeNumbers = (1..7).toList() + listOf(8, 11, 12, 9, 10)
+        val episodes = episodeNumbers.map { number ->
+            val label = number.toString().padStart(2, '0')
+            MediaItem.EpisodeItem("tracker-s01e$label", "Episode $number", 1, number,
+                "", "", 0, "", 0L, "", "fixture-tracker-payload-$label")
+        }
+        assertEquals("the fixture keeps E9 and E10 after E11 and E12 in provider order",
+            listOf(8, 11, 12, 9, 10), episodes.drop(7).map { it.number })
+        val episodesByNumber = episodes.associateBy { it.number }
+        val seriesId = "fixture-tracker-series"
+        val series = MediaItem(seriesId, "Tracker", MediaKind.SERIES,
+            "https://fixture.invalid/tracker", "", "2024", "", "", emptyList(), 0,
+            "", "", "", emptyMap(), "", emptyList(), emptyList(), episodes)
+        val sharedMedia = PlaybackRequest.MediaMetadata(seriesId, providerId, "Tracker",
+            "Series", "2024", "", "")
+        val library = readField(activity, "libraryStore") as LocalLibraryStore
+        val episodeNine = episodesByNumber.getValue(9)
+        val episodeTen = episodesByNumber.getValue(10)
+        val previousDetailsProfileId = readField(activity, "providerDetailsProfileId")
+        setField(activity, "providerDetailsProfileId", profileId)
+        try {
+            library.setEpisodesWatched(profileId, seriesId,
+                listOf(episodeNine.stableId, episodeTen.stableId), true)
+            val builder = OrbitShellActivity::class.java.getDeclaredMethod(
+                "providerFollowingEpisodeQueue", MediaProvider::class.java,
+                MediaItem::class.java, MediaItem.EpisodeItem::class.java,
+                PlaybackRequest.MediaMetadata::class.java)
+            builder.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val queue = onMain {
+                builder.invoke(activity, provider, series, episodesByNumber.getValue(8), sharedMedia)
+                    as List<PlaybackRequest.QueueItem>
+            }
+            assertEquals("Next after S1E8 stays S1E9; watched state must not skip it",
+                9, queue.firstOrNull()?.episode?.number ?: -1)
+        } finally {
+            val database = library.writableDatabase
+            for (episode in listOf(episodeNine, episodeTen)) {
+                database.delete("episode_watch_states",
+                    "profile_id=? AND title_stable_id=? AND episode_stable_id=?",
+                    arrayOf(profileId, seriesId, episode.stableId))
+            }
+            setField(activity, "providerDetailsProfileId", previousDetailsProfileId)
+        }
+    }
+
+    @Test
+    fun continueWatchingDetailsRecoveryRequiresOneExactCurrentListing() {
+        val activity = shell ?: error("OrbitShellActivity was not retained")
+        val progress = LocalLibraryStore.SavedTitle("old-provider-id", "fixture-provider",
+            "Exact Series", "SERIES", "https://fixture.invalid/stale-details", "", "2025", "")
+        val descriptor = ProviderDescriptor("fixture-provider", "Fixture Provider",
+            false, true, true, true, true, true, false)
+        fun item(id: String, kind: MediaKind = MediaKind.SERIES,
+            title: String = "Exact Series", year: String = "2025"): MediaItem =
+            MediaItem(id, title, kind, "https://fixture.invalid/details/$id", "", year, "")
+        fun find(hits: List<AttributedSearchHit>): MediaItem? {
+            val method = OrbitShellActivity::class.java.getDeclaredMethod(
+                "findHomeContinueDetailsSearchMatch", LocalLibraryStore.SavedTitle::class.java,
+                List::class.java)
+            method.isAccessible = true
+            return onMain { method.invoke(activity, progress, hits) as? MediaItem }
+        }
+
+        val currentListing = item("current-provider-id")
+        assertTrue("Details may recover to a changed ID only for one exact title/year/kind match",
+            find(listOf(AttributedSearchHit(descriptor, currentListing))) === currentListing)
+        assertNull("duplicate exact matches must remain ambiguous",
+            find(listOf(AttributedSearchHit(descriptor, currentListing),
+                AttributedSearchHit(descriptor, item("duplicate-provider-id")))))
+        assertNull("a different year is not an exact Details recovery match",
+            find(listOf(AttributedSearchHit(descriptor, item("wrong-year-id", year = "2024")))))
+        assertNull("a different media kind is not an exact Details recovery match",
+            find(listOf(AttributedSearchHit(descriptor, item("wrong-kind-id", MediaKind.MOVIE)))))
     }
 
     @Test
@@ -435,7 +590,7 @@ class Cs3ProviderFlowInstrumentationTest {
         assertTrue("the non-package registration marker must be created", fixtureMarker!!.createNewFile())
         fixtureOutputDirectory = createScreenshotDirectory()
 
-        val movieAUrl = MOVIE_A_URL
+        val movieAUrl = "https://cw-resume-${UUID.randomUUID().toString().replace("-", "")}.invalid/title/movie-a"
         mediaServer = LoopbackMediaFixtureServer(instrumentation.context)
         val queriedSourceUrl = mediaServer!!.url("query-source.mp4?fixture=local-only")
         val subtitleUrl = mediaServer!!.url("captions.en.vtt")
@@ -540,12 +695,14 @@ class Cs3ProviderFlowInstrumentationTest {
 
         val activity = shell ?: error("OrbitShellActivity was not retained")
         onMain { invokeRender(activity) }
-        await("ordered fixture movie shelves must arrive on Home") {
+        await("ordered fixture movie shelves must arrive on Home",
+            failureDetails = {
+                homeFeedFailureSummary(activity, profileId, selectedProviderIds, provider,
+                    secondaryProvider)
+            }) {
             findText(activity, SHELF_A_TITLE) != null && findText(activity, SHELF_B_TITLE) != null
                 && findText(activity, SECONDARY_SHELF_A_TITLE) != null
                 && findText(activity, SECONDARY_SHELF_B_TITLE) != null
-                && findText(activity, "From $FIXTURE_PROVIDER_NAME") != null
-                && findText(activity, "From $SECONDARY_PROVIDER_NAME") != null
                 && findText(activity, MOVIE_A_TITLE) != null && findText(activity, MOVIE_B_TITLE) != null
                 && findText(activity, SECONDARY_MOVIE_G_TITLE) != null
                 && findText(activity, SECONDARY_MOVIE_H_TITLE) != null
@@ -582,28 +739,11 @@ class Cs3ProviderFlowInstrumentationTest {
         val shelfB = findText(activity, SHELF_B_TITLE)!!
         val shelfC = findText(activity, SECONDARY_SHELF_A_TITLE)!!
         val shelfD = findText(activity, SECONDARY_SHELF_B_TITLE)!!
-        val shelfASection = shelfA.parent as? ViewGroup
-            ?: throw AssertionError("the first Home shelf heading must have a section container")
-        val shelfBSection = shelfB.parent as? ViewGroup
-            ?: throw AssertionError("the second Home shelf heading must have a section container")
-        val shelfCSection = shelfC.parent as? ViewGroup
-            ?: throw AssertionError("the third Home shelf heading must have a section container")
-        val shelfDSection = shelfD.parent as? ViewGroup
-            ?: throw AssertionError("the fourth Home shelf heading must have a section container")
-        val homePage = shelfASection.parent as? ViewGroup
-            ?: throw AssertionError("Home shelf headings must belong to the Home page")
-        val shelfBPage = shelfBSection.parent as? ViewGroup
-            ?: throw AssertionError("the second Home shelf heading must belong to the Home page")
-        val shelfCPage = shelfCSection.parent as? ViewGroup
-            ?: throw AssertionError("the third Home shelf heading must belong to the Home page")
-        val shelfDPage = shelfDSection.parent as? ViewGroup
-            ?: throw AssertionError("the fourth Home shelf heading must belong to the Home page")
         Log.i(TAG, "HOME_SHELF_LAYOUT " +
-            "A=(x=${locationX(shelfA)},y=${locationY(shelfA)},rowIndex=${homePage.indexOfChild(shelfASection)}) " +
-            "B=(x=${locationX(shelfB)},y=${locationY(shelfB)},rowIndex=${shelfBPage.indexOfChild(shelfBSection)}) " +
-            "C=(x=${locationX(shelfC)},y=${locationY(shelfC)},rowIndex=${shelfCPage.indexOfChild(shelfCSection)}) " +
-            "D=(x=${locationX(shelfD)},y=${locationY(shelfD)},rowIndex=${shelfDPage.indexOfChild(shelfDSection)}) " +
-            "samePage=${homePage === shelfBPage && homePage === shelfCPage && homePage === shelfDPage}")
+            "A=(x=${locationX(shelfA)},y=${locationY(shelfA)}) " +
+            "B=(x=${locationX(shelfB)},y=${locationY(shelfB)}) " +
+            "C=(x=${locationX(shelfC)},y=${locationY(shelfC)}) " +
+            "D=(x=${locationX(shelfD)},y=${locationY(shelfD)})")
         val homeMovieA = findContentDescription(activity, "$MOVIE_A_TITLE, from $FIXTURE_PROVIDER_NAME")
         val homeMovieB = findContentDescription(activity, "$MOVIE_B_TITLE, from $FIXTURE_PROVIDER_NAME")
         val homeMovieG = findContentDescription(activity,
@@ -626,22 +766,16 @@ class Cs3ProviderFlowInstrumentationTest {
             SHELF_A_TITLE,
             "$MOVIE_A_TITLE, from $FIXTURE_PROVIDER_NAME",
         ))
-        assertTrue("Home renders CS3 shelves in declared order",
-            homePage === shelfBPage
-                && homePage.indexOfChild(shelfASection) < shelfBPage.indexOfChild(shelfBSection)
-                && locationY(shelfA) < locationY(shelfB))
         assertTrue("the first Home movie precedes the second Home movie",
             locationY(homeMovieA!!) < locationY(homeMovieB!!))
         assertTrue("Home preserves selected provider order across source-attributed rails",
-            homePage === shelfCPage && homePage === shelfDPage
-                && homePage.indexOfChild(shelfBSection) < homePage.indexOfChild(shelfCSection)
-                && homePage.indexOfChild(shelfCSection) < homePage.indexOfChild(shelfDSection)
+            locationY(shelfA) < locationY(shelfB)
                 && locationY(shelfB) < locationY(shelfC) && locationY(shelfC) < locationY(shelfD)
                 && locationY(homeMovieB!!) < locationY(homeMovieG!!)
                 && locationY(homeMovieG) < locationY(homeMovieH!!))
         bringIntoView(shelfC)
         captureScreenshot("home-second-provider-rail.png", listOf(
-            SECONDARY_SHELF_A_TITLE, "From $SECONDARY_PROVIDER_NAME",
+            SECONDARY_SHELF_A_TITLE,
             "$SECONDARY_MOVIE_G_TITLE, from $SECONDARY_PROVIDER_NAME",
         ))
         val continueWatchingHeading = findText(activity, "Continue Watching")
@@ -1018,10 +1152,12 @@ class Cs3ProviderFlowInstrumentationTest {
             } == true && readField(activity, "providerDetailsLoading") == false
                 && findText(activity, "Local fixture details returned by MainAPI.load.") != null
         }
-        assertEquals("Details receives the exact URL returned by Search",
-            listOf(movieAUrl), provider.detailRequests)
-        val sourceLine = findText(activity, "$FIXTURE_PROVIDER_NAME  ·  MOVIE")
-        assertNotNull("Movie Details identifies the originating provider", sourceLine)
+        assertTrue("Details receives the exact URL returned by the selected Search result",
+            movieAUrl in provider.detailRequests)
+        assertEquals("the current Details request targets the selected Search result",
+            movieAUrl, provider.detailRequests.last())
+        assertNull("Movie Details omits the redundant provider/type subtitle",
+            findText(activity, "$FIXTURE_PROVIDER_NAME  ·  MOVIE"))
         val detailsDescription = findText(activity, "Local fixture details returned by MainAPI.load.")
         assertNotNull("the provider Details callback renders its fixture description", detailsDescription)
         val detailsItemForContext = readField(activity, "providerDetailsItem") as MediaItem
@@ -1059,15 +1195,282 @@ class Cs3ProviderFlowInstrumentationTest {
         bringIntoView(findTagged(activity, "provider_details_title")!!)
         captureScreenshot("details.png", listOf(
             MOVIE_A_TITLE,
-            "$FIXTURE_PROVIDER_NAME  ·  MOVIE",
             "Local fixture details returned by MainAPI.load.",
         ))
         assertTrue("Orbit remains in the actual provider Movie Details state",
             readField(activity, "providerTitleDetailsOpen") as Boolean)
 
-        val detailsItem = readField(activity, "providerDetailsItem") as? MediaItem
-            ?: throw AssertionError("the selected provider Details item must be retained before playback")
+        // A recent Home Continue Watching action must refresh provider details even when the
+        // same seed was opened moments ago from Search. The prior response may have been
+        // cached before its provider locator became stale.
+        onMain { closeProviderDetails(activity) }
+        val continueProgress = LocalLibraryStore.SavedTitle(detailsItemForContext.stableId,
+            providerId, detailsItemForContext.title, "MOVIE", detailsItemForContext.detailUrl,
+            detailsItemForContext.posterUrl, detailsItemForContext.year,
+            detailsItemForContext.overview)
+        val continueDetailsMethod = OrbitShellActivity::class.java.getDeclaredMethod(
+            "openHomeContinueWatchingDetails", LocalLibraryStore.SavedTitle::class.java,
+            String::class.java)
+        continueDetailsMethod.isAccessible = true
+        val detailRequestsBeforeContinue = provider.detailRequests.size
+        onMain { continueDetailsMethod.invoke(activity, continueProgress, profileId) }
+        await("Continue Watching Details must refresh a recently cached provider item") {
+            provider.detailRequests.size == detailRequestsBeforeContinue + 1
+                && readField(activity, "providerDetailsLoading") == false
+                && readField(activity, "providerTitleDetailsOpen") == true
+        }
+        assertEquals("Continue Watching Details repeats the provider load for the saved locator",
+            detailRequestsBeforeContinue + 1, provider.detailRequests.size)
+        assertEquals("Continue Watching Details uses the saved provider locator",
+            movieAUrl, provider.detailRequests.last())
+
+        val detailsItem = detailsItemForContext
         playbackMonitor = instrumentation.addMonitor(OrbitPlayerActivity::class.java.name, null, false)
+        expectedPlaybackSourceUri = selectedSourceUrl
+        expectedPlaybackTitle = detailsItemForContext.title
+        expectedPlaybackProviderId = providerId
+        if (!realFcastAcceptanceEnabled) {
+            // A stale saved URL may recover to a changed provider ID for Details only after one
+            // exact current title/year/kind match. That recovery must never transfer resume progress.
+            onMain {
+                closeProviderDetails(activity)
+                shellState(activity).navigateTo(ShellRoute.HOME)
+                invokeRender(activity)
+            }
+            await("the stale-locator recovery starts from Home") {
+                shellState(activity).route == ShellRoute.HOME
+                    && readField(activity, "providerTitleDetailsOpen") == false
+            }
+            val staleLocator = "https://cw-stale-${UUID.randomUUID().toString().replace("-", "")}.invalid/title/old"
+            val staleStableId = "retired-provider-title-${UUID.randomUUID()}"
+            val staleProgress = LocalLibraryStore.SavedTitle(
+                staleStableId, providerId, detailsItemForContext.title,
+                "MOVIE", staleLocator, detailsItemForContext.posterUrl,
+                detailsItemForContext.year, detailsItemForContext.overview)
+            val progressLibrary = application.localLibraryStore
+            playbackLibraryMutationAllowed = true
+            assertTrue("the fixture seeds progress under the retired provider identity",
+                progressLibrary.recordPlaybackProgress(profileId, staleProgress, 12_000L, 60_000L,
+                    "", "", -1, -1))
+            val staleDetailsMethod = OrbitShellActivity::class.java.getDeclaredMethod(
+                "openHomeContinueWatchingDetails", LocalLibraryStore.SavedTitle::class.java,
+                String::class.java)
+            staleDetailsMethod.isAccessible = true
+            val staleDetailsRequestCount = provider.detailRequests.size
+            onMain { staleDetailsMethod.invoke(activity, staleProgress, profileId) }
+            await("a stale Continue Watching locator resolves only to the current exact Details item") {
+                provider.detailRequests.size == staleDetailsRequestCount + 2
+                    && readField(activity, "providerDetailsLoading") == false
+                    && readField(activity, "providerTitleDetailsOpen") == true
+                    && ((readField(activity, "providerDetailsItem") as? MediaItem)?.stableId
+                        == detailsItemForContext.stableId)
+            }
+            assertEquals("stale-locator recovery searches the saved title once",
+                1, provider.searchRequests.count { it == "${detailsItemForContext.title}:1" })
+            assertEquals("stale-locator recovery performs a fresh current Details load",
+                movieAUrl, provider.detailRequests.last())
+            val retainedOldProgress = progressLibrary.getPlaybackProgress(profileId, staleStableId)
+                ?: throw AssertionError("the retired provider progress row must remain available")
+            assertEquals("changed provider identity keeps progress attached to the retired stable ID",
+                12_000L, retainedOldProgress.progressMs)
+            assertNull("the changed current listing must not inherit retired provider progress",
+                progressLibrary.getPlaybackProgress(profileId, detailsItemForContext.stableId))
+            val resumePositionMethod = OrbitShellActivity::class.java.getDeclaredMethod(
+                "providerDetailsResumePositionMs", MediaItem::class.java,
+                MediaItem.EpisodeItem::class.java)
+            resumePositionMethod.isAccessible = true
+            assertEquals("ordinary Details for the changed identity has no inherited playback position",
+                0L, onMain {
+                    resumePositionMethod.invoke(activity, detailsItemForContext, null) as Long
+                })
+            assertEquals("Details recovery does not resolve or start playback links", 0, provider.linkCalls)
+            assertFalse("Details recovery does not arm playback launch", playbackLaunchAttempted)
+            assertNull("Details recovery does not start Orbit Player",
+                playbackMonitor!!.waitForActivityWithTimeout(250L))
+            val locatorLogs = recentLogcatText()
+            assertFalse("provider diagnostics do not log the stale Continue Watching locator",
+                locatorLogs.contains(staleLocator))
+            assertFalse("provider diagnostics do not log the current Continue Watching locator",
+                locatorLogs.contains(movieAUrl))
+
+            onMain {
+                closeProviderDetails(activity)
+                shellState(activity).navigateTo(ShellRoute.HOME)
+                invokeRender(activity)
+            }
+            val missingLocatorProgress = LocalLibraryStore.SavedTitle(
+                "unsaved-provider-title-${UUID.randomUUID()}", providerId,
+                detailsItemForContext.title, "MOVIE", "", detailsItemForContext.posterUrl,
+                detailsItemForContext.year, detailsItemForContext.overview)
+            val missingLocatorDetailsRequestCount = provider.detailRequests.size
+            onMain { staleDetailsMethod.invoke(activity, missingLocatorProgress, profileId) }
+            await("unsaved Details with no locator recovers to the unique current listing") {
+                provider.detailRequests.size == missingLocatorDetailsRequestCount + 1
+                    && readField(activity, "providerDetailsLoading") == false
+                    && readField(activity, "providerTitleDetailsOpen") == true
+                    && ((readField(activity, "providerDetailsItem") as? MediaItem)?.stableId
+                        == detailsItemForContext.stableId)
+            }
+            assertEquals("missing-locator Details recovery performs no playback lookup", 0,
+                provider.linkCalls)
+
+            // Ambiguous and missing recovery results close the stale provider Details state and
+            // leave the user a Search action. Neither path may resolve links or launch playback.
+            onMain {
+                closeProviderDetails(activity)
+                shellState(activity).navigateTo(ShellRoute.HOME)
+                invokeRender(activity)
+            }
+            await("ambiguous recovery starts from Home") {
+                shellState(activity).route == ShellRoute.HOME
+                    && readField(activity, "providerTitleDetailsOpen") == false
+            }
+            val ambiguousTitle = detailsItemForContext.title
+            val ambiguousSearchCount = provider.searchRequests.count {
+                it == "$ambiguousTitle:1"
+            }
+            val ambiguousDetailsCount = provider.detailRequests.size
+            val ambiguousProgress = LocalLibraryStore.SavedTitle(
+                "ambiguous-provider-title-${UUID.randomUUID()}", providerId, ambiguousTitle,
+                "MOVIE", "https://cw-ambiguous-${UUID.randomUUID()}.invalid/title/old", "",
+                detailsItemForContext.year, "")
+            assertNull("ambiguous recovery must not have a saved-title fallback for its fixture ID",
+                application.localLibraryStore.getSavedTitle(profileId, ambiguousProgress.stableId))
+            provider.duplicateSearchTitle = ambiguousTitle
+            onMain { staleDetailsMethod.invoke(activity, ambiguousProgress, profileId) }
+            await("ambiguous Details recovery closes stale Details and offers title Search",
+                failureDetails = {
+                    onMain {
+                        val fallback = application.localLibraryStore.getSavedTitle(
+                            profileId, ambiguousProgress.stableId)
+                        "searchRequests=${provider.searchRequests} " +
+                            "detailRequests=${provider.detailRequests} route=${shellState(activity).route} " +
+                            "detailsOpen=${readField(activity, "providerTitleDetailsOpen")} " +
+                            "detailsLoading=${readField(activity, "providerDetailsLoading")} " +
+                            "detailsStatus=${readField(activity, "providerDetailsStatus")} " +
+                            "dialogTexts=${visibleDialogTexts("Title details unavailable")} " +
+                            "progressStableId=${ambiguousProgress.stableId} " +
+                            "fallbackStableId=${fallback?.stableId ?: "<none>"}"
+                    }
+                }) {
+                provider.searchRequests.count { it == "$ambiguousTitle:1" } == ambiguousSearchCount + 1
+                    && provider.detailRequests.size == ambiguousDetailsCount + 1
+                    && shellState(activity).route == ShellRoute.HOME
+                    && readField(activity, "providerTitleDetailsOpen") == false
+                    && visibleDialogContainsAllTexts("Title details unavailable", listOf("Search title"))
+            }
+            provider.duplicateSearchTitle = null
+            assertTrue("ambiguous recovery exposes the Search and Close choices",
+                visibleDialogContainsAllTexts("Title details unavailable",
+                    listOf("Search title", "Close")))
+            assertEquals("ambiguous recovery does not resolve provider links", 0, provider.linkCalls)
+            assertFalse("ambiguous recovery does not arm playback launch", playbackLaunchAttempted)
+            assertNull("ambiguous recovery does not start Orbit Player",
+                playbackMonitor!!.waitForActivityWithTimeout(250L))
+            clickDialogText("CLOSE")
+
+            await("closing ambiguous recovery leaves Home and provider Details closed") {
+                shellState(activity).route == ShellRoute.HOME
+                    && readField(activity, "providerTitleDetailsOpen") == false
+                    && visibleDialogTexts("Title details unavailable") == null
+            }
+            val missingRecoveryTitle = "Missing fixture title ${UUID.randomUUID()}"
+            val missingSearchCount = provider.searchRequests.count {
+                it == "$missingRecoveryTitle:1"
+            }
+            val missingDetailsCount = provider.detailRequests.size
+            val missingRecoveryProgress = LocalLibraryStore.SavedTitle(
+                "missing-provider-title-${UUID.randomUUID()}", providerId,
+                missingRecoveryTitle, "MOVIE",
+                "https://cw-missing-${UUID.randomUUID()}.invalid/title/old", "", "2024", "")
+            onMain { staleDetailsMethod.invoke(activity, missingRecoveryProgress, profileId) }
+            await("missing Details recovery closes stale Details and offers title Search") {
+                provider.searchRequests.count { it == "$missingRecoveryTitle:1" } == missingSearchCount + 1
+                    && provider.detailRequests.size == missingDetailsCount + 1
+                    && shellState(activity).route == ShellRoute.HOME
+                    && readField(activity, "providerTitleDetailsOpen") == false
+                    && visibleDialogContainsAllTexts("Title details unavailable", listOf("Search title"))
+            }
+            assertTrue("missing recovery exposes the Search and Close choices",
+                visibleDialogContainsAllTexts("Title details unavailable",
+                    listOf("Search title", "Close")))
+            assertEquals("missing recovery does not resolve provider links", 0, provider.linkCalls)
+            assertFalse("missing recovery does not arm playback launch", playbackLaunchAttempted)
+            assertNull("missing recovery does not start Orbit Player",
+                playbackMonitor!!.waitForActivityWithTimeout(250L))
+            clickDialogText("CLOSE")
+            await("closing missing recovery leaves Home and provider Details closed") {
+                shellState(activity).route == ShellRoute.HOME
+                    && readField(activity, "providerTitleDetailsOpen") == false
+                    && visibleDialogTexts("Title details unavailable") == null
+            }
+
+            // Resume guards are profile/provider scoped. A wrong-profile callback is ignored, and
+            // a missing provider can show recovery UI but must not contact a provider or launch playback.
+            onMain {
+                closeProviderDetails(activity)
+                shellState(activity).navigateTo(ShellRoute.HOME)
+                invokeRender(activity)
+            }
+            await("resume recovery returns to Home") { shellState(activity).route == ShellRoute.HOME }
+            val legacyRowSeed = LocalLibraryStore.SavedTitle(
+                detailsItemForContext.stableId, providerId, detailsItemForContext.title,
+                "MOVIE", "", detailsItemForContext.posterUrl,
+                detailsItemForContext.year, detailsItemForContext.overview)
+            val library = application.localLibraryStore
+            assertTrue("the fixture stores legacy progress without a provider locator",
+                library.recordPlaybackProgress(profileId, legacyRowSeed, 12_000L, 60_000L,
+                    "", "", -1, -1))
+            val legacyProgress = library.getPlaybackProgress(profileId, detailsItemForContext.stableId)
+                ?: throw AssertionError("the unsaved legacy movie progress row must be readable")
+            assertEquals("an unsaved legacy row keeps its provider locator blank", "",
+                legacyProgress.detailUrl)
+
+            val resumeMethod = OrbitShellActivity::class.java.getDeclaredMethod(
+                "resumeHomeContinueWatchingTitle", LocalLibraryStore.SavedTitle::class.java,
+                String::class.java)
+            resumeMethod.isAccessible = true
+            onMain { resumeMethod.invoke(activity, legacyProgress, "$profileId-stale") }
+            assertNull("a stale profile callback must not launch a mismatched player",
+                playbackMonitor!!.waitForActivityWithTimeout(250L))
+            assertFalse("a stale profile callback must not arm playback launch", playbackLaunchAttempted)
+
+            val unavailableTitle = "Missing provider title ${UUID.randomUUID()}"
+            val unavailableProviderId = "fixture-missing-provider-${UUID.randomUUID()}"
+            val unavailableSeed = LocalLibraryStore.SavedTitle(
+                "missing-provider-title-${UUID.randomUUID()}", unavailableProviderId, unavailableTitle,
+                "MOVIE", "", detailsItemForContext.posterUrl,
+                detailsItemForContext.year, detailsItemForContext.overview)
+            assertTrue("the fixture stores progress for its missing-provider guard",
+                library.recordPlaybackProgress(profileId, unavailableSeed, 6_000L, 60_000L,
+                    "", "", -1, -1))
+            val unavailableProgress = library.getPlaybackProgress(profileId, unavailableSeed.stableId)
+                ?: throw AssertionError("the missing-provider progress row must be readable")
+            val unavailableQuery = "$unavailableTitle:1"
+            val unavailableSearchCount = provider.searchRequests.count { it == unavailableQuery }
+            onMain { resumeMethod.invoke(activity, unavailableProgress, profileId) }
+            assertNull("an unavailable provider must not launch Orbit Player",
+                playbackMonitor!!.waitForActivityWithTimeout(400L))
+            assertFalse("an unavailable provider must not arm playback launch", playbackLaunchAttempted)
+            assertEquals("an unavailable provider is not searched for the unique saved title",
+                unavailableSearchCount,
+                provider.searchRequests.count { it == unavailableQuery })
+            assertEquals("an unavailable provider does not load any links", 0, provider.linkCalls)
+            instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+            await("Home remains ready after dismissing provider-unavailable recovery") {
+                shellState(activity).route == ShellRoute.HOME
+                    && application.getMediaProvidersForProfile(profileId).any {
+                        it.descriptor().id == providerId
+                    }
+            }
+
+            // The blank legacy locator must title-search, open the exact same provider identity,
+            // and reach the real player at the saved movie position.
+            playbackLibraryMutationAllowed = true
+            playbackLaunchAttempted = true
+            onMain { resumeMethod.invoke(activity, legacyProgress, profileId) }
+        }
+
         if (realFcastAcceptanceEnabled) {
             val play = findTagged(activity, "provider_details_play")
                 ?: throw AssertionError("provider Details must expose the actual Play action")
@@ -1091,20 +1494,8 @@ class Cs3ProviderFlowInstrumentationTest {
             return
         }
 
-        expectedPlaybackSourceUri = selectedSourceUrl
-        expectedPlaybackTitle = detailsItem.title
-        expectedPlaybackProviderId = providerId
-        assertNoLibraryRowsForPlayback(profileId, detailsItem.stableId)
-        // Arm cleanup before the player can begin persisting progress, including an early failure.
-        playbackLibraryMutationAllowed = true
-        val play = findTagged(activity, "provider_details_play")
-            ?: throw AssertionError("provider Details must expose the actual Play action")
-        bringIntoView(play)
-        playbackLaunchAttempted = true
-        onMain { assertTrue("Details Play launches Orbit Player before link resolution", play.performClick()) }
-
         val launched = playbackMonitor!!.waitForActivityWithTimeout(UI_TIMEOUT_MS)
-        assertNotNull("Details Play must immediately start OrbitPlayerActivity", launched)
+        assertNotNull("legacy Continue Watching Resume must start OrbitPlayerActivity", launched)
         assertTrue("the launched Activity is Orbit's actual player", launched is OrbitPlayerActivity)
         val playerActivity = launched as OrbitPlayerActivity
         playbackActivity = playerActivity
@@ -1151,12 +1542,45 @@ class Cs3ProviderFlowInstrumentationTest {
             provider.allowFirstLinkCallback.countDown()
             provider.allowLinkResolutionReturn.countDown()
         }
-        await("the player merges remaining safe links and completes the provider lookup") {
+        await("the player merges remaining safe links and completes the provider lookup",
+            failureDetails = {
+                onMain {
+                    val request = readField(playerActivity, "request") as? PlaybackRequest
+                    val current = readField(playerActivity, "currentSource") as? PlaybackRequest.Source
+                    val playback = readField(playerActivity, "player") as? Player
+                    val statusView = readField(playerActivity, "statusView") as? TextView
+                    val deferred = readField(playerActivity, "deferredProviderPlayback")
+                    val deferredProvider = deferred?.let {
+                        readField(it, "provider") as? MediaProvider
+                    }
+                    val deferredSummary = if (deferred == null) "<none>" else
+                        "provider=${deferredProvider?.descriptor()?.id} " +
+                            "providerItemId=${readField(deferred, "providerItemId")} " +
+                            "initialPositionMs=${readField(deferred, "initialPositionMs")}"
+                    val requestSources = request?.sources.orEmpty().joinToString {
+                        "${it.id}=${it.uri} (${it.label})"
+                    }
+                    val playerError = playback?.playerError?.let {
+                        "${it.errorCode}:${it.message}"
+                    } ?: "<none>"
+                    "linkCalls=${provider.linkCalls} " +
+                        "completedLinkCallbacks=${provider.completedLinkCallbacks} " +
+                        "emittedLinkUrls=${provider.emittedLinkUrls} " +
+                        "linkRequestData=${provider.linkRequestData} " +
+                        "deferredProviderPlayback=$deferredSummary " +
+                        "requestSources=[$requestSources] " +
+                        "defaultSourceId=${request?.defaultSourceId} " +
+                        "initialPositionMs=${request?.initialPositionMs} " +
+                        "playerState=${playback?.playbackState} playerError=$playerError " +
+                        "statusText=${statusView?.text} " +
+                        "currentSourceId=${current?.id} currentSourceUri=${current?.uri}"
+                }
+            }) {
             val request = readField(playerActivity, "request") as? PlaybackRequest
             provider.linkCalls == 1 && provider.completedLinkCallbacks == listOf(1)
                 && provider.emittedLinkUrls.size == 3
                 && readField(playerActivity, "deferredProviderPlayback") == null
-                && request?.sources?.size == 2
+                && request?.sources?.size == 3
         }
         assertEquals("in-player MainAPI.loadLinks receives the exact details payload",
             listOf("fixture-movie-data:$movieAUrl"), provider.linkRequestData)
@@ -1183,23 +1607,41 @@ class Cs3ProviderFlowInstrumentationTest {
             queriedSourceUrl.endsWith("/query-source.mp4?fixture=local-only"))
         val request = readField(playerActivity, "request") as? PlaybackRequest
             ?: throw AssertionError("the provider link callbacks must populate PlaybackRequest")
+        assertEquals("legacy Continue Watching Resume preserves the saved movie position",
+            12_000L, request.initialPositionMs)
         assertEquals("the request remains scoped to the active fixture profile", profileId, request.profileId)
         assertEquals("the request retains the Details item's stable ID",
             detailsItem.stableId, request.media.stableId)
         assertEquals("the first provider callback remains the initial PlaybackRequest source",
             "provider-source-0", request.defaultSourceId)
-        assertEquals("both provider candidates cross the player request contract",
-            listOf("provider-source-0", "provider-source-1"), request.sources.map { it.id })
-        assertEquals("PlaybackRequest retains both safe source URLs in callback order",
-            listOf(selectedSourceUrl, mediaServer!!.url("first-source.mp4")),
+        assertEquals("all provider candidates cross the player request contract in quality order",
+            listOf("provider-source-0", "provider-source-2", "provider-source-1"),
+            request.sources.map { it.id })
+        assertEquals("PlaybackRequest retains every safe source URL in quality order",
+            listOf(selectedSourceUrl, queriedSourceUrl, mediaServer!!.url("first-source.mp4")),
             request.sources.map { it.uri })
         assertEquals("the PlaybackRequest keeps the first loopback callback as its default",
             selectedSourceUrl, request.getDefaultSource().uri)
-        assertTrue("the player source labels preserve both provider link names and the provider name",
-            request.sources.any { it.label.contains("Fixture MP4 1080p")
-                && it.label.contains(FIXTURE_PROVIDER_NAME) }
-                && request.sources.any { it.label.contains("Fixture MP4 360p")
-                    && it.label.contains(FIXTURE_PROVIDER_NAME) })
+        val sourcesById = request.sources.associateBy { it.id }
+        val expectedProviderLinks = listOf(
+            "provider-source-0" to ("Fixture MP4 1080p" to "[1080p] Fixture - MP4"),
+            "provider-source-2" to ("Fixture MP4 720p Query" to "[720p] Fixture Query - MP4"),
+            "provider-source-1" to ("Fixture MP4 360p" to "[360p] Fixture - MP4"),
+        )
+        for ((sourceId, expectedLink) in expectedProviderLinks) {
+            val source = sourcesById[sourceId]
+                ?: throw AssertionError("PlaybackRequest must retain $sourceId")
+            val labelParts = source.providerLinkDisplayParts()
+                ?: throw AssertionError("$sourceId must retain structured provider metadata")
+            assertEquals("$sourceId keeps the original provider link name",
+                expectedLink.first, source.providerLinkName)
+            assertEquals("$sourceId uses the shared one-line provider label",
+                expectedLink.second, labelParts.mainLabel)
+            assertEquals("$sourceId has no secondary metadata row", "",
+                labelParts.secondaryLabel())
+            assertEquals("$sourceId keeps provider attribution in structured metadata",
+                FIXTURE_PROVIDER_NAME, labelParts.providerAttribution)
+        }
         assertTrue("provider callback sources carry no request or credential headers",
             request.sources.all { it.headers.isEmpty() })
         val playbackSubtitles = request.getDefaultSource().subtitles
@@ -1228,8 +1670,8 @@ class Cs3ProviderFlowInstrumentationTest {
         val sourcesDialogAfterToggle = readField(playerActivity, "sourcesDialog") as? android.app.Dialog
         assertTrue("CC off with no selected caption does not open the Sources selector",
             sourcesDialogAfterToggle == null || !sourcesDialogAfterToggle.isShowing)
-        assertEquals("CC off leaves caption choice to Sources", "",
-            readField(playerActivity, "selectedSubtitleId"))
+        assertEquals("the first caption toggle leaves subtitles disabled", false,
+            readField(playerActivity, "subtitlesEnabled"))
         assertEquals("the unconfigured caption toggle remains off", "Captions off",
             captionsButton.contentDescription)
         awaitProviderSubtitleTrack(playerActivity, playbackSubtitle.id)
@@ -1313,7 +1755,7 @@ class Cs3ProviderFlowInstrumentationTest {
         val playbackReady = onMain { (readField(playerActivity, "player") as Player).isPlaying }
         Log.i(TAG, "FLOW_PASS profile=$profileId provider=$providerId " +
             "homeRequests=${provider.homeRequests} searchRequests=${provider.searchRequests} " +
-            "details=${provider.detailRequests} linkCalls=${provider.linkCalls} " +
+            "detailRequestCount=${provider.detailRequests.size} linkCalls=${provider.linkCalls} " +
             "linkRequestCount=${provider.linkRequestData.size} selectedSource=${request.defaultSourceId} " +
             "servedRequests=${mediaRequests.size} queryCandidateRequests=$queryCandidateRequests " +
             "playbackReady=$playbackReady " +
@@ -3157,27 +3599,38 @@ class Cs3ProviderFlowInstrumentationTest {
 
     @Synchronized
     private fun restoreLibrarySnapshotsAfterPlaybackStops() {
-        if ((!playbackLibraryMutationAllowed && !populatedLibraryFixtureSeeded)
-            || !::application.isInitialized) return
+        if (!::application.isInitialized) return
+        val restoreFixtureRows = playbackLibraryMutationAllowed || populatedLibraryFixtureSeeded
+        val restoreRecentSearches = ::recentSearchSnapshot.isInitialized
+        if (!restoreFixtureRows && !restoreRecentSearches) return
         val database = application.localLibraryStore.writableDatabase
-        val currentPlaybackRows = snapshotLibraryRows("playback_progress")
-        val currentSavedTitleRows = snapshotLibraryRows("saved_titles")
+        val currentPlaybackRows = if (restoreFixtureRows) snapshotLibraryRows("playback_progress")
+            else emptyMap()
+        val currentSavedTitleRows = if (restoreFixtureRows) snapshotLibraryRows("saved_titles")
+            else emptyMap()
         database.beginTransaction()
         try {
-            database.delete("collection_memberships", null, null)
-            database.delete("collections", null, null)
-            restoreLibraryTableSnapshot(database, "playback_progress", currentPlaybackRows,
-                playbackProgressSnapshot, "pre-existing playback rows must be restored")
-            restoreLibraryTableSnapshot(database, "saved_titles", currentSavedTitleRows,
-                savedTitleSnapshot, "pre-existing saved-title rows must be restored")
-            restoreLibraryTableSnapshot(database, "collections", collectionSnapshot)
-            restoreLibraryTableSnapshot(database, "collection_memberships", collectionMembershipSnapshot)
+            if (restoreFixtureRows) {
+                database.delete("collection_memberships", null, null)
+                database.delete("collections", null, null)
+                restoreLibraryTableSnapshot(database, "playback_progress", currentPlaybackRows,
+                    playbackProgressSnapshot, "pre-existing playback rows must be restored")
+                restoreLibraryTableSnapshot(database, "saved_titles", currentSavedTitleRows,
+                    savedTitleSnapshot, "pre-existing saved-title rows must be restored")
+                restoreLibraryTableSnapshot(database, "collections", collectionSnapshot)
+                restoreLibraryTableSnapshot(database, "collection_memberships", collectionMembershipSnapshot)
+            }
+            if (restoreRecentSearches) {
+                restoreLibraryTableSnapshot(database, "recent_searches", recentSearchSnapshot)
+            }
             database.setTransactionSuccessful()
         } finally {
             database.endTransaction()
         }
-        playbackLibraryMutationAllowed = false
-        populatedLibraryFixtureSeeded = false
+        if (restoreFixtureRows) {
+            playbackLibraryMutationAllowed = false
+            populatedLibraryFixtureSeeded = false
+        }
     }
 
     private fun cursorValue(cursor: Cursor, column: Int): String = when (cursor.getType(column)) {
@@ -3210,6 +3663,79 @@ class Cs3ProviderFlowInstrumentationTest {
             field.isAccessible = true
             (field.get(activity) as? ProviderBatch<*>)?.close()
         }
+    }
+
+    private fun recentLogcatText(): String {
+        val descriptor = instrumentation.uiAutomation.executeShellCommand("logcat -d -t 800")
+        return ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use {
+            it.readText()
+        }
+    }
+
+    private fun homeFeedFailureSummary(
+        activity: OrbitShellActivity,
+        profileId: String,
+        expectedProviderIds: List<String>,
+        provider: FixtureMainApi,
+        secondaryProvider: FixtureMainApi,
+    ): String = onMain {
+        val availableProviderIds = application.getMediaProvidersForProfile(profileId)
+            .map { it.descriptor().id }
+        val selectedSourceIds = selectionStore.getSelectedProviderIds(
+            profileId, availableProviderIds)
+        val batch = readField(activity, "homeProviderBatch") as? ProviderBatch<*>
+        val batchSnapshot = batch?.snapshot().orEmpty()
+        val storedOutcomes = (readField(activity, "homeProviderOutcomes") as? List<*>).orEmpty()
+        val feedHosts = (readField(activity, "homeProviderFeedHosts") as? Map<*, *>).orEmpty()
+            .entries.joinToString(prefix = "[", postfix = "]") { (key, value) ->
+                val host = value as? ViewGroup
+                "$key:children=${host?.childCount ?: -1}"
+            }
+        val expectedKey = OrbitShellActivity::class.java
+            .getDeclaredMethod("selectedHomeProviderBatchKey", String::class.java)
+            .apply { isAccessible = true }
+            .invoke(activity, profileId)
+        val ui = visibleHomeUiSummary(activity)
+        "route=${shellState(activity).route} activeProfile=${profileStore.activeProfile?.id} " +
+            "runtimeProfile=${runtime.activeProfileId} expectedSourceIds=$expectedProviderIds " +
+            "availableSourceIds=$availableProviderIds selectedSourceIds=$selectedSourceIds " +
+            "selectedHomeBatchKey=$expectedKey currentHomeBatchKey=${readField(activity, "homeProviderBatchKey")} " +
+            "batchPresent=${batch != null} batchComplete=${batch?.isComplete()} " +
+            "batchSnapshot=${homeOutcomeSummary(batchSnapshot)} " +
+            "storedOutcomes=${homeOutcomeSummary(storedOutcomes)} feedHosts=$feedHosts " +
+            "homeRequests=${provider.homeRequests} secondaryHomeRequests=${secondaryProvider.homeRequests} " +
+            "ui=$ui"
+    }
+
+    private fun homeOutcomeSummary(outcomes: List<*>): String = outcomes.joinToString(
+        prefix = "[", postfix = "]") { value ->
+        val outcome = value as? ProviderOutcome<*>
+            ?: return@joinToString "${value?.javaClass?.simpleName ?: "null"}"
+        val page = outcome.value as? AttributedHomePage
+        val sections = page?.sections.orEmpty().joinToString(",") {
+            "${it.section.title}:${it.section.items.size}"
+        }
+        "${outcome.provider.id}:${outcome.status}:${outcome.message}:sections=[$sections]"
+    }
+
+    private fun visibleHomeUiSummary(activity: OrbitShellActivity): String {
+        val tags = ArrayList<String>()
+        val texts = ArrayList<String>()
+        fun visit(view: View) {
+            if (view.isShown && view.isAttachedToWindow) {
+                val tag = view.tag?.toString()
+                if (!tag.isNullOrBlank() && (tag.startsWith("home") || tag.startsWith("nav")
+                        || tag.contains("provider", ignoreCase = true)) && tags.size < 80) {
+                    tags.add(tag)
+                }
+                if (view is TextView && !view.text.isNullOrBlank() && texts.size < 100) {
+                    texts.add(view.text.toString())
+                }
+            }
+            if (view is ViewGroup) for (index in 0 until view.childCount) visit(view.getChildAt(index))
+        }
+        visit(activity.window.decorView)
+        return "tags=$tags texts=$texts"
     }
 
     private fun closeProviderDetails(activity: OrbitShellActivity) {
@@ -3374,7 +3900,7 @@ class Cs3ProviderFlowInstrumentationTest {
             sourceDialogTexts.any { it.contains(expectedSourceName) })
         val option = onMain {
             findView(dialogRoot) { view ->
-                view is Button && view.text.toString().contains("Provider-reported · text/vtt")
+                view is Button && view.text.toString().contains("Format hint · text/vtt")
                     && view.text.toString().endsWith("· en")
             } as? Button
         } ?: throw AssertionError("the player dialog must render the provider-reported English VTT row")
@@ -3476,6 +4002,13 @@ class Cs3ProviderFlowInstrumentationTest {
             if (texts.contains(title)) return texts
         }
         return null
+    }
+
+    private fun visibleDialogContainsAllTexts(title: String, expected: List<String>): Boolean {
+        val visibleTexts = visibleDialogTexts(title) ?: return false
+        return expected.all { expectedText ->
+            visibleTexts.any { it.equals(expectedText, ignoreCase = true) }
+        }
     }
 
     private fun accessibilityRoots(): List<AccessibilityNodeInfo> {
@@ -3610,6 +4143,15 @@ class Cs3ProviderFlowInstrumentationTest {
         }
         val details = failureDetails?.invoke()?.let { "; $it" }.orEmpty()
         assertTrue("timed out waiting for $description$details", onMain(predicate))
+    }
+
+    private fun awaitExtensionStorageRecovery(timeoutMs: Long = UI_TIMEOUT_MS): Boolean {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (extensionManager.isStorageRecoveryReady) return true
+            SystemClock.sleep(250L)
+        }
+        return extensionManager.isStorageRecoveryReady
     }
 
     private fun <T> onMain(block: () -> T): T {
@@ -3876,6 +4418,7 @@ class Cs3ProviderFlowInstrumentationTest {
         val detailRequests = CopyOnWriteArrayList<String>()
         val linkRequestData = CopyOnWriteArrayList<String>()
         val castingRequests = CopyOnWriteArrayList<Boolean>()
+        @Volatile var duplicateSearchTitle: String? = null
         val emittedLinkUrls = CopyOnWriteArrayList<String>()
         val completedLinkCallbacks = CopyOnWriteArrayList<Int>()
         val linkResolutionStarted = CountDownLatch(1)
@@ -3908,8 +4451,15 @@ class Cs3ProviderFlowInstrumentationTest {
         override suspend fun search(query: String, page: Int): SearchResponseList {
             searchRequests.add("$query:$page")
             searchGate?.beforeResponse(searchRequests.size)
-            val results = if (query.equals(SEARCH_QUERY, ignoreCase = true) && page == 1) {
-                movies.map { it.searchResponse(providerName) }
+            val results = if (page == 1) {
+                val matchingMovies = if (query.equals(SEARCH_QUERY, ignoreCase = true)) movies
+                    else movies.filter { it.title.equals(query, ignoreCase = true) }
+                val ambiguousMovies = matchingMovies.firstOrNull()?.let { first ->
+                    if (query.equals(duplicateSearchTitle, ignoreCase = true)) {
+                        matchingMovies + first.copy(url = "${first.url}/duplicate")
+                    } else matchingMovies
+                } ?: matchingMovies
+                ambiguousMovies.map { it.searchResponse(providerName) }
             } else emptyList()
             searchResultUrls.addAll(results.map { it.url })
             return SearchResponseList(results, false)

@@ -8,10 +8,10 @@
 
 The TV emulator's local-file picker limitation and real live-stream interruption testing are **unverified, non-blocking follow-ups**. The owner has confirmed that neither item is a release blocker for Android `1.0.0.13`.
 
-- **TV local-file import:** The Android TV emulator routes the picker intent to the framework `DocumentsStub`, which returns without a usable file-selection screen. The Pixel AVD importer was exercised with the local verifier-fixed v719 candidate; the supplied canonical archive remains invalid as documented in the feature checklist. TV picker behavior remains unverified on a usable TV picker.
+- **TV local-file import:** The Android TV emulator routes the picker intent to the framework `DocumentsStub`, which returns without a usable file-selection screen. The Pixel AVD importer was exercised with the local verifier-fixed v719 candidate; the supplied canonical archive remains invalid as documented in the Android feature gap register. TV picker behavior remains unverified on a usable TV picker.
 - **Live-stream recovery:** Retry-policy unit coverage passed, but no suitable live provider stream was available to test brief and sustained interruptions in playback. Runtime interruption behavior remains unverified.
 
-These items remain visible in the [v1.0.0.13 feature checklist](V1.0.0.13_FEATURE_GAP_TODO.md) for follow-up, but they do not block release. Overall release readiness and publication authorization remain separate decisions.
+These items remain visible in the [Android feature gap register](ANDROID_FEATURE_GAP_REGISTER.md) for follow-up, but they do not block release. Overall release readiness and publication authorization remain separate decisions.
 
 ## Android candidate
 

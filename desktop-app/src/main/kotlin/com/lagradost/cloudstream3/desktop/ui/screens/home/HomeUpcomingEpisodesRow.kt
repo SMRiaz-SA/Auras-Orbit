@@ -28,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -36,10 +37,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.lagradost.cloudstream3.desktop.ui.components.HomeFocusEntryTarget
+import com.lagradost.cloudstream3.desktop.ui.components.LocalHomeFocusEntryCoordinator
+import com.lagradost.cloudstream3.desktop.ui.components.desktopKeyboardAction
 import com.lagradost.cloudstream3.desktop.ui.screens.details.UpcomingEpisode
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -58,6 +63,16 @@ fun HomeUpcomingEpisodesRow(
     onOpenEpisode: (UpcomingEpisode) -> Unit,
 ) {
     AnimatedVisibility(visible = followedSeriesCount > 0) {
+        val homeFocusEntryCoordinator = LocalHomeFocusEntryCoordinator.current
+        val weekToggleFocusRequester = remember { FocusRequester() }
+        val homeFocusEntryTarget = remember(weekToggleFocusRequester) {
+            UpcomingEpisodesFocusEntryTarget(weekToggleFocusRequester)
+        }
+        DisposableEffect(homeFocusEntryCoordinator, homeFocusEntryTarget) {
+            homeFocusEntryCoordinator?.registerTarget(homeFocusEntryTarget)
+            onDispose { homeFocusEntryCoordinator?.unregisterTarget(homeFocusEntryTarget) }
+        }
+
         val safeArea = com.lagradost.cloudstream3.desktop.ui.LocalSafeArea.current
         val layoutDirection = LocalLayoutDirection.current
         val safeStart = safeArea.calculateStartPadding(layoutDirection)
@@ -118,7 +133,16 @@ fun HomeUpcomingEpisodesRow(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    TextButton(onClick = { isWeekExpanded = !isWeekExpanded }) {
+                    val toggleWeek: () -> Unit = { isWeekExpanded = !isWeekExpanded }
+                    TextButton(
+                        onClick = toggleWeek,
+                        modifier = Modifier.desktopKeyboardAction(
+                            onActivate = toggleWeek,
+                            shape = RoundedCornerShape(50.dp),
+                            focusRequester = weekToggleFocusRequester,
+                            addFocusTarget = false,
+                        ),
+                    ) {
                         Text(if (isWeekExpanded) "Hide week" else "Show week")
                     }
                     IconButton(onClick = onRefresh, enabled = !isRefreshing) {
@@ -244,6 +268,16 @@ fun HomeUpcomingEpisodesRow(
                 }
             }
         }
+    }
+}
+
+private class UpcomingEpisodesFocusEntryTarget(
+    private val focusRequester: FocusRequester,
+) : HomeFocusEntryTarget {
+    override val hasFocusableTargets: Boolean get() = true
+
+    override suspend fun focusFirst() {
+        focusRequester.requestFocus()
     }
 }
 

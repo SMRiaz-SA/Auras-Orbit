@@ -17,13 +17,17 @@ import com.auras.orbit.providers.ProviderLinkLabelFormatter;
 import com.auras.orbit.providers.ProviderLinkResult;
 import com.auras.orbit.providers.ProviderSubtitleCandidate;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
+import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 
 /** Focused coverage for provider-link quality ordering in deferred Orbit playback. */
 @RunWith(AndroidJUnit4.class)
@@ -62,7 +66,7 @@ public final class PlaybackRequestProviderQualityInstrumentationTest {
     }
 
     @Test
-    public void providerSourceMetadataKeepsLinkNameAndStructuredDetailsAcrossCopies() {
+    public void providerSourceMetadataUsesOneLineLabelAcrossCopies() {
         ProviderLinkResult result = new ProviderLinkResult(true, Collections.singletonList(
                 new ProviderLinkCandidate("link-1", "The Movie", "FastHost",
                         "https://media.example/movie.mp4", "", 1080, "VIDEO", "",
@@ -75,15 +79,15 @@ public final class PlaybackRequestProviderQualityInstrumentationTest {
                 result, "StreamPlay", 0L);
 
         PlaybackRequest.Source source = request.sources.get(0);
-        assertEquals("The Movie", source.label);
+        assertEquals("[1080p] The Movie - MP4", source.label);
         assertTrue(source.providerLinkMetadataAvailable);
         assertEquals("The Movie", source.providerLinkName);
         assertEquals("FastHost", source.providerLinkSource);
         assertEquals(1080, source.providerLinkQuality);
         assertEquals("MP4", source.providerLinkFormat);
         assertEquals("StreamPlay", source.providerAttribution);
-        assertEquals("Source: FastHost · Advertised quality: 1080p · Format: MP4 · Provider: StreamPlay",
-                source.providerLinkDisplayParts().secondaryLabel());
+        assertEquals("[1080p] The Movie - MP4", source.providerLinkDisplayParts().mainLabel);
+        assertEquals("", source.providerLinkDisplayParts().secondaryLabel());
 
         PlaybackRequest copiedRequest = request.withObserverKey("observer-copy");
         PlaybackRequest.Source copiedSource = copiedRequest.sources.get(0);
@@ -91,8 +95,59 @@ public final class PlaybackRequestProviderQualityInstrumentationTest {
                 copiedSource.providerLinkMetadataAvailable);
         assertEquals("FastHost", copiedSource.providerLinkSource);
         assertEquals(1080, copiedSource.providerLinkQuality);
-        assertEquals("Source: FastHost · Advertised quality: 1080p · Format: MP4 · Provider: StreamPlay",
-                copiedSource.providerLinkDisplayParts().secondaryLabel());
+        assertEquals("[1080p] The Movie - MP4",
+                copiedSource.providerLinkDisplayParts().mainLabel);
+        assertEquals("", copiedSource.providerLinkDisplayParts().secondaryLabel());
+    }
+
+    @Test
+    public void mediaDetailLocatorRoundTripsWithLazyQueueUsingSharedMedia() throws Exception {
+        String fixtureId = UUID.randomUUID().toString();
+        String detailUrl = "https://playback-request-fixture.invalid/title/" + fixtureId
+                + "?source=details#series";
+        PlaybackRequest.MediaMetadata media = new PlaybackRequest.MediaMetadata(
+                "media-" + fixtureId, "provider-" + fixtureId, "Fixture Series", "Series",
+                "2026", "Fixture summary", "", "", "", "", 0, detailUrl,
+                "", "", "", Collections.emptyMap(), "");
+        PlaybackRequest.EpisodeMetadata currentEpisode = new PlaybackRequest.EpisodeMetadata(
+                "episode-" + fixtureId + "-03", "Current Episode", 1, 3);
+        PlaybackRequest.EpisodeMetadata queuedEpisode = new PlaybackRequest.EpisodeMetadata(
+                "episode-" + fixtureId + "-04", "Next Episode", 1, 4);
+        PlaybackRequest.QueueItem lazyNextEpisode = new PlaybackRequest.QueueItem(
+                "queue-" + fixtureId, media.providerId, "opaque-episode-data-" + fixtureId,
+                media, queuedEpisode, Collections.emptyList());
+        PlaybackRequest.Source source = new PlaybackRequest.Source("source-" + fixtureId,
+                "Fixture source", "https://playback-request-fixture.invalid/video/" + fixtureId
+                + ".mp4", "video/mp4", Collections.emptyMap(), Collections.emptyList());
+        PlaybackRequest request = new PlaybackRequest("profile-" + fixtureId, media,
+                currentEpisode, Collections.singletonList(source), source.id,
+                Collections.emptyList(), Collections.singletonList(lazyNextEpisode), 17_000L);
+
+        String encoded = encodeRequest(request);
+        JSONObject root = new JSONObject(encoded);
+        assertEquals("the root media metadata serializes its provider locator", detailUrl,
+                root.getJSONObject("media").getString("detailUrl"));
+        JSONArray encodedQueue = root.getJSONArray("queue");
+        assertEquals(1, encodedQueue.length());
+        JSONObject encodedNextEpisode = encodedQueue.getJSONObject(0);
+        assertTrue("the lazy episode references the shared media metadata", encodedNextEpisode
+                .getBoolean("sharedMedia"));
+        assertFalse("the shared lazy episode does not duplicate full media metadata",
+                encodedNextEpisode.has("media"));
+        assertTrue("the queued descriptor remains lazy", encodedNextEpisode
+                .getJSONArray("sources").length() == 0);
+
+        PlaybackRequest decoded = decodeRequest(encoded);
+        assertEquals("the current playback media retains its provider locator", detailUrl,
+                decoded.media.detailUrl);
+        assertEquals("lazy queued episodes retain the shared media locator", detailUrl,
+                decoded.queue.get(0).media.detailUrl);
+        assertSame("the decoded queued item points at the exact shared MediaMetadata instance",
+                decoded.media, decoded.queue.get(0).media);
+        assertTrue("the decoded next episode remains lazy", decoded.queue.get(0).isLazy());
+        assertEquals("the queued episode payload survives the shared-media round trip",
+                "opaque-episode-data-" + fixtureId, decoded.queue.get(0).providerData);
+        assertEquals(17_000L, decoded.initialPositionMs);
     }
 
     @Test
@@ -128,17 +183,15 @@ public final class PlaybackRequestProviderQualityInstrumentationTest {
             ProviderLinkLabelFormatter.DisplayParts parts = source.providerLinkDisplayParts();
             assertFalse(parts.mainLabel.contains("://"));
             assertFalse(parts.mainLabel.toLowerCase(java.util.Locale.ROOT).contains("magnet:"));
-            assertFalse(parts.secondaryLabel().contains("://"));
-            assertFalse(parts.secondaryLabel().toLowerCase(java.util.Locale.ROOT)
-                    .contains("magnet:"));
+            assertEquals("provider rows have no secondary label", "", parts.secondaryLabel());
 
             if (urlLinkName.equals(source.providerLinkName)) {
                 sawUrlLinkName = true;
-                assertEquals("Provider link", parts.mainLabel);
+                assertEquals("[1080p] Provider link - MP4", parts.mainLabel);
             }
             if (magnetLinkName.equals(source.providerLinkName)) {
                 sawMagnetLinkName = true;
-                assertEquals("Provider link", parts.mainLabel);
+                assertEquals("[480p] Provider link - MP4", parts.mainLabel);
             }
             if (urlSource.equals(source.providerLinkSource)) {
                 sawUrlSource = true;
@@ -282,9 +335,9 @@ public final class PlaybackRequestProviderQualityInstrumentationTest {
     public void declaredMediaTypeAndHeadersWorkWithoutMatchingUrlSuffix() {
         java.util.Map<String, String> headers = Collections.singletonMap("User-Agent", "Orbit test client");
         List<ProviderLinkCandidate> candidates = Arrays.asList(
-                new ProviderLinkCandidate("hls", "HLS", "Provider",
+                new ProviderLinkCandidate("hls", "M3U8", "Provider",
                         "https://media.example/watch?token=hls", "", 1080, "M3U8", "", headers),
-                new ProviderLinkCandidate("dash", "DASH", "Provider",
+                new ProviderLinkCandidate("dash", "MPD", "Provider",
                         "https://media.example/manifest?token=dash", "", 720, "DASH", "", headers),
                 new ProviderLinkCandidate("video", "Video", "Provider",
                         "https://media.example/file?token=video", "", 480, "VIDEO", "", headers));
@@ -300,6 +353,15 @@ public final class PlaybackRequestProviderQualityInstrumentationTest {
         assertEquals("application/x-mpegurl", request.sources.get(0).mimeType);
         assertEquals("application/dash+xml", request.sources.get(1).mimeType);
         assertEquals("video/mp4", request.sources.get(2).mimeType);
+        assertEquals("HLS", request.sources.get(0).providerLinkFormat);
+        assertEquals("DASH", request.sources.get(1).providerLinkFormat);
+        assertEquals("", request.sources.get(2).providerLinkFormat);
+        assertEquals("[1080p] Provider link - HLS", request.sources.get(0).label);
+        assertEquals("[720p] Provider link - DASH", request.sources.get(1).label);
+        assertEquals("[480p] Video", request.sources.get(2).label);
+        assertTrue("provider source labels have no secondary metadata line",
+                request.sources.stream().allMatch(source ->
+                        source.providerLinkDisplayParts().secondaryLabel().isEmpty()));
         assertEquals("Orbit test client", request.sources.get(0).headers.get("User-Agent"));
         assertTrue(request.sources.get(0).uri.contains("?token=hls"));
     }
@@ -307,6 +369,18 @@ public final class PlaybackRequestProviderQualityInstrumentationTest {
     private static ProviderLinkCandidate link(String id, int quality, String uri, String type) {
         return new ProviderLinkCandidate(id, "", "", uri, "", quality, type, "",
                 Collections.emptyMap());
+    }
+
+    private static String encodeRequest(PlaybackRequest request) throws Exception {
+        Method method = PlaybackRequest.class.getDeclaredMethod("toJson");
+        method.setAccessible(true);
+        return (String) method.invoke(request);
+    }
+
+    private static PlaybackRequest decodeRequest(String json) throws Exception {
+        Method method = PlaybackRequest.class.getDeclaredMethod("fromJson", String.class);
+        method.setAccessible(true);
+        return (PlaybackRequest) method.invoke(null, json);
     }
 
     private static List<ProviderLinkCandidate> providerLinks(int count) {

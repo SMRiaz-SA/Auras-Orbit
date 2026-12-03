@@ -101,6 +101,17 @@ fun ComposeNativeWebPlayer(
     val proxyAudioTracks by com.lagradost.player.impl.proxy.LocalStreamProxyState.lazyAudioTracks.collectAsState()
     val proxySubtitleTracks by com.lagradost.player.impl.proxy.LocalStreamProxyState.lazySubtitleTracks.collectAsState()
     val proxyVideoTracks by com.lagradost.player.impl.proxy.LocalStreamProxyState.lazyVideoTracks.collectAsState()
+    val subtitleDisplayLabels = remember(subtitleTracks, proxySubtitleTracks) {
+        val nativeLabels = subtitleTracks.map { it.displayName }
+        val lazyLabels = proxySubtitleTracks.mapIndexed { index, track ->
+            SubtitleDisplayNameFormatter.format(
+                language = track.language,
+                title = track.name,
+                fallbackOrdinal = subtitleTracks.size + index + 1,
+            )
+        }
+        SubtitleDisplayNameFormatter.disambiguate(nativeLabels + lazyLabels)
+    }
 
     val currentIsLoading by rememberUpdatedState(isLoading)
     val currentLoadingStatusText by rememberUpdatedState(loadingStatusText)
@@ -226,8 +237,8 @@ fun ComposeNativeWebPlayer(
                 audioTracks = audioTracks.map {
                     SubtitleTrackPayload(it.id, it.name, it.isSelected)
                 },
-                subTracks = subtitleTracks.map {
-                    SubtitleTrackPayload(it.id, it.name, it.isSelected)
+                subTracks = subtitleTracks.mapIndexed { index, track ->
+                    SubtitleTrackPayload(track.id, subtitleDisplayLabels.getOrElse(index) { track.displayName }, track.isSelected)
                 },
                 videoTracks = videoTracks.map {
                     SubtitleTrackPayload(it.id, it.name, it.isSelected)
@@ -235,8 +246,9 @@ fun ComposeNativeWebPlayer(
                 lazyAudioTracks = proxyAudioTracks.map {
                     LazyTrackPayload(it.url, it.name, it.language)
                 },
-                lazySubTracks = proxySubtitleTracks.map {
-                    LazyTrackPayload(it.url, it.name, it.language)
+                lazySubTracks = proxySubtitleTracks.mapIndexed { index, track ->
+                    val displayIndex = subtitleTracks.size + index
+                    LazyTrackPayload(track.url, subtitleDisplayLabels.getOrElse(displayIndex) { track.name }, track.language)
                 },
                 lazyVideoTracks = proxyVideoTracks.map {
                     LazyTrackPayload(it.url, it.name, it.language)

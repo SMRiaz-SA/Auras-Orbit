@@ -5,6 +5,25 @@
         <package android:name="com.auras.orbit.debug" />
     </queries>
     <application>
+        <activity
+            android:name="com.auras.orbit.extensions.LocalPluginPickerFixtureActivity"
+            android:enabled="false"
+            android:exported="true"
+            android:label="Orbit Test Document Picker">
+            <intent-filter android:priority="10">
+                <action android:name="android.intent.action.OPEN_DOCUMENT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.OPENABLE" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+        <provider
+            android:name="com.auras.orbit.extensions.LocalPluginPickerFixtureProvider"
+            android:authorities="com.auras.orbit.test.localpluginpicker"
+            android:enabled="false"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:label="Orbit Test Plugin Document" />
         <provider
             android:name="com.auras.orbit.intent.IncomingRequestReadTrackingProvider"
             android:authorities="${applicationId}.incomingrequest.readtracking"

@@ -20,6 +20,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -34,6 +35,7 @@ import coil3.request.crossfade
 import com.lagradost.cloudstream3.desktop.resources.Res
 import com.lagradost.cloudstream3.desktop.resources.app_icon_small
 import com.lagradost.cloudstream3.desktop.ui.components.TopBar
+import com.lagradost.cloudstream3.desktop.ui.components.desktopKeyboardAction
 import com.lagradost.cloudstream3.desktop.ui.navigation.Config
 import com.lagradost.cloudstream3.desktop.ui.theme.LocalDesktopAppearance
 import com.lagradost.cloudstream3.desktop.ui.theme.rememberDesktopAppearance
@@ -262,10 +264,34 @@ fun DesktopAppShell(
     val dockCollapsed = appearance.dockCollapsed
     val posterCardStyle = com.lagradost.cloudstream3.desktop.ui.components.rememberPosterCardStyle()
     val hazeState = remember { dev.chrisbanes.haze.HazeState() }
+    val initialHomeDockFocusRequester = remember { FocusRequester() }
+    val homeFocusEntryCoordinator = remember { com.lagradost.cloudstream3.desktop.ui.components.HomeFocusEntryCoordinator() }
+    var initialHomeDockFocusPending by remember {
+        mutableStateOf(title?.let { it == "Home" && showDock })
+    }
+
+    LaunchedEffect(title, showDock) {
+        if (title == null) return@LaunchedEffect
+        if (initialHomeDockFocusPending == null) {
+            initialHomeDockFocusPending = title == "Home" && showDock
+        } else if (title != "Home" || !showDock) {
+            initialHomeDockFocusPending = false
+        }
+    }
 
     CompositionLocalProvider(
         LocalDesktopAppearance provides appearance,
         com.lagradost.cloudstream3.desktop.ui.components.LocalPosterCardStyle provides posterCardStyle,
+        com.lagradost.cloudstream3.desktop.ui.components.LocalHomeDockFocusRequester provides (
+            if (title == "Home" && showDock) initialHomeDockFocusRequester else null
+            ),
+        com.lagradost.cloudstream3.desktop.ui.components.LocalRequestInitialHomeDockFocus provides
+            (title == "Home" && showDock && initialHomeDockFocusPending == true),
+        com.lagradost.cloudstream3.desktop.ui.components.LocalOnInitialHomeDockFocusConsumed provides {
+            initialHomeDockFocusPending = false
+        },
+        com.lagradost.cloudstream3.desktop.ui.components.LocalHomeFocusEntryCoordinator provides
+            homeFocusEntryCoordinator.takeIf { title == "Home" },
         LocalHazeState provides hazeState,
     ) {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -492,6 +518,12 @@ private fun NavigationDock(
     val isRight = dockPosition == com.lagradost.cloudstream3.desktop.ui.DockPosition.RIGHT
     val isTop = dockPosition == com.lagradost.cloudstream3.desktop.ui.DockPosition.TOP
     val isHorizontal = isBottom || isTop
+    val homeEntryDirection = when (dockPosition) {
+        com.lagradost.cloudstream3.desktop.ui.DockPosition.LEFT -> androidx.compose.ui.focus.FocusDirection.Right
+        com.lagradost.cloudstream3.desktop.ui.DockPosition.RIGHT -> androidx.compose.ui.focus.FocusDirection.Left
+        com.lagradost.cloudstream3.desktop.ui.DockPosition.TOP -> androidx.compose.ui.focus.FocusDirection.Down
+        com.lagradost.cloudstream3.desktop.ui.DockPosition.BOTTOM -> androidx.compose.ui.focus.FocusDirection.Up
+    }
 
     val dockItems = @Composable {
         com.lagradost.cloudstream3.desktop.ui.components.DockItemsList(
@@ -500,6 +532,7 @@ private fun NavigationDock(
             indicatorAtTop = isTop,
             onNavigate = onNavigate,
             onSearchClick = onSearchClick,
+            homeEntryDirection = homeEntryDirection,
         )
     }
 
@@ -527,6 +560,7 @@ private fun NavigationDock(
             onToggleCollapsed = onToggleRailCollapsed,
             onNavigate = onNavigate,
             onSearchClick = onSearchClick,
+            homeEntryDirection = homeEntryDirection,
         )
     } else if (isSeamless) {
         // Navigation bar mode
@@ -718,6 +752,7 @@ private fun AurasNavigationRail(
     onToggleCollapsed: () -> Unit,
     onNavigate: (Config) -> Unit,
     onSearchClick: () -> Unit,
+    homeEntryDirection: androidx.compose.ui.focus.FocusDirection,
 ) {
     val isLightMode = LocalDesktopAppearance.current.isLightMode
     val railColor = if (isLightMode) Color(0xFFF7F6FA) else Color(0xFF111117)
@@ -807,6 +842,7 @@ private fun AurasNavigationRail(
                 currentTitle = currentTitle,
                 onNavigate = onNavigate,
                 onSearchClick = onSearchClick,
+                homeEntryDirection = homeEntryDirection,
                 expanded = !collapsed,
             )
         }
@@ -852,6 +888,10 @@ private fun MobileBottomNavBar(
                 icon = PremiumIcons.Home,
                 label = "Home",
                 selected = currentTitle == "Home",
+                initialFocusRequester = com.lagradost.cloudstream3.desktop.ui.components.LocalHomeDockFocusRequester.current
+                    .takeIf { currentTitle == "Home" },
+                requestInitialFocus = com.lagradost.cloudstream3.desktop.ui.components.LocalRequestInitialHomeDockFocus.current && currentTitle == "Home",
+                onInitialFocusConsumed = com.lagradost.cloudstream3.desktop.ui.components.LocalOnInitialHomeDockFocusConsumed.current,
                 onClick = { onNavigate(Config.Home) },
             )
 
@@ -887,14 +927,43 @@ private fun MobileTabItem(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     selected: Boolean,
+    initialFocusRequester: FocusRequester? = null,
+    requestInitialFocus: Boolean = false,
+    onInitialFocusConsumed: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    val currentOnInitialFocusConsumed by rememberUpdatedState(onInitialFocusConsumed)
+    val homeFocusEntryCoordinator = com.lagradost.cloudstream3.desktop.ui.components.LocalHomeFocusEntryCoordinator.current
+        .takeIf { selected && label == "Home" }
+    val homeFocusScope = rememberCoroutineScope()
+    LaunchedEffect(initialFocusRequester, requestInitialFocus) {
+        if (!requestInitialFocus) return@LaunchedEffect
+        val requester = initialFocusRequester ?: return@LaunchedEffect
+        withFrameNanos { }
+        requester.requestFocus()
+        currentOnInitialFocusConsumed?.invoke()
+    }
+
     val primaryColor = MaterialTheme.colorScheme.primary
     val unselectedColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
 
     Column(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
+            .desktopKeyboardAction(
+                onActivate = onClick,
+                shape = RoundedCornerShape(10.dp),
+                focusRequester = initialFocusRequester,
+                addFocusTarget = false,
+                onArrow = { direction ->
+                    if (direction == androidx.compose.ui.focus.FocusDirection.Up && homeFocusEntryCoordinator != null) {
+                        homeFocusScope.launch { homeFocusEntryCoordinator.focusFirstRow() }
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,

@@ -190,6 +190,7 @@ fun TopBar(
                                     indicatorAtTop = true,
                                     onNavigate = onNavigate,
                                     onSearchClick = onSearchClick,
+                                    homeEntryDirection = androidx.compose.ui.focus.FocusDirection.Down,
                                 )
                             }
                         } else {
@@ -238,6 +239,7 @@ fun TopBar(
                                             indicatorAtTop = false,
                                             onNavigate = onNavigate,
                                             onSearchClick = onSearchClick,
+                                            homeEntryDirection = androidx.compose.ui.focus.FocusDirection.Down,
                                         )
                                     }
                                 }

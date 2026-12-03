@@ -25,9 +25,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -40,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.lagradost.cloudstream3.desktop.ui.components.DesktopUi
+import com.lagradost.cloudstream3.desktop.ui.components.desktopKeyboardAction
 import com.lagradost.cloudstream3.desktop.ui.components.posterHoverEffect
 import com.lagradost.common.storage.DesktopBookmark
 
@@ -61,9 +64,9 @@ fun BookmarkCard(
     onDelete: () -> Unit,
 ) {
     val interactionSource = remember { MutableInteractionSource() }
+    val keyboardFocusRequester = remember { FocusRequester() }
     val isHovered by interactionSource.collectIsHoveredAsState()
-    val posterCornerRadius by com.lagradost.cloudstream3.desktop.ui.theme.AppearanceConfig.posterRoundingDp.collectAsState()
-    val shape = remember(posterCornerRadius) { RoundedCornerShape(posterCornerRadius.dp) }
+    val shape = RectangleShape
     val primary = MaterialTheme.colorScheme.primary
     var bounds by remember { mutableStateOf(Rect.Zero) }
 
@@ -81,6 +84,12 @@ fun BookmarkCard(
                 .fillMaxWidth()
                 .posterHoverEffect(shape)
                 .clip(shape)
+                .desktopKeyboardAction(
+                    onActivate = onClick,
+                    shape = shape,
+                    focusRequester = keyboardFocusRequester,
+                    interactionSource = interactionSource,
+                )
                 .hoverable(interactionSource)
                 .onGloballyPositioned { coords ->
                     bounds = coords.boundsInWindow()
@@ -93,6 +102,7 @@ fun BookmarkCard(
                                 if (event.button == PointerButton.Secondary) {
                                     onSecondaryClick(bounds)
                                 } else if (event.button == PointerButton.Primary) {
+                                    keyboardFocusRequester.requestFocus()
                                     onClick()
                                 }
                             }

@@ -10,9 +10,9 @@ The plugin runtime handles single- and multidex archives and splits oversized me
 
 Plugin settings use declared AndroidX preferences where supported. Custom Android settings screens require a desktop adapter. See the project-level README for the supported controls and user workflow.
 
-## Stable coordinated release — 1.0.0.13
+## Stable coordinated release — 1.0.0.14
 
-The latest public desktop release is `1.0.0.13`, published with Android under tag `v1.0.0.13`. The Home hero checks provider details for a supplied backdrop before asynchronous metadata enrichment, preloads the selected slide and next two slides, and persists bounded hero metadata so returning to Home can reuse resolved artwork. A blurred poster is shown only when no backdrop is available. First-time metadata and image loading can still take time; the in-app Help & Manual describes the source, cache and fallback behavior.
+The latest public desktop release is `1.0.0.14`, published with Android under tag `v1.0.0.14`. That release fixed inconsistent Android TV Home provider-rail poster widths; desktop behavior did not change. The coordinated `1.0.0.15` candidate is not tagged or published as a release. Its desktop player separates provider links under **Sources**, selected-link video renditions and audio tracks under **Tracks**, and subtitles under **Subtitles/CC**. The local portable build and runtime checks are recorded in the project-level [2026-12-03 status report](../PROJECT_STATUS_REPORT_2026-12-03.md).
 
 The local Windows installer and portable ZIP are created under `desktop-app/build/outputs/` by the repository's local delivery helper. Run it with `-SkipPublishedReleaseCheck` to build without querying GitHub; local version checks and package verification remain active.
 

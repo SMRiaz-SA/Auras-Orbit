@@ -912,7 +912,7 @@
             100% { transform: scale(1); opacity: 1; }
         }
 
-        /* ── Capsule Buttons (Quality & Server, Audio & Subtitles, Episodes) ─────── */
+        /* ── Capsule Buttons (Sources, Tracks, Subtitles, Episodes) ──────────────── */
         .ctrl-capsule-btn {
             display: inline-flex;
             align-items: center;
@@ -964,6 +964,20 @@
             font-weight: 500;
             color: rgba(255, 255, 255, 0.75);
             margin-left: -2px;
+        }
+        .cc-capsule-icon {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-width: 18px;
+            height: 15px;
+            padding: 0 2px;
+            border: 1px solid currentColor;
+            border-radius: 3px;
+            font-size: 8px;
+            font-weight: 800;
+            line-height: 1;
+            letter-spacing: -0.3px;
         }
         .ctrl-capsule-btn * {
             pointer-events: none;
@@ -1166,7 +1180,7 @@
             display: none; /* separator handled by gap in .bottom-bar */
         }
 
-        /* ── Integrated Subtitle Search View inside Audio & Subtitles Modal ── */
+        /* ── Integrated Subtitle Search View inside the CC Modal ─────────── */
         .subsearch-inner-container {
             flex: 1;
             min-height: 0;
@@ -1629,7 +1643,7 @@
         }
 
         /* ── Unified Centered Desktop Modals ────────────────────────────── */
-        #qualityServerPopover, #audioSubsPopover, #settingsPanel {
+        #sourcesPopover, #tracksPopover, #ccPopover, #settingsPanel {
             top: 50% !important;
             left: 50% !important;
             bottom: auto !important;
@@ -1644,9 +1658,27 @@
             background-color: rgba(15, 17, 22, 0.72) !important;
             box-shadow: 0 32px 80px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
         }
-        #qualityServerPopover.open, #audioSubsPopover.open, #settingsPanel.open {
+        #sourcesPopover { width: 560px !important; }
+        #sourcesPopover.open, #tracksPopover.open, #ccPopover.open, #settingsPanel.open {
             display: flex !important;
             animation: modalIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) !important;
+        }
+        @media (max-width: 640px) {
+            #tracksPopover .cs-popover-columns {
+                flex-direction: column;
+                overflow-y: auto;
+            }
+            #tracksPopover .cs-popover-col {
+                flex: 1 0 190px;
+                min-height: 0;
+            }
+            #tracksPopover #popoverVideoCol {
+                border-right: 0;
+                border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+            }
+            #tracksPopover .cs-popover-col-body {
+                min-height: 0;
+            }
         }
 
         /* Subtitle style panel — centered modal to match the rest */
@@ -1782,6 +1814,14 @@
         .cs-popover-col-body .track-item .track-name,
         .cs-popover-col-body .sub-item .sub-name {
             font-size: 13px;
+        }
+        .track-list-section-label {
+            padding: 10px 12px 5px;
+            color: rgba(255, 255, 255, 0.42);
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.7px;
+            text-transform: uppercase;
         }
 
         /* Horizontal Server Filter Chips Bar */

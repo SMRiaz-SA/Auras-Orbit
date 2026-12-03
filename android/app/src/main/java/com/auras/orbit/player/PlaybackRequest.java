@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 /**
@@ -50,6 +51,9 @@ public final class PlaybackRequest {
     public static final int MAX_QUEUE_PROVIDER_DATA_CHARS = 65_536;
     /** Serialized queue metadata stays well below Android's 512 KiB transaction ceiling. */
     public static final int MAX_QUEUE_SERIALIZED_BYTES = 192 * 1024;
+    /** Full TV episode lists are optional and independently bounded from the autoplay queue. */
+    public static final int MAX_EPISODE_CATALOGUE_ITEMS = 500;
+    public static final int MAX_EPISODE_CATALOGUE_SERIALIZED_BYTES = 160 * 1024;
     private static final int MAX_HEADERS = 64;
     private static final long MAX_SKIP_TIME_MS = 7L * 24L * 60L * 60L * 1000L;
     private static final String LIBRARY_ARTWORK_REFERENCE_PREFIX = "orbit-library-artwork:";
@@ -81,6 +85,8 @@ public final class PlaybackRequest {
     public final long initialPositionMs;
     public final List<SkipSegment> skipSegments;
     public final List<QueueItem> queue;
+    /** Optional full episode list for TV navigation; the autoplay queue remains separately capped. */
+    public final List<EpisodeCatalogueItem> episodeCatalogue;
     private final Map<Source, Cs3PlaybackHooks> providerHookSessions = new IdentityHashMap<>();
     private ProviderOperationCoordinator providerHookCoordinator;
 
@@ -115,6 +121,14 @@ public final class PlaybackRequest {
             EpisodeMetadata episode, List<Source> sources, String defaultSourceId,
             List<SkipSegment> skipSegments, List<QueueItem> queue, long initialPositionMs,
             boolean ephemeral) {
+        this(profileId, observerKey, media, episode, sources, defaultSourceId, skipSegments,
+                queue, initialPositionMs, ephemeral, Collections.emptyList());
+    }
+
+    private PlaybackRequest(String profileId, String observerKey, MediaMetadata media,
+            EpisodeMetadata episode, List<Source> sources, String defaultSourceId,
+            List<SkipSegment> skipSegments, List<QueueItem> queue, long initialPositionMs,
+            boolean ephemeral, List<EpisodeCatalogueItem> episodeCatalogue) {
         this.profileId = identity(profileId, "profileId", 160);
         this.ephemeral = ephemeral;
         this.observerKey = ephemeral || observerKey == null || observerKey.isEmpty()
@@ -132,6 +146,8 @@ public final class PlaybackRequest {
         this.initialPositionMs = Math.max(0L, initialPositionMs);
         this.skipSegments = immutableList(skipSegments, 200, "skipSegments");
         this.queue = immutableQueue(queue, this.media);
+        this.episodeCatalogue = boundedEpisodeCatalogue(episodeCatalogue, this.media,
+                this.queue);
         requireUniqueIds(this.sources, this.skipSegments, this.queue);
     }
 
@@ -149,7 +165,13 @@ public final class PlaybackRequest {
     /** Returns a copy tied to an observer previously registered in this app process. */
     public PlaybackRequest withObserverKey(String key) {
         return new PlaybackRequest(profileId, key, media, episode, sources, defaultSourceId,
-                skipSegments, queue, initialPositionMs, ephemeral);
+                skipSegments, queue, initialPositionMs, ephemeral, episodeCatalogue);
+    }
+
+    /** Add a safe optional TV catalogue without changing the existing following queue. */
+    public PlaybackRequest withEpisodeCatalogue(List<EpisodeCatalogueItem> catalogue) {
+        return new PlaybackRequest(profileId, observerKey, media, episode, sources,
+                defaultSourceId, skipSegments, queue, initialPositionMs, ephemeral, catalogue);
     }
 
     /** Remember the hook coordinator and prepare only the initially selected source. */
@@ -363,16 +385,13 @@ public final class PlaybackRequest {
         if ("EXTERNAL".equals(type) || "UNSUPPORTED".equals(type)
                 || "TORRENT".equals(type) || "MAGNET".equals(type)) return null;
         String mimeType = ProviderMediaTypeMapper.mimeType(type, candidate.mimeType);
-        String format = "M3U8".equals(type) ? "HLS"
-                : "DASH".equals(type) ? "DASH"
-                : "VIDEO".equals(type) ? ("video/mp4".equals(mimeType) ? "MP4" : mimeType)
-                : mimeType.isEmpty() ? "Media" : mimeType;
+        String format = ProviderLinkLabelFormatter.displayFormat(candidate);
 
         Map<String, String> sourceHeaders = providerHeaders(candidate.headers, candidate.referer);
         List<Subtitle> subtitles = providerSubtitles(providerSubtitles);
         List<AudioTrack> audioTracks = providerAudioTracks(candidate.audioTracks);
         ProviderLinkLabelFormatter.DisplayParts parts =
-                ProviderLinkLabelFormatter.format(candidate, providerName, format);
+                ProviderLinkLabelFormatter.format(candidate, providerName);
         try {
             Source source = new Source("provider-source-" + index, parts.mainLabel,
                     uri.toASCIIString(), mimeType,
@@ -628,6 +647,9 @@ public final class PlaybackRequest {
             JSONArray next = new JSONArray();
             for (QueueItem item : queue) next.put(item.toJson(media));
             root.put("queue", next);
+            JSONArray catalogue = new JSONArray();
+            for (EpisodeCatalogueItem item : episodeCatalogue) catalogue.put(item.toJson());
+            root.put("episodeCatalogue", catalogue);
             String json = root.toString();
             if (json.length() > MAX_JSON_CHARS) throw new IllegalArgumentException("Playback request is too large.");
             return json;
@@ -658,12 +680,23 @@ public final class PlaybackRequest {
                 queue.add(QueueItem.fromJson(queueArray.getJSONObject(i), media));
             }
         }
+        List<EpisodeCatalogueItem> episodeCatalogue = new ArrayList<>();
+        JSONArray catalogueArray = root.optJSONArray("episodeCatalogue");
+        if (catalogueArray != null) {
+            if (catalogueArray.length() > MAX_EPISODE_CATALOGUE_ITEMS) {
+                throw new IllegalArgumentException("Episode catalogue is too large.");
+            }
+            for (int i = 0; i < catalogueArray.length(); i++) {
+                episodeCatalogue.add(EpisodeCatalogueItem.fromJson(
+                        catalogueArray.getJSONObject(i)));
+            }
+        }
         return new PlaybackRequest(root.getString("profileId"), root.optString("observerKey", ""),
                 media,
                 EpisodeMetadata.fromJson(root.optJSONObject("episode")), sources,
                 root.getString("defaultSourceId"), skips, queue,
                 Math.max(0L, root.optLong("initialPositionMs", 0L)),
-                root.optBoolean("ephemeral", false));
+                root.optBoolean("ephemeral", false), episodeCatalogue);
     }
 
     public PlaybackRequest startNext(QueueItem item) {
@@ -673,9 +706,10 @@ public final class PlaybackRequest {
         if (item.isLazy()) {
             throw new IllegalArgumentException("The next episode's links have not been resolved.");
         }
-        List<QueueItem> remaining = new ArrayList<>(queue.subList(1, queue.size()));
+        List<QueueItem> remaining = queueAfterEpisode(item.episode.id);
         return new PlaybackRequest(profileId, observerKey, item.media, item.episode, item.sources,
-                item.defaultSourceId, item.skipSegments, remaining);
+                item.defaultSourceId, item.skipSegments, remaining, 0L, ephemeral,
+                episodeCatalogue);
     }
 
     /** Resolves one lazy queue descriptor and carries the remaining queue into the next item. */
@@ -685,11 +719,71 @@ public final class PlaybackRequest {
             throw new IllegalArgumentException("The next episode is not at the head of the queue.");
         }
         if (!item.isLazy()) return startNext(item);
-        List<QueueItem> remaining = new ArrayList<>(queue.subList(1, queue.size()));
+        List<QueueItem> remaining = queueAfterEpisode(item.episode.id);
         PlaybackRequest next = fromProviderLinkResult(profileId, observerKey, item.media,
                 item.episode, result, providerName, 0L, remaining);
+        next = next.withEpisodeCatalogue(episodeCatalogue);
         if (coordinator != null) next.activateProviderHooks(coordinator);
         return next;
+    }
+
+    /** Resolve a user-selected episode from the full catalogue and retain its later autoplay items. */
+    public PlaybackRequest startCatalogueEpisode(QueueItem item, ProviderLinkResult result,
+            String providerName, ProviderOperationCoordinator coordinator) {
+        if (item == null || result == null || !containsEpisodeCatalogueItem(item)) {
+            throw new IllegalArgumentException("The selected episode is not in the catalogue.");
+        }
+        List<QueueItem> remaining = queueAfterEpisode(item.episode.id);
+        PlaybackRequest next = fromProviderLinkResult(profileId, observerKey, item.media,
+                item.episode, result, providerName, 0L, remaining)
+                .withEpisodeCatalogue(episodeCatalogue);
+        if (coordinator != null) next.activateProviderHooks(coordinator);
+        return next;
+    }
+
+    public boolean containsEpisodeCatalogueItem(QueueItem item) {
+        if (item == null || item.episode.id.isEmpty()) return false;
+        for (EpisodeCatalogueItem entry : episodeCatalogue) {
+            if (entry.episode.id.equals(item.episode.id)
+                    && entry.providerData.equals(item.providerData)) return true;
+        }
+        return false;
+    }
+
+    private List<QueueItem> queueAfterEpisode(String episodeId) {
+        int catalogueIndex = -1;
+        for (int index = 0; index < episodeCatalogue.size(); index++) {
+            EpisodeCatalogueItem entry = episodeCatalogue.get(index);
+            if (entry.episode.id.equals(episodeId)) {
+                catalogueIndex = index;
+                break;
+            }
+        }
+        if (catalogueIndex >= 0) {
+            ArrayList<QueueItem> remaining = new ArrayList<>();
+            long serializedBytes = 0L;
+            for (int index = catalogueIndex + 1;
+                    index < episodeCatalogue.size() && remaining.size() < MAX_QUEUE_ITEMS;
+                    index++) {
+                EpisodeCatalogueItem candidate = episodeCatalogue.get(index);
+                if (!candidate.isPlayable()) continue;
+                QueueItem queued = new QueueItem("episode-" + UUID.randomUUID(),
+                        media.providerId, candidate.providerData, media, candidate.episode,
+                        Collections.emptyList());
+                int bytes = queued.serializedSizeBytes(media);
+                if (bytes > MAX_QUEUE_SERIALIZED_BYTES - serializedBytes) continue;
+                remaining.add(queued);
+                serializedBytes += bytes;
+            }
+            return remaining;
+        }
+        if (queue.isEmpty()) return Collections.emptyList();
+        for (int index = 0; index < queue.size(); index++) {
+            if (queue.get(index).episode.id.equals(episodeId)) {
+                return new ArrayList<>(queue.subList(index + 1, queue.size()));
+            }
+        }
+        return new ArrayList<>(queue.subList(1, queue.size()));
     }
 
     private static JSONArray sourcesToJson(List<Source> sources) throws JSONException {
@@ -751,6 +845,40 @@ public final class PlaybackRequest {
             }
         }
         return copy;
+    }
+
+    /**
+     * The full TV list is optional: reject it as a whole when its count, payloads, or combined
+     * queue budget are unsafe so playback and the existing autoplay queue still work unchanged.
+     */
+    public static List<EpisodeCatalogueItem> boundedEpisodeCatalogue(
+            List<EpisodeCatalogueItem> input,
+            MediaMetadata sharedMedia, List<QueueItem> queue) {
+        if (input == null || input.isEmpty()) return Collections.emptyList();
+        int count = input.size();
+        if (count < 0 || count > MAX_EPISODE_CATALOGUE_ITEMS) return Collections.emptyList();
+        try {
+            ArrayList<EpisodeCatalogueItem> copy = new ArrayList<>(count);
+            HashSet<String> episodeIds = new HashSet<>();
+            long catalogueBytes = 0L;
+            for (int index = 0; index < count; index++) {
+                EpisodeCatalogueItem item = input.get(index);
+                if (item == null || item.episode.id.isEmpty()
+                        || !episodeIds.add(item.episode.id)) return Collections.emptyList();
+                catalogueBytes += item.serializedSizeBytes();
+                if (catalogueBytes > MAX_EPISODE_CATALOGUE_SERIALIZED_BYTES) {
+                    return Collections.emptyList();
+                }
+                copy.add(item);
+            }
+            long queueBytes = 0L;
+            for (QueueItem item : queue) queueBytes += item.serializedSizeBytes(sharedMedia);
+            // Leave room under MAX_JSON_CHARS for request metadata and normal source descriptors.
+            if (catalogueBytes + queueBytes > 224L * 1024L) return Collections.emptyList();
+            return Collections.unmodifiableList(copy);
+        } catch (RuntimeException unsafeCatalogue) {
+            return Collections.emptyList();
+        }
     }
 
     private static List<Source> immutableSources(List<Source> input) {
@@ -949,6 +1077,104 @@ public final class PlaybackRequest {
         return true;
     }
 
+    /** Only exact TMDB episode still URLs may cross the player handoff for lazy display loads. */
+    public static boolean isSafeTmdbEpisodeArtworkUrl(String value) {
+        if (value == null || value.length() < 32 || value.length() > 512) return false;
+        try {
+            URI uri = new URI(value);
+            if (!"https".equalsIgnoreCase(uri.getScheme())
+                    || !"image.tmdb.org".equalsIgnoreCase(uri.getHost())
+                    || uri.getPort() != -1 || uri.getUserInfo() != null
+                    || uri.getQuery() != null || uri.getFragment() != null) return false;
+            String path = uri.getPath();
+            String prefix = "/t/p/original/";
+            if (path == null || !path.startsWith(prefix)) return false;
+            String stillPath = path.substring(prefix.length());
+            if (stillPath.length() < 2 || stillPath.length() > 201
+                    || stillPath.contains("..")) return false;
+            for (int index = 0; index < stillPath.length(); index++) {
+                char current = stillPath.charAt(index);
+                if (!((current >= 'A' && current <= 'Z')
+                        || (current >= 'a' && current <= 'z')
+                        || (current >= '0' && current <= '9')
+                        || current == '.' || current == '_' || current == '-' || current == '/')) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (URISyntaxException invalidUrl) {
+            return false;
+        }
+    }
+
+    /**
+     * Provider episode artwork is fetched only while a drawer row is bound. Keep the
+     * handoff to ordinary HTTP(S) image URLs and reject user-info, fragments, and
+     * cleartext URLs with query tokens.
+     */
+    public static boolean isSafeProviderEpisodeArtworkUrl(String value) {
+        if (value == null || value.isEmpty() || value.length() > 2048) return false;
+        try {
+            URI uri = new URI(value.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            int port = uri.getPort();
+            if (scheme == null || host == null || host.isEmpty()
+                    || uri.getRawUserInfo() != null || uri.getRawFragment() != null
+                    || port == 0 || port > 65535
+                    || !("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))) {
+                return false;
+            }
+            return !("http".equalsIgnoreCase(scheme) && uri.getRawQuery() != null);
+        } catch (URISyntaxException invalidUrl) {
+            return false;
+        }
+    }
+
+    /** Apply supplied artwork headers only to the exact HTTPS origin that supplied them. */
+    public static boolean isSameHttpsArtworkOrigin(String artworkUrl, String headerOrigin) {
+        if (artworkUrl == null || headerOrigin == null) return false;
+        try {
+            URI artwork = new URI(artworkUrl);
+            URI origin = new URI(headerOrigin);
+            if (!"https".equalsIgnoreCase(artwork.getScheme())
+                    || !"https".equalsIgnoreCase(origin.getScheme())
+                    || artwork.getHost() == null || origin.getHost() == null) return false;
+            int artworkPort = artwork.getPort() == -1 ? 443 : artwork.getPort();
+            int originPort = origin.getPort() == -1 ? 443 : origin.getPort();
+            return artwork.getHost().equalsIgnoreCase(origin.getHost())
+                    && artworkPort == originPort;
+        } catch (URISyntaxException invalidUrl) {
+            return false;
+        }
+    }
+
+    /** Redirects for provider artwork must preserve scheme, host, and effective port. */
+    public static boolean isSameArtworkOrigin(String leftUrl, String rightUrl) {
+        if (leftUrl == null || rightUrl == null) return false;
+        try {
+            URI left = new URI(leftUrl);
+            URI right = new URI(rightUrl);
+            String leftScheme = left.getScheme();
+            String rightScheme = right.getScheme();
+            if (leftScheme == null || rightScheme == null
+                    || !("https".equalsIgnoreCase(leftScheme)
+                            || "http".equalsIgnoreCase(leftScheme))
+                    || !leftScheme.equalsIgnoreCase(rightScheme)
+                    || left.getHost() == null || right.getHost() == null
+                    || left.getRawUserInfo() != null || right.getRawUserInfo() != null) {
+                return false;
+            }
+            int leftPort = left.getPort() == -1
+                    ? ("https".equalsIgnoreCase(leftScheme) ? 443 : 80) : left.getPort();
+            int rightPort = right.getPort() == -1
+                    ? ("https".equalsIgnoreCase(rightScheme) ? 443 : 80) : right.getPort();
+            return left.getHost().equalsIgnoreCase(right.getHost()) && leftPort == rightPort;
+        } catch (URISyntaxException invalidUrl) {
+            return false;
+        }
+    }
+
     private static Map<String, String> headers(Map<String, String> input) {
         if (input == null || input.isEmpty()) return Collections.emptyMap();
         if (input.size() > MAX_HEADERS) throw new IllegalArgumentException("Too many request headers.");
@@ -976,7 +1202,11 @@ public final class PlaybackRequest {
 
     public static final class MediaMetadata {
         public final String stableId, providerId, title, mediaType, year, summary, posterUri,
-                creator, resumeArtworkRef, imdbId;
+                creator, resumeArtworkRef, imdbId, detailUrl, releaseDate, rating, logoUri,
+                logoHeaderOrigin;
+        public final Map<String, String> logoHeaders;
+        /** Sanitized provider poster headers, applied only to the episode URL's own origin. */
+        public final Map<String, String> posterHeaders;
         /** Positive MyAnimeList ID when supplied; zero means this title has no MAL identity. */
         public final int malId;
         public MediaMetadata(String stableId, String providerId, String title, String mediaType,
@@ -1002,6 +1232,31 @@ public final class PlaybackRequest {
         public MediaMetadata(String stableId, String providerId, String title, String mediaType,
                 String year, String summary, String posterUri, String creator,
                 String resumeArtworkRef, String imdbId, int malId) {
+            this(stableId, providerId, title, mediaType, year, summary, posterUri, creator,
+                    resumeArtworkRef, imdbId, malId, "");
+        }
+        public MediaMetadata(String stableId, String providerId, String title, String mediaType,
+                String year, String summary, String posterUri, String creator,
+                String resumeArtworkRef, String imdbId, int malId, String detailUrl) {
+            this(stableId, providerId, title, mediaType, year, summary, posterUri, creator,
+                    resumeArtworkRef, imdbId, malId, detailUrl, "", "", "",
+                    Collections.emptyMap(), "");
+        }
+        public MediaMetadata(String stableId, String providerId, String title, String mediaType,
+                String year, String summary, String posterUri, String creator,
+                String resumeArtworkRef, String imdbId, int malId, String detailUrl,
+                String releaseDate, String rating, String logoUri,
+                Map<String, String> logoHeaders, String logoHeaderOrigin) {
+            this(stableId, providerId, title, mediaType, year, summary, posterUri, creator,
+                    resumeArtworkRef, imdbId, malId, detailUrl, releaseDate, rating, logoUri,
+                    logoHeaders, logoHeaderOrigin, Collections.emptyMap());
+        }
+        public MediaMetadata(String stableId, String providerId, String title, String mediaType,
+                String year, String summary, String posterUri, String creator,
+                String resumeArtworkRef, String imdbId, int malId, String detailUrl,
+                String releaseDate, String rating, String logoUri,
+                Map<String, String> logoHeaders, String logoHeaderOrigin,
+                Map<String, String> posterHeaders) {
             this.stableId = identity(stableId, "stableId", 256);
             this.providerId = optional(providerId, "providerId", 256);
             this.title = required(title, "title", 512);
@@ -1019,12 +1274,132 @@ public final class PlaybackRequest {
             this.imdbId = retainedImdbId.matches("tt[0-9]{7,8}") ? retainedImdbId : "";
             if (malId < 0) throw new IllegalArgumentException("MAL ID must be a positive integer.");
             this.malId = malId;
+            this.detailUrl = optionalTitleLocator(detailUrl);
+            this.releaseDate = optional(releaseDate, "release date", 128);
+            this.rating = optionalNumericRating(rating);
+            this.logoUri = optionalHttpsArtworkUri(logoUri);
+            this.logoHeaderOrigin = matchingHttpsArtworkOrigin(this.logoUri, logoHeaderOrigin);
+            this.logoHeaders = safeLogoHeaders(logoHeaders, this.logoUri,
+                    this.logoHeaderOrigin);
+            this.posterHeaders = safeArtworkHeaders(posterHeaders);
+        }
+        private static String optionalTitleLocator(String value) {
+            String locator = value == null ? "" : value.trim();
+            if (locator.length() > 8192) return "";
+            for (int i = 0; i < locator.length(); i++) {
+                if (Character.isISOControl(locator.charAt(i))) return "";
+            }
+            return locator;
+        }
+        private static String optionalNumericRating(String value) {
+            String score = value == null ? "" : value.trim();
+            if (score.length() > 16 || score.isEmpty()
+                    || !score.matches("(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)")) return "";
+            try {
+                double numeric = Double.parseDouble(score);
+                return Double.isNaN(numeric) || Double.isInfinite(numeric)
+                        || numeric < 0d || numeric > 10d ? "" : score;
+            } catch (NumberFormatException invalid) {
+                return "";
+            }
+        }
+        private static String optionalHttpsArtworkUri(String value) {
+            String locator = optionalTitleLocator(value);
+            if (locator.isEmpty()) return "";
+            try {
+                URI uri = new URI(locator);
+                if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null
+                        || uri.getHost().isEmpty() || uri.getUserInfo() != null
+                        || (uri.getPort() != -1 && (uri.getPort() < 1 || uri.getPort() > 65535))) {
+                    return "";
+                }
+                return uri.toASCIIString();
+            } catch (URISyntaxException invalid) {
+                return "";
+            }
+        }
+        private static String matchingHttpsArtworkOrigin(String artworkUrl, String originUrl) {
+            String origin = optionalHttpsArtworkUri(originUrl);
+            if (artworkUrl.isEmpty() || origin.isEmpty()) return "";
+            try {
+                URI artwork = new URI(artworkUrl);
+                URI headerOrigin = new URI(origin);
+                return sameHttpsArtworkOrigin(artwork, headerOrigin) ? origin : "";
+            } catch (URISyntaxException invalid) {
+                return "";
+            }
+        }
+        private static boolean sameHttpsArtworkOrigin(URI left, URI right) {
+            return "https".equalsIgnoreCase(left.getScheme())
+                    && "https".equalsIgnoreCase(right.getScheme())
+                    && left.getHost() != null && right.getHost() != null
+                    && left.getHost().equalsIgnoreCase(right.getHost())
+                    && (left.getPort() == -1 ? 443 : left.getPort())
+                            == (right.getPort() == -1 ? 443 : right.getPort());
+        }
+        private static Map<String, String> safeLogoHeaders(Map<String, String> supplied,
+                String artworkUrl, String originUrl) {
+            if (supplied == null || supplied.isEmpty() || artworkUrl.isEmpty()
+                    || originUrl.isEmpty()) return Collections.emptyMap();
+            try {
+                if (!sameHttpsArtworkOrigin(new URI(artworkUrl), new URI(originUrl))) {
+                    return Collections.emptyMap();
+                }
+            } catch (URISyntaxException invalid) {
+                return Collections.emptyMap();
+            }
+            return safeArtworkHeaders(supplied);
+        }
+        private static Map<String, String> safeArtworkHeaders(Map<String, String> supplied) {
+            if (supplied == null || supplied.isEmpty()) return Collections.emptyMap();
+            LinkedHashMap<String, String> safe = new LinkedHashMap<>();
+            int totalChars = 0;
+            for (Map.Entry<String, String> entry : supplied.entrySet()) {
+                if (safe.size() >= MAX_HEADERS || entry == null) break;
+                String name = entry.getKey();
+                String value = entry.getValue();
+                if (name == null || value == null || name.isEmpty() || name.length() > 256
+                        || value.length() > 2048 || !HEADER_NAME.matcher(name).matches()) continue;
+                String lower = name.toLowerCase(Locale.ROOT);
+                if ("host".equals(lower) || "connection".equals(lower)
+                        || "proxy-authorization".equals(lower) || "proxy-connection".equals(lower)
+                        || "content-length".equals(lower) || "transfer-encoding".equals(lower)
+                        || "upgrade".equals(lower)) continue;
+                boolean hasControl = false;
+                for (int index = 0; index < value.length(); index++) {
+                    char current = value.charAt(index);
+                    if (current == '\r' || current == '\n' || current == '\u0000'
+                            || (Character.isISOControl(current) && current != '\t')) {
+                        hasControl = true;
+                        break;
+                    }
+                }
+                if (hasControl) continue;
+                totalChars += name.length() + value.length();
+                if (totalChars > 16 * 1024) break;
+                safe.put(name, value);
+            }
+            return safe.isEmpty() ? Collections.emptyMap()
+                    : Collections.unmodifiableMap(safe);
         }
         JSONObject toJson() throws JSONException {
             JSONObject o = new JSONObject(); o.put("stableId", stableId); o.put("providerId", providerId);
             o.put("title", title); o.put("mediaType", mediaType); o.put("year", year);
             o.put("summary", summary); o.put("posterUri", posterUri); o.put("creator", creator);
             o.put("resumeArtworkRef", resumeArtworkRef); o.put("imdbId", imdbId);
+            o.put("detailUrl", detailUrl);
+            o.put("releaseDate", releaseDate); o.put("rating", rating); o.put("logoUri", logoUri);
+            o.put("logoHeaderOrigin", logoHeaderOrigin);
+            JSONObject logoHeaderObject = new JSONObject();
+            for (Map.Entry<String, String> entry : logoHeaders.entrySet()) {
+                logoHeaderObject.put(entry.getKey(), entry.getValue());
+            }
+            o.put("logoHeaders", logoHeaderObject);
+            JSONObject posterHeaderObject = new JSONObject();
+            for (Map.Entry<String, String> entry : posterHeaders.entrySet()) {
+                posterHeaderObject.put(entry.getKey(), entry.getValue());
+            }
+            o.put("posterHeaders", posterHeaderObject);
             o.put("malId", malId); return o;
         }
         static MediaMetadata fromJson(JSONObject o) throws JSONException {
@@ -1032,7 +1407,37 @@ public final class PlaybackRequest {
                     o.getString("title"), o.getString("mediaType"), o.optString("year", ""),
                     o.optString("summary", ""), o.optString("posterUri", ""),
                     o.optString("creator", ""), o.optString("resumeArtworkRef", ""),
-                    o.optString("imdbId", ""), optionalMalId(o));
+                    o.optString("imdbId", ""), optionalMalId(o),
+                    o.optString("detailUrl", ""), o.optString("releaseDate", ""),
+                    o.optString("rating", ""), o.optString("logoUri", ""),
+                    optionalLogoHeaders(o), o.optString("logoHeaderOrigin", ""),
+                    optionalPosterHeaders(o));
+        }
+
+        private static Map<String, String> optionalLogoHeaders(JSONObject o) throws JSONException {
+            JSONObject headers = o.optJSONObject("logoHeaders");
+            if (headers == null || headers.length() == 0) return Collections.emptyMap();
+            if (headers.length() > MAX_HEADERS) throw new IllegalArgumentException("Too many logo headers.");
+            LinkedHashMap<String, String> result = new LinkedHashMap<>();
+            for (int index = 0; index < headers.length(); index++) {
+                String name = headers.names().getString(index);
+                result.put(name, headers.getString(name));
+            }
+            return result;
+        }
+
+        private static Map<String, String> optionalPosterHeaders(JSONObject o) throws JSONException {
+            JSONObject headers = o.optJSONObject("posterHeaders");
+            if (headers == null || headers.length() == 0) return Collections.emptyMap();
+            if (headers.length() > MAX_HEADERS) {
+                throw new IllegalArgumentException("Too many poster headers.");
+            }
+            LinkedHashMap<String, String> result = new LinkedHashMap<>();
+            for (int index = 0; index < headers.length(); index++) {
+                String name = headers.names().getString(index);
+                result.put(name, headers.getString(name));
+            }
+            return result;
         }
 
         private static int optionalMalId(JSONObject o) throws JSONException {
@@ -1050,13 +1455,33 @@ public final class PlaybackRequest {
 
     public static final class EpisodeMetadata {
         static final EpisodeMetadata EMPTY = new EpisodeMetadata("", "", -1, -1);
-        public final String id, title, artworkRef;
+        public final String id, title, artworkRef, tmdbStillUrl, providerArtworkUrl,
+                providerArtworkHeaderOrigin,
+                airDate, rating, overview;
         /** Season and episode numbers are conventional one-based values; -1 means unknown. */
         public final int season, number;
         public EpisodeMetadata(String id, String title, int season, int number) {
-            this(id, title, season, number, "");
+            this(id, title, season, number, "", "", "");
         }
         public EpisodeMetadata(String id, String title, int season, int number, String artworkRef) {
+            this(id, title, season, number, artworkRef, "", "");
+        }
+        public EpisodeMetadata(String id, String title, int season, int number, String artworkRef,
+                String airDate, String rating) {
+            this(id, title, season, number, artworkRef, airDate, rating, "");
+        }
+        public EpisodeMetadata(String id, String title, int season, int number, String artworkRef,
+                String airDate, String rating, String overview) {
+            this(id, title, season, number, artworkRef, airDate, rating, overview, "");
+        }
+        public EpisodeMetadata(String id, String title, int season, int number, String artworkRef,
+                String airDate, String rating, String overview, String tmdbStillUrl) {
+            this(id, title, season, number, artworkRef, airDate, rating, overview,
+                    tmdbStillUrl, "");
+        }
+        public EpisodeMetadata(String id, String title, int season, int number, String artworkRef,
+                String airDate, String rating, String overview, String tmdbStillUrl,
+                String providerArtworkUrl) {
             this.id = id == null || id.isEmpty() ? "" : identity(id, "episodeId", 256);
             this.title = optional(title, "episodeTitle", 512);
             if (season < -1 || season > 999 || number < -1 || number > 9999) {
@@ -1068,17 +1493,77 @@ public final class PlaybackRequest {
                 throw new IllegalArgumentException("Episode artwork must use a retained local reference.");
             }
             this.artworkRef = retainedArtwork;
+            String safeTmdbStill = optional(tmdbStillUrl, "TMDB episode still URL", 512);
+            if (!safeTmdbStill.isEmpty() && !isSafeTmdbEpisodeArtworkUrl(safeTmdbStill)) {
+                throw new IllegalArgumentException("Episode still URL must use the TMDB image host.");
+            }
+            this.tmdbStillUrl = safeTmdbStill;
+            String safeProviderArtwork = optional(providerArtworkUrl,
+                    "provider episode artwork URL", 2048);
+            if (!safeProviderArtwork.isEmpty()
+                    && !isSafeProviderEpisodeArtworkUrl(safeProviderArtwork)) {
+                throw new IllegalArgumentException("Provider episode artwork URL is invalid.");
+            }
+            this.providerArtworkUrl = safeProviderArtwork;
+            this.providerArtworkHeaderOrigin = safeProviderArtwork;
+            this.airDate = optional(airDate, "episode air date", 128);
+            this.rating = MediaMetadata.optionalNumericRating(rating);
+            this.overview = optional(overview, "episode overview", 5000);
         }
         JSONObject toJson() throws JSONException {
             JSONObject o = new JSONObject(); o.put("id", id); o.put("title", title);
             o.put("season", season); o.put("number", number);
-            o.put("artworkRef", artworkRef); return o;
+            o.put("artworkRef", artworkRef); o.put("airDate", airDate);
+            o.put("rating", rating); o.put("overview", overview);
+            o.put("tmdbStillUrl", tmdbStillUrl);
+            o.put("providerArtworkUrl", providerArtworkUrl); return o;
         }
         static EpisodeMetadata fromJson(JSONObject o) throws JSONException {
             if (o == null) return EMPTY;
             return new EpisodeMetadata(o.optString("id", ""), o.optString("title", ""),
                     o.optInt("season", -1), o.optInt("number", -1),
-                    o.optString("artworkRef", ""));
+                    o.optString("artworkRef", ""), o.optString("airDate", ""),
+                    o.optString("rating", ""), o.optString("overview", ""),
+                    o.optString("tmdbStillUrl", ""),
+                    o.optString("providerArtworkUrl", ""));
+        }
+    }
+
+    /** Bounded provider episode display data retained separately from the capped autoplay queue. */
+    public static final class EpisodeCatalogueItem {
+        public final EpisodeMetadata episode;
+        /** Opaque provider payload used only to resolve this episode after explicit selection. */
+        public final String providerData;
+
+        public EpisodeCatalogueItem(EpisodeMetadata episode, String providerData) {
+            if (episode == null || episode.id.isEmpty()) {
+                throw new IllegalArgumentException("A catalogue episode needs a stable identity.");
+            }
+            this.episode = episode;
+            this.providerData = optional(providerData, "catalogue provider data",
+                    MAX_QUEUE_PROVIDER_DATA_CHARS);
+        }
+
+        public boolean isPlayable() { return !providerData.trim().isEmpty(); }
+
+        int serializedSizeBytes() {
+            try {
+                return toJson().toString().getBytes(StandardCharsets.UTF_8).length;
+            } catch (JSONException impossible) {
+                throw new IllegalStateException("Episode catalogue metadata could not be encoded.");
+            }
+        }
+
+        JSONObject toJson() throws JSONException {
+            JSONObject o = new JSONObject();
+            o.put("episode", episode.toJson());
+            o.put("providerData", providerData);
+            return o;
+        }
+
+        static EpisodeCatalogueItem fromJson(JSONObject o) throws JSONException {
+            return new EpisodeCatalogueItem(EpisodeMetadata.fromJson(o.optJSONObject("episode")),
+                    o.optString("providerData", ""));
         }
     }
 
@@ -1214,12 +1699,12 @@ public final class PlaybackRequest {
             providerAttribution = optional(providerName, "provider attribution", 512);
             providerLinkMetadataAvailable = true;
             label = ProviderLinkLabelFormatter.format(providerLinkName, providerLinkSource,
-                    providerLinkQuality, providerLinkFormat, providerAttribution).mainLabel;
+                    providerLinkQuality, providerLinkFormat, providerAttribution, uri).mainLabel;
         }
         public ProviderLinkLabelFormatter.DisplayParts providerLinkDisplayParts() {
             if (!providerLinkMetadataAvailable) return null;
             return ProviderLinkLabelFormatter.format(providerLinkName, providerLinkSource,
-                    providerLinkQuality, providerLinkFormat, providerAttribution);
+                    providerLinkQuality, providerLinkFormat, providerAttribution, uri);
         }
         private void copyProviderLinkMetadata(Source source) {
             if (source != null && source.providerLinkMetadataAvailable) {

@@ -17,6 +17,7 @@ import android.content.res.Configuration;
 import android.database.Cursor;
 import android.net.Uri;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.Typeface;
@@ -32,6 +33,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.text.SpannableString;
+import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.InputType;
@@ -56,9 +58,12 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.util.LruCache;
 import android.util.Rational;
 
 import androidx.core.view.WindowCompat;
@@ -112,9 +117,11 @@ import com.lagradost.cloudstream3.syncproviders.AccountManager;
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin;
 
 import java.io.EOFException;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URI;
@@ -124,7 +131,9 @@ import java.net.URLDecoder;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -135,6 +144,11 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import com.google.common.util.concurrent.ListenableFuture;
 
@@ -155,9 +169,30 @@ public final class OrbitPlayerActivity extends Activity {
     private static final int TEAL = Color.rgb(85, 206, 184);
     private static final int TEXT = Color.rgb(243, 244, 241);
     private static final int MUTED = Color.rgb(162, 172, 178);
+    private static final int RATING_STAR_GOLD = Color.rgb(242, 193, 78);
     private static final int CHEVRON_COLOR = Color.rgb(137, 147, 155);
     private static final long CONTROL_TIMEOUT_MS = 5_500L;
     private static final long PROGRESS_INTERVAL_MS = 5_000L;
+    private static final int MAX_LOGO_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_LOGO_REDIRECTS = 5;
+    private static final int MAX_EPISODE_STILL_BYTES = 6 * 1024 * 1024;
+    private static final int MAX_EPISODE_STILL_REDIRECTS = 4;
+    private static final long MAX_EPISODE_STILL_LOAD_MS = 6_000L;
+    private static final int MAX_EPISODE_ARTWORK_RETRIES = 3;
+    private static final long EPISODE_ARTWORK_RETRY_DELAY_MS = 350L;
+    private static final Pattern NUMERIC_SCORE = Pattern.compile("(?<![0-9])(?:[0-9]+(?:\\.[0-9]+)?|\\.[0-9]+)(?![0-9])");
+    private static final ExecutorService LOGO_EXECUTOR = new ThreadPoolExecutor(
+            2, 2, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(16), runnable -> {
+        Thread thread = new Thread(runnable, "orbit-player-logo");
+        thread.setDaemon(true);
+        return thread;
+    }, new ThreadPoolExecutor.AbortPolicy());
+    private static final LruCache<String, Bitmap> EPISODE_STILL_CACHE =
+            new LruCache<String, Bitmap>(8 * 1024 * 1024) {
+        @Override protected int sizeOf(String key, Bitmap value) {
+            return Math.max(1, value.getByteCount());
+        }
+    };
 
     private static final Map<String, PlaybackObserver> OBSERVERS = new ConcurrentHashMap<>();
     private static final Map<String, PendingPlayback> PENDING_REQUESTS = new ConcurrentHashMap<>();
@@ -191,6 +226,9 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final Object episodeArtworkLoadsLock = new Object();
+    private final Map<ImageView, EpisodeArtworkLoad> episodeArtworkLoads =
+            new IdentityHashMap<>();
     private final Runnable hideControlsTask = () -> setControlsVisible(false);
     private final Runnable timelineRefreshTask = new Runnable() {
         @Override public void run() {
@@ -263,6 +301,17 @@ public final class OrbitPlayerActivity extends Activity {
     private Button pictureInPictureButton;
     private View restartButton;
     private FrameLayout nextEpisodeButton;
+    private FrameLayout episodeCatalogueButton;
+    private View episodeDrawerBackdrop;
+    private LinearLayout episodeDrawerPanel;
+    private RecyclerView episodeDrawerRows;
+    private LinearLayout episodeDrawerSeasonChoices;
+    private EpisodeDrawerAdapter episodeDrawerAdapter;
+    private int episodeDrawerSeason = Integer.MIN_VALUE;
+    private boolean episodeDrawerPlayWhenReady;
+    private int episodeArtworkGeneration;
+    private final Map<Long, String> episodeDrawerTmdbArtwork = new HashMap<>();
+    private final Set<Integer> episodeDrawerTmdbArtworkCheckedSeasons = new HashSet<>();
     private LinearLayout topActions;
     private LinearLayout bottomBar;
     private LinearLayout bottomActions;
@@ -273,6 +322,14 @@ public final class OrbitPlayerActivity extends Activity {
     private TextView bottomSourceView;
     private TextView infoView;
     private TextView pauseMetaView;
+    private LinearLayout televisionMetadataBlock;
+    private TextView televisionFactsView;
+    private TextView televisionSynopsisView;
+    private ImageView mediaLogoView;
+    private Future<?> logoLoadTask;
+    private volatile HttpURLConnection logoConnection;
+    private volatile int logoLoadGeneration;
+    private String displayedLogoUri = "";
     private TextView statusView;
     private TextView promptButton;
     private TextView playPauseButton;
@@ -293,6 +350,7 @@ public final class OrbitPlayerActivity extends Activity {
     private LinearLayout providerSubtitleRows;
     private TextView providerSelectionCaption;
     private TextView providerSourceHeading;
+    private int providerDialogApplyButtonId = View.NO_ID;
     private int providerSourceRefreshGeneration;
     private String providerSubtitleRowsSourceId = "";
     private String providerSubtitleRowsActiveSourceId = "";
@@ -302,6 +360,10 @@ public final class OrbitPlayerActivity extends Activity {
     private Button settingsSpeedButton;
     private Button settingsFitButton;
     private Button settingsSubtitleDelayButton;
+    private Button televisionSpeedButton;
+    private Button televisionFitButton;
+    private Button televisionSubtitleDelayButton;
+    private TextView televisionSubtitleDelayValue;
     private TextView settingsSpeedHint;
     private TextView settingsSubtitleDelayHint;
     private float playbackSpeed = 1f;
@@ -350,6 +412,9 @@ public final class OrbitPlayerActivity extends Activity {
     private boolean pendingExternalAudioTrackSelection;
     private boolean pendingNativeAudioTrackSelection;
     private boolean nativeAudioTrackSelected;
+    private boolean pendingVideoTrackSelection;
+    private String pendingVideoTrackGroupId = "";
+    private int pendingVideoTrackIndex = -1;
 
     /** Observer callbacks execute on the player Activity's main thread. */
     public interface PlaybackObserver {
@@ -416,7 +481,18 @@ public final class OrbitPlayerActivity extends Activity {
     static Intent createPlaybackIntent(Context context, PlaybackRequest request) {
         if (context == null || request == null) throw new IllegalArgumentException("Playback context and request are required.");
         return createPendingPlaybackIntent(context, new PendingPlayback(request, null, null,
-                SystemClock.elapsedRealtime()));
+                null, SystemClock.elapsedRealtime()));
+    }
+
+    /** Keeps a live provider registration for catalogue selection from resolved launches. */
+    public static Intent createPlaybackIntent(Context context, PlaybackRequest request,
+            MediaProvider provider) {
+        if (context == null || request == null || provider == null
+                || provider.descriptor() == null) {
+            throw new IllegalArgumentException("Provider playback context is incomplete.");
+        }
+        return createPendingPlaybackIntent(context, new PendingPlayback(request, null, null,
+                provider, SystemClock.elapsedRealtime()));
     }
 
     /** Opens Orbit Player before resolving a provider's movie or episode links. */
@@ -425,7 +501,8 @@ public final class OrbitPlayerActivity extends Activity {
             PlaybackRequest.EpisodeMetadata episode, long initialPositionMs,
             ProviderAvailabilityCheck availabilityCheck) {
         return createDeferredProviderPlaybackIntent(context, profileId, provider, providerItemId,
-                media, episode, initialPositionMs, Collections.emptyList(), availabilityCheck);
+                media, episode, initialPositionMs, Collections.emptyList(),
+                Collections.emptyList(), availabilityCheck);
     }
 
     /** Opens Orbit Player with a bounded set of lazily resolved following episodes. */
@@ -434,15 +511,28 @@ public final class OrbitPlayerActivity extends Activity {
             PlaybackRequest.EpisodeMetadata episode, long initialPositionMs,
             List<PlaybackRequest.QueueItem> queue,
             ProviderAvailabilityCheck availabilityCheck) {
+        return createDeferredProviderPlaybackIntent(context, profileId, provider, providerItemId,
+                media, episode, initialPositionMs, queue, Collections.emptyList(),
+                availabilityCheck);
+    }
+
+    /** Opens the player with a separately bounded full episode list and capped Next queue. */
+    public static Intent createDeferredProviderPlaybackIntent(Context context, String profileId,
+            MediaProvider provider, String providerItemId, PlaybackRequest.MediaMetadata media,
+            PlaybackRequest.EpisodeMetadata episode, long initialPositionMs,
+            List<PlaybackRequest.QueueItem> queue,
+            List<PlaybackRequest.EpisodeCatalogueItem> episodeCatalogue,
+            ProviderAvailabilityCheck availabilityCheck) {
         if (context == null || provider == null || provider.descriptor() == null
                 || providerItemId == null || providerItemId.trim().isEmpty()
                 || media == null || availabilityCheck == null) {
             throw new IllegalArgumentException("A provider playback request is incomplete.");
         }
         DeferredProviderPlayback deferred = new DeferredProviderPlayback(profileId, provider,
-                providerItemId, media, episode, initialPositionMs, queue, availabilityCheck);
+                providerItemId, media, episode, initialPositionMs, queue, episodeCatalogue,
+                availabilityCheck);
         return createPendingPlaybackIntent(context, new PendingPlayback(null, deferred, null,
-                SystemClock.elapsedRealtime()));
+                null, SystemClock.elapsedRealtime()));
     }
 
     /** Opens Orbit Player immediately, then resolves a title trailer in the player. */
@@ -461,7 +551,7 @@ public final class OrbitPlayerActivity extends Activity {
                 provider.descriptor().id, provider, seed, loadedImdbId, expectedDecision,
                 media, availabilityCheck);
         return createPendingPlaybackIntent(context, new PendingPlayback(null, null, deferred,
-                SystemClock.elapsedRealtime()));
+                null, SystemClock.elapsedRealtime()));
     }
 
     /** Captures the phone shell's orientation so it can restore its window after player exit. */
@@ -520,12 +610,15 @@ public final class OrbitPlayerActivity extends Activity {
         final PlaybackRequest request;
         final DeferredProviderPlayback deferredProviderPlayback;
         final DeferredTrailerPlayback deferredTrailerPlayback;
+        final MediaProvider playbackProviderRegistration;
         final long createdAtMs;
         PendingPlayback(PlaybackRequest request, DeferredProviderPlayback deferredProviderPlayback,
-                DeferredTrailerPlayback deferredTrailerPlayback, long createdAtMs) {
+                DeferredTrailerPlayback deferredTrailerPlayback,
+                MediaProvider playbackProviderRegistration, long createdAtMs) {
             this.request = request;
             this.deferredProviderPlayback = deferredProviderPlayback;
             this.deferredTrailerPlayback = deferredTrailerPlayback;
+            this.playbackProviderRegistration = playbackProviderRegistration;
             this.createdAtMs = createdAtMs;
         }
         void close() {
@@ -687,10 +780,12 @@ public final class OrbitPlayerActivity extends Activity {
         final PlaybackRequest.EpisodeMetadata episode;
         final long initialPositionMs;
         final List<PlaybackRequest.QueueItem> queue;
+        final List<PlaybackRequest.EpisodeCatalogueItem> episodeCatalogue;
         final ProviderAvailabilityCheck availabilityCheck;
         DeferredProviderPlayback(String profileId, MediaProvider provider, String providerItemId,
                 PlaybackRequest.MediaMetadata media, PlaybackRequest.EpisodeMetadata episode,
                 long initialPositionMs, List<PlaybackRequest.QueueItem> queue,
+                List<PlaybackRequest.EpisodeCatalogueItem> episodeCatalogue,
                 ProviderAvailabilityCheck availabilityCheck) {
             this.profileId = profileId;
             this.provider = provider;
@@ -699,6 +794,8 @@ public final class OrbitPlayerActivity extends Activity {
             this.episode = episode == null ? PlaybackRequest.EpisodeMetadata.EMPTY : episode;
             this.initialPositionMs = Math.max(0L, initialPositionMs);
             this.queue = immutableDeferredQueue(queue, media);
+            this.episodeCatalogue = PlaybackRequest.boundedEpisodeCatalogue(
+                    episodeCatalogue, media, this.queue);
             this.availabilityCheck = availabilityCheck;
         }
     }
@@ -769,19 +866,25 @@ public final class OrbitPlayerActivity extends Activity {
         final String profileId;
         final MediaProvider provider;
         final String pluginId;
+        final boolean fromEpisodeCatalogue;
         final boolean completeCurrentOnSuccess;
         final boolean saveAtDuration;
+        final boolean playWhenReadyOnSuccess;
         boolean playbackStarted;
 
         QueuedEpisodeResolution(int generation, PlaybackRequest.QueueItem item, String profileId,
-                MediaProvider provider, boolean completeCurrentOnSuccess, boolean saveAtDuration) {
+                MediaProvider provider, boolean fromEpisodeCatalogue,
+                boolean completeCurrentOnSuccess, boolean saveAtDuration,
+                boolean playWhenReadyOnSuccess) {
             this.generation = generation;
             this.item = item;
             this.profileId = profileId;
             this.provider = provider;
             this.pluginId = provider.owningPluginId();
+            this.fromEpisodeCatalogue = fromEpisodeCatalogue;
             this.completeCurrentOnSuccess = completeCurrentOnSuccess;
             this.saveAtDuration = saveAtDuration;
+            this.playWhenReadyOnSuccess = playWhenReadyOnSuccess;
         }
     }
 
@@ -799,8 +902,11 @@ public final class OrbitPlayerActivity extends Activity {
         request = pending == null ? null : pending.request;
         deferredProviderPlayback = pending == null ? null : pending.deferredProviderPlayback;
         deferredTrailerPlayback = pending == null ? null : pending.deferredTrailerPlayback;
-        playbackProviderRegistration = deferredProviderPlayback == null
-                ? null : deferredProviderPlayback.provider;
+        playbackProviderRegistration = pending == null ? null
+                : pending.playbackProviderRegistration != null
+                        ? pending.playbackProviderRegistration
+                        : pending.deferredProviderPlayback == null
+                                ? null : pending.deferredProviderPlayback.provider;
         releaseUnreferencedSubtitleDocumentGrants();
         television = isTelevisionDevice();
         if (!television) {
@@ -904,6 +1010,10 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private void handleBackNavigation() {
+        if (episodeDrawerPanel != null) {
+            closeEpisodeDrawer();
+            return;
+        }
         finishPlayback(lastSourceFailed ? StopReason.FAILURE : StopReason.USER_EXIT);
     }
 
@@ -1287,7 +1397,8 @@ public final class OrbitPlayerActivity extends Activity {
             try {
                 firstRequest = PlaybackRequest.fromProviderLinkResult(pending.profileId,
                         "", pending.media, pending.episode, result,
-                        pending.provider.descriptor().name, pending.initialPositionMs, pending.queue);
+                        pending.provider.descriptor().name, pending.initialPositionMs,
+                        pending.queue).withEpisodeCatalogue(pending.episodeCatalogue);
             } catch (IllegalArgumentException noPlayableCandidateYet) {
                 return;
             }
@@ -1376,7 +1487,9 @@ public final class OrbitPlayerActivity extends Activity {
         int focusedSourcePosition = sourceIndexForId(request.sources, focusedSourceId);
         int focusedSourceOffset = focused == null ? 0 : focused.getTop();
         if (providerSourceHeading != null) {
-            providerSourceHeading.setText("VIDEO LINKS · " + request.sources.size() + " AVAILABLE");
+            providerSourceHeading.setText(television
+                    ? "LINKS · " + request.sources.size()
+                    : "VIDEO LINKS · " + request.sources.size() + " AVAILABLE");
         }
         providerSourceAdapter.notifyDataSetChanged();
         if (dialogSource != null && dialogSubtitleId.startsWith("external:")
@@ -1385,8 +1498,8 @@ public final class OrbitPlayerActivity extends Activity {
             dialogSubtitleId = "";
         }
         refreshProviderSubtitleRowsIfNeeded();
-        providerSelectionCaption.setText(sourceCaption(dialogSource)
-                + subtitleCaption(dialogSubtitleId));
+        providerSelectionCaption.setText(providerDialogSelectionCaption(dialogSource,
+                dialogSubtitleId));
         if (focusedSourcePosition >= 0) {
             providerSourceLayoutManager.scrollToPositionWithOffset(focusedSourcePosition,
                     focusedSourceOffset);
@@ -1434,7 +1547,7 @@ public final class OrbitPlayerActivity extends Activity {
                 && sameSubtitleMenuData(providerSubtitleRowsSnapshot, source.subtitles);
         if (unchanged) return;
         refillSubtitleRowsPreservingFocus(providerSubtitleRows, source, providerSelectionCaption);
-        providerSelectionCaption.setText(sourceCaption(source) + subtitleCaption(dialogSubtitleId));
+        providerSelectionCaption.setText(providerDialogSelectionCaption(source, dialogSubtitleId));
     }
 
     private static boolean sameSubtitleMenuData(List<PlaybackRequest.Subtitle> first,
@@ -1495,14 +1608,15 @@ public final class OrbitPlayerActivity extends Activity {
         LinearLayout titleBlock = new LinearLayout(this);
         titleBlock.setOrientation(LinearLayout.VERTICAL);
         titleBlock.setGravity(Gravity.CENTER_VERTICAL);
-        titleView = text(request.media.title, television ? 13 : 16, TEXT, true);
+        titleView = text(request.media.title, television ? 18 : 16, TEXT, true);
         // The vertical LinearLayout gives its text children the full lane width, so center the
         // rendered phone text directly while retaining the TV title's left alignment.
         titleView.setGravity(television ? Gravity.CENTER_VERTICAL : Gravity.CENTER);
         String initialEpisodeCaption = episodeCaption();
         episodeView = text(initialEpisodeCaption, television ? 7 : 11, MUTED, false);
         episodeView.setGravity(television ? Gravity.CENTER_VERTICAL : Gravity.CENTER);
-        episodeView.setVisibility(initialEpisodeCaption.isEmpty() ? View.GONE : View.VISIBLE);
+        episodeView.setVisibility(television || initialEpisodeCaption.isEmpty()
+                ? View.GONE : View.VISIBLE);
         titleBlock.addView(titleView);
         titleBlock.addView(episodeView, marginParams(-2, -2, 0, dp(3), 0, 0));
 
@@ -1541,6 +1655,12 @@ public final class OrbitPlayerActivity extends Activity {
             LinearLayout.LayoutParams nextParams = new LinearLayout.LayoutParams(dp(32), dp(32));
             nextParams.rightMargin = dp(10);
             navActions.addView(nextEpisodeButton, nextParams);
+            episodeCatalogueButton = createEpisodeCatalogueNavigationButton();
+            LinearLayout.LayoutParams catalogueParams =
+                    new LinearLayout.LayoutParams(dp(32), dp(32));
+            catalogueParams.rightMargin = dp(7);
+            navActions.addView(episodeCatalogueButton, catalogueParams);
+            updateEpisodeCatalogueButton();
         } else {
             FrameLayout replayButton = playerNavigationButton("Replay from beginning", v -> replay());
             Drawable replayIcon = getDrawable(R.drawable.orbit_player_replay);
@@ -1562,18 +1682,39 @@ public final class OrbitPlayerActivity extends Activity {
         updateNextEpisodeButton();
         topBar.addView(navActions, new LinearLayout.LayoutParams(-2, -2));
         if (television) {
-            LinearLayout brandBlock = new LinearLayout(this);
-            brandBlock.setOrientation(LinearLayout.HORIZONTAL);
-            brandBlock.setGravity(Gravity.CENTER_VERTICAL);
             ImageView brandMark = new ImageView(this);
             brandMark.setImageResource(R.drawable.auras_orbit_mark);
             brandMark.setContentDescription("Auras Orbit");
             brandMark.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            brandBlock.addView(brandMark, new LinearLayout.LayoutParams(dp(32), dp(32)));
-            LinearLayout.LayoutParams brandCopyParams = new LinearLayout.LayoutParams(0, -2, 1f);
-            brandCopyParams.leftMargin = dp(12);
-            brandBlock.addView(titleBlock, brandCopyParams);
-            topBar.addView(brandBlock, new LinearLayout.LayoutParams(0, -2, 1f));
+            LinearLayout.LayoutParams brandMarkParams =
+                    new LinearLayout.LayoutParams(dp(32), dp(32));
+            brandMarkParams.leftMargin = dp(8);
+            topBar.addView(brandMark, brandMarkParams);
+
+            titleView.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+            titleView.setMaxLines(2);
+            titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            titleView.setShadowLayer(dp(4), 0, dp(2), Color.BLACK);
+            episodeView.setVisibility(View.GONE);
+
+            FrameLayout titleSlot = new FrameLayout(this);
+            titleSlot.setClipChildren(false);
+            titleSlot.setClipToPadding(false);
+            mediaLogoView = new ImageView(this);
+            mediaLogoView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            mediaLogoView.setContentDescription("Media logo");
+            FrameLayout.LayoutParams logoParams = new FrameLayout.LayoutParams(
+                    -1, -1, Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+            titleSlot.addView(mediaLogoView, logoParams);
+            FrameLayout.LayoutParams fallbackParams = new FrameLayout.LayoutParams(
+                    -1, -2, Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+            titleSlot.addView(titleBlock, fallbackParams);
+
+            topBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+            int titleSlotWidth = Math.min(dp(220),
+                    Math.max(dp(180), getResources().getDisplayMetrics().widthPixels * 22 / 100));
+            topBar.addView(titleSlot,
+                    new LinearLayout.LayoutParams(titleSlotWidth, dp(44)));
         } else {
             topBar.addView(titleBlock, new LinearLayout.LayoutParams(0, -2, 1f));
         }
@@ -1603,44 +1744,105 @@ public final class OrbitPlayerActivity extends Activity {
         infoParams.bottomMargin = dp(100);
         root.addView(infoView, infoParams);
 
-        String metaLine = request.media.mediaType.toUpperCase(java.util.Locale.ROOT)
-                + (request.media.year.isEmpty() ? "" : "  ·  " + request.media.year);
-        String pauseCopy = television && !request.media.summary.isEmpty()
-                ? metaLine + "\n" + request.media.summary : metaLine;
-        pauseMetaView = text(pauseCopy, television ? 15 : 11, TEXT, television);
-        pauseMetaView.setMaxLines(television ? 3 : 1);
-        pauseMetaView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        pauseMetaView.setShadowLayer(dp(4), 0, dp(2), Color.BLACK);
-        FrameLayout.LayoutParams pauseMetaParams = new FrameLayout.LayoutParams(
-                Math.min(getResources().getDisplayMetrics().widthPixels - dp(48), dp(television ? 700 : 460)),
-                -2, Gravity.BOTTOM | Gravity.LEFT);
-        pauseMetaParams.leftMargin = dp(24);
-        pauseMetaParams.bottomMargin = dp(126);
-        root.addView(pauseMetaView, pauseMetaParams);
-        pauseMetaView.setVisibility(View.GONE);
+        if (television) {
+            televisionMetadataBlock = new LinearLayout(this);
+            televisionMetadataBlock.setOrientation(LinearLayout.VERTICAL);
+            televisionMetadataBlock.setGravity(Gravity.LEFT);
+            televisionMetadataBlock.setClipChildren(false);
+            televisionMetadataBlock.setClipToPadding(false);
 
-        centerControls = new LinearLayout(this);
-        centerControls.setGravity(Gravity.CENTER);
-        centerControls.setOrientation(LinearLayout.HORIZONTAL);
-        centerControls.setClipChildren(false);
-        centerControls.setClipToPadding(false);
-        centerControls.setTranslationX(dp(television ? 10.5f : 16f));
-        FrameLayout.LayoutParams centerParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
-        root.addView(centerControls, centerParams);
-        Button rewindButton = button("", v -> seekBy(-10_000L));
-        Button forwardButton = button("", v -> seekBy(10_000L));
-        int sideTransportSize = television ? 48 : 76;
-        styleTransportButton(rewindButton, sideTransportSize, false);
-        styleTransportButton(forwardButton, sideTransportSize, false);
-        setSkipTransportLabel(rewindButton, "↶", "Rewind 10 seconds");
-        setSkipTransportLabel(forwardButton, "↷", "Forward 10 seconds");
-        centerControls.addView(rewindButton, fixedTransportLayout(sideTransportSize, television ? 18 : 14));
-        playPauseButton = button("Ⅱ", v -> togglePlayPause());
-        int mainButtonSize = television ? 65 : 104;
-        styleTransportButton(playPauseButton, mainButtonSize, true);
+            View topRule = new View(this);
+            topRule.setBackgroundColor(TEAL);
+            televisionMetadataBlock.addView(topRule,
+                    new LinearLayout.LayoutParams(-1, dp(2)));
+
+            televisionFactsView = text("", 16, TEXT, true);
+            televisionFactsView.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+            televisionFactsView.setSingleLine(true);
+            televisionFactsView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            televisionFactsView.setShadowLayer(dp(4), 0, dp(2), Color.BLACK);
+            televisionFactsView.setPadding(0, dp(7), 0, dp(7));
+            televisionMetadataBlock.addView(televisionFactsView,
+                    new LinearLayout.LayoutParams(-1, -2));
+
+            View bottomRule = new View(this);
+            bottomRule.setBackgroundColor(TEAL);
+            televisionMetadataBlock.addView(bottomRule,
+                    new LinearLayout.LayoutParams(-1, dp(2)));
+
+            televisionSynopsisView = text("", 16, TEXT, false);
+            televisionSynopsisView.setGravity(Gravity.LEFT | Gravity.TOP);
+            televisionSynopsisView.setMaxLines(4);
+            televisionSynopsisView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            televisionSynopsisView.setShadowLayer(dp(4), 0, dp(2), Color.BLACK);
+            LinearLayout.LayoutParams synopsisParams =
+                    new LinearLayout.LayoutParams(-1, -2);
+            synopsisParams.topMargin = dp(8);
+            televisionMetadataBlock.addView(televisionSynopsisView, synopsisParams);
+
+            int metadataWidth = Math.min(dp(760),
+                    getResources().getDisplayMetrics().widthPixels * 62 / 100);
+            FrameLayout.LayoutParams metadataParams = new FrameLayout.LayoutParams(
+                    metadataWidth, -2, Gravity.BOTTOM | Gravity.LEFT);
+            metadataParams.leftMargin = dp(44);
+            metadataParams.bottomMargin = dp(152);
+            root.addView(televisionMetadataBlock, metadataParams);
+            televisionMetadataBlock.setVisibility(View.GONE);
+        } else {
+            String metaLine = request.media.mediaType.toUpperCase(Locale.ROOT)
+                    + (request.media.year.isEmpty() ? "" : "  ·  " + request.media.year);
+            pauseMetaView = text(metaLine, 11, TEXT, false);
+            pauseMetaView.setMaxLines(1);
+            pauseMetaView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            pauseMetaView.setShadowLayer(dp(4), 0, dp(2), Color.BLACK);
+            FrameLayout.LayoutParams pauseMetaParams = new FrameLayout.LayoutParams(
+                    Math.min(getResources().getDisplayMetrics().widthPixels - dp(48), dp(460)),
+                    -2, Gravity.BOTTOM | Gravity.LEFT);
+            pauseMetaParams.leftMargin = dp(24);
+            pauseMetaParams.bottomMargin = dp(126);
+            root.addView(pauseMetaView, pauseMetaParams);
+            pauseMetaView.setVisibility(View.GONE);
+        }
+
+        if (!television) {
+            centerControls = new LinearLayout(this);
+            centerControls.setGravity(Gravity.CENTER);
+            centerControls.setOrientation(LinearLayout.HORIZONTAL);
+            centerControls.setClipChildren(false);
+            centerControls.setClipToPadding(false);
+            centerControls.setTranslationX(dp(16f));
+            FrameLayout.LayoutParams centerParams = new FrameLayout.LayoutParams(
+                    -2, -2, Gravity.CENTER);
+            root.addView(centerControls, centerParams);
+            Button rewindButton = button("", v -> seekBy(-10_000L));
+            Button forwardButton = button("", v -> seekBy(10_000L));
+            int sideTransportSize = 76;
+            styleTransportButton(rewindButton, sideTransportSize, false);
+            styleTransportButton(forwardButton, sideTransportSize, false);
+            setSkipTransportLabel(rewindButton, "↶", "Rewind 10 seconds");
+            setSkipTransportLabel(forwardButton, "↷", "Forward 10 seconds");
+            centerControls.addView(rewindButton, fixedTransportLayout(sideTransportSize, 14));
+            playPauseButton = button("Ⅱ", v -> togglePlayPause());
+            styleTransportButton(playPauseButton, 104, true);
+            centerControls.addView(playPauseButton,
+                    new LinearLayout.LayoutParams(dp(104), dp(104)));
+            centerControls.addView(forwardButton, fixedTransportLayout(sideTransportSize, 14));
+        } else {
+            playPauseButton = button("Ⅱ", v -> togglePlayPause());
+            styleTransportButton(playPauseButton, 28, true);
+            playPauseButton.setTextSize(20);
+            playPauseButton.setTranslationX(dp(0));
+            playPauseButton.setTranslationY(-dp(1));
+            playPauseButton.setGravity(Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+            playPauseButton.setBackgroundColor(Color.TRANSPARENT);
+            playPauseButton.setTextColor(TEXT);
+            playPauseButton.setOnFocusChangeListener((view, focused) -> {
+                view.setBackgroundColor(Color.TRANSPARENT);
+                playPauseButton.setTextColor(focused ? TEAL : TEXT);
+            });
+            playPauseButton.setId(View.generateViewId());
+        }
         updatePlayPauseButton(false);
-        centerControls.addView(playPauseButton, new LinearLayout.LayoutParams(dp(mainButtonSize), dp(mainButtonSize)));
-        centerControls.addView(forwardButton, fixedTransportLayout(sideTransportSize, television ? 18 : 14));
 
         promptButton = button("", v -> activatePrompt());
         stylePlaybackPromptButton(promptButton);
@@ -1684,12 +1886,8 @@ public final class OrbitPlayerActivity extends Activity {
         }
         LinearLayout times = new LinearLayout(this);
         times.setGravity(Gravity.CENTER_VERTICAL);
-        currentTimeView = text("0:00", television ? 8 : 12, MUTED, false);
-        durationView = text("--:--", television ? 8 : 12, MUTED, false);
-        times.addView(currentTimeView);
-        View spacer = new View(this);
-        times.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
-        times.addView(durationView);
+        currentTimeView = text("0:00", television ? 9 : 12, MUTED, false);
+        durationView = text("--:--", television ? 9 : 12, MUTED, false);
         seekBar = new SeekBar(this);
         seekBar.setMax(10_000);
         seekBar.setProgressTintList(android.content.res.ColorStateList.valueOf(TEAL));
@@ -1721,8 +1919,50 @@ public final class OrbitPlayerActivity extends Activity {
                 scheduleControlsHide();
             }
         });
-        bottomBar.addView(times);
-        bottomBar.addView(seekBar, marginParams(-1, dp(40), 0, 0, 0, 0));
+        seekBar.setId(View.generateViewId());
+        if (television) {
+            LinearLayout timeline = new LinearLayout(this);
+            timeline.setOrientation(LinearLayout.VERTICAL);
+
+            LinearLayout timerRow = new LinearLayout(this);
+            timerRow.setOrientation(LinearLayout.HORIZONTAL);
+            timerRow.setGravity(Gravity.BOTTOM);
+            int playControlWidth = dp(28);
+            int playControlGap = dp(8);
+            timerRow.setPadding(playControlWidth + playControlGap, 0,
+                    seekBar.getPaddingRight(), 0);
+            timerRow.setTranslationY(dp(10));
+            currentTimeView.setGravity(Gravity.LEFT | Gravity.BOTTOM);
+            durationView.setGravity(Gravity.RIGHT | Gravity.BOTTOM);
+            timerRow.addView(currentTimeView,
+                    new LinearLayout.LayoutParams(dp(48), dp(16)));
+            timerRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+            timerRow.addView(durationView,
+                    new LinearLayout.LayoutParams(dp(48), dp(16)));
+            timeline.addView(timerRow, new LinearLayout.LayoutParams(-1, -2));
+
+            LinearLayout seekBarRow = new LinearLayout(this);
+            seekBarRow.setOrientation(LinearLayout.HORIZONTAL);
+            seekBarRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams playPauseParams = new LinearLayout.LayoutParams(
+                    playControlWidth, dp(40));
+            playPauseParams.rightMargin = playControlGap;
+            seekBarRow.addView(playPauseButton, playPauseParams);
+            LinearLayout.LayoutParams seekBarParams = new LinearLayout.LayoutParams(
+                    0, dp(40), 1f);
+            seekBarParams.leftMargin = -seekBar.getPaddingLeft();
+            seekBarRow.addView(seekBar, seekBarParams);
+            timeline.addView(seekBarRow, new LinearLayout.LayoutParams(-1, -2));
+            bottomBar.addView(timeline, new LinearLayout.LayoutParams(-1, -2));
+        } else {
+            times.addView(currentTimeView);
+            View spacer = new View(this);
+            times.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+            times.addView(durationView);
+            bottomBar.addView(times);
+            bottomBar.addView(seekBar, marginParams(-1, dp(40), 0, 0, 0, 0));
+        }
+        Button televisionSourcesButton = null;
         if (television) {
             bottomActions = new LinearLayout(this);
             bottomActions.setOrientation(LinearLayout.HORIZONTAL);
@@ -1731,6 +1971,7 @@ public final class OrbitPlayerActivity extends Activity {
             LinearLayout episodeBlock = new LinearLayout(this);
             episodeBlock.setOrientation(LinearLayout.VERTICAL);
             bottomEpisodeView = text(episodeCaption(), 9, TEXT, true);
+            bottomEpisodeView.setVisibility(View.GONE);
             bottomSourceView = text(sourceCaption(currentSource), 9, MUTED, false);
             episodeBlock.addView(bottomEpisodeView);
             episodeBlock.addView(bottomSourceView, marginParams(-2, -2, 0, dp(2), 0, 0));
@@ -1738,15 +1979,34 @@ public final class OrbitPlayerActivity extends Activity {
             LinearLayout centeredActions = new LinearLayout(this);
             centeredActions.setOrientation(LinearLayout.HORIZONTAL);
             centeredActions.setGravity(Gravity.CENTER_VERTICAL);
-            centeredActions.addView(createSourcesButton(), playerActionLayoutParams(3));
+            televisionSourcesButton = createSourcesButton();
+            televisionSourcesButton.setId(View.generateViewId());
+            centeredActions.addView(televisionSourcesButton, playerActionLayoutParams(3));
             centeredActions.addView(createCaptionsButton(), playerActionLayoutParams(3));
             centeredActions.addView(createTracksButton(), playerActionLayoutParams(3));
-            Button options = button("Options", v -> openPlaybackSettingsDialog());
-            stylePlayerActionButton(options);
-            centeredActions.addView(options, playerActionLayoutParams(3));
+            televisionSpeedButton = button("Speed " + currentPlaybackSpeedLabel(),
+                    v -> cycleTelevisionPlaybackSpeed());
+            stylePlayerActionButton(televisionSpeedButton);
+            updateTelevisionSpeedButton();
+            centeredActions.addView(televisionSpeedButton, playerActionLayoutParams(2));
+            televisionFitButton = button(screenFitLabel(), v -> cycleTelevisionScreenFit());
+            stylePlayerActionButton(televisionFitButton);
+            updateTelevisionFitButton();
+            centeredActions.addView(televisionFitButton, playerActionLayoutParams(2));
+            televisionSubtitleDelayButton = button(televisionSubtitleDelayLabel(),
+                    v -> openTelevisionSubtitleDelayDialog());
+            stylePlayerActionButton(televisionSubtitleDelayButton);
+            updateTelevisionSubtitleDelayButton();
+            centeredActions.addView(televisionSubtitleDelayButton, playerActionLayoutParams(2));
             bottomActions.addView(centeredActions, new LinearLayout.LayoutParams(-2, -2));
             bottomActions.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
             bottomBar.addView(bottomActions, new LinearLayout.LayoutParams(-1, -2));
+
+            playPauseButton.setNextFocusRightId(seekBar.getId());
+            playPauseButton.setNextFocusDownId(televisionSourcesButton.getId());
+            seekBar.setNextFocusUpId(playPauseButton.getId());
+            seekBar.setNextFocusDownId(televisionSourcesButton.getId());
+            televisionSourcesButton.setNextFocusUpId(seekBar.getId());
         }
 
         root.setFocusableInTouchMode(true);
@@ -1826,11 +2086,12 @@ public final class OrbitPlayerActivity extends Activity {
                     updateTimeAndPrompts();
                     scheduleTimelineRefresh();
                 } else if (playbackState == Player.STATE_ENDED) {
-                    onCurrentItemEnded();
+                    handlePlayerEndedStateChanged();
                 }
             }
             @Override public void onIsPlayingChanged(boolean isPlaying) {
                 updatePlayPauseButton(isPlaying);
+                updateTelevisionMetadataVisibility();
                 updatePictureInPictureParams();
                 if (isPlaying) {
                     hideStatus();
@@ -2089,6 +2350,7 @@ public final class OrbitPlayerActivity extends Activity {
             pendingNativeAudioTrackIndex = -1;
             nativeAudioTrackSelected = false;
             resetAudioSelectionOverrides();
+            resetVideoSelectionOverrides();
             selectedSubtitleId = "";
             subtitlesEnabled = false;
             automaticSubtitleSelectionApplied = false;
@@ -2276,8 +2538,19 @@ public final class OrbitPlayerActivity extends Activity {
         onCurrentItemEnded(false);
     }
 
+    /** Ignore a delayed end notification if the player has already moved to another item. */
+    private void handlePlayerEndedStateChanged() {
+        if (player == null || player.getPlaybackState() != Player.STATE_ENDED) return;
+        onCurrentItemEnded();
+    }
+
     private void onCurrentItemEnded(boolean selectedNextPrompt) {
         if (itemEndHandled) return;
+        // The player can deliver a delayed STATE_ENDED event from the previous
+        // media item while the next queued episode is being prepared. Do not let
+        // that stale event consume another queue entry before playback starts.
+        // An explicit Next prompt remains valid even before the new item starts.
+        if (!selectedNextPrompt && !startedForCurrentItem) return;
         if (queuedEpisodeResolution != null) {
             if (!selectedNextPrompt) {
                 if (queuedEpisodeResolution.playbackStarted) {
@@ -2301,10 +2574,25 @@ public final class OrbitPlayerActivity extends Activity {
 
     /** Resolves only the next queued descriptor, leaving the current item untouched on failure. */
     private void beginQueuedEpisodeAdvance(boolean completeCurrentOnSuccess, boolean saveAtDuration) {
-        if (itemEndHandled || queuedEpisodeResolution != null || request == null
-                || request.queue.isEmpty()) return;
-        PlaybackRequest.QueueItem next = request.queue.get(0);
+        if (request == null || request.queue.isEmpty()) return;
+        beginEpisodeAdvance(request.queue.get(0), completeCurrentOnSuccess, saveAtDuration,
+                false, activityResumed);
+    }
+
+    private void beginEpisodeAdvance(PlaybackRequest.QueueItem next,
+            boolean completeCurrentOnSuccess, boolean saveAtDuration,
+            boolean fromEpisodeCatalogue, boolean playWhenReadyOnSuccess) {
+        if (itemEndHandled || queuedEpisodeResolution != null || request == null || next == null) return;
+        if (fromEpisodeCatalogue) {
+            if (!request.containsEpisodeCatalogueItem(next)) return;
+        } else if (request.queue.isEmpty()
+                || !request.queue.get(0).id.equals(next.id)) return;
         if (!next.isLazy()) {
+            if (fromEpisodeCatalogue) {
+                restorePlayerAfterEpisodeSelectionFailure(playWhenReadyOnSuccess);
+                showNextEpisodeUnavailable(next);
+                return;
+            }
             PlaybackRequest nextRequest;
             try {
                 nextRequest = request.startNext(next);
@@ -2312,7 +2600,8 @@ public final class OrbitPlayerActivity extends Activity {
                 showNextEpisodeUnavailable(next);
                 return;
             }
-            commitQueuedEpisodeAdvance(next, nextRequest, completeCurrentOnSuccess, saveAtDuration);
+            commitQueuedEpisodeAdvance(next, nextRequest, completeCurrentOnSuccess,
+                    saveAtDuration, fromEpisodeCatalogue ? playWhenReadyOnSuccess : activityResumed);
             return;
         }
 
@@ -2322,6 +2611,8 @@ public final class OrbitPlayerActivity extends Activity {
         providerOperationCoordinator = application == null
                 ? null : application.getProviderOperationCoordinator();
         if (provider == null || providerOperationCoordinator == null) {
+            restorePlayerAfterEpisodeSelectionFailure(fromEpisodeCatalogue
+                    && playWhenReadyOnSuccess);
             showNextEpisodeUnavailable(next);
             return;
         }
@@ -2329,7 +2620,8 @@ public final class OrbitPlayerActivity extends Activity {
         final int generation = ++queuedEpisodeResolutionGeneration;
         queuedEpisodeNaturalEndPending = false;
         QueuedEpisodeResolution resolution = new QueuedEpisodeResolution(generation, next,
-                request.profileId, provider, completeCurrentOnSuccess, saveAtDuration);
+                request.profileId, provider, fromEpisodeCatalogue,
+                completeCurrentOnSuccess, saveAtDuration, playWhenReadyOnSuccess);
         queuedEpisodeResolution = resolution;
         updateNextEpisodeButton();
         if (promptButton != null) promptButton.setEnabled(false);
@@ -2345,6 +2637,8 @@ public final class OrbitPlayerActivity extends Activity {
             queuedEpisodeResolution = null;
             updateNextEpisodeButton();
             if (promptButton != null) promptButton.setEnabled(true);
+            restorePlayerAfterEpisodeSelectionFailure(fromEpisodeCatalogue
+                    && playWhenReadyOnSuccess);
             showNextEpisodeUnavailable(next);
         }
     }
@@ -2410,6 +2704,8 @@ public final class OrbitPlayerActivity extends Activity {
         if (resolution.playbackStarted) {
             if (!TextUtils.equals(request.media.stableId, resolution.item.media.stableId)
                     || !TextUtils.equals(request.episode.id, resolution.item.episode.id)) return false;
+        } else if (resolution.fromEpisodeCatalogue) {
+            if (!request.containsEpisodeCatalogueItem(resolution.item)) return false;
         } else if (request.queue.isEmpty()
                 || !TextUtils.equals(request.queue.get(0).id, resolution.item.id)) return false;
         return currentProviderForQueuedEpisode(resolution.item, resolution.profileId) != null;
@@ -2420,12 +2716,10 @@ public final class OrbitPlayerActivity extends Activity {
         if (resolution == null || request == null || result == null) {
             throw new IllegalArgumentException("Queued provider links are required.");
         }
-        List<PlaybackRequest.QueueItem> remaining = new ArrayList<>(
-                request.queue.subList(1, request.queue.size()));
         String providerName = resolution.provider.descriptor().name;
-        PlaybackRequest next = PlaybackRequest.fromProviderLinkResult(request.profileId,
-                request.observerKey, resolution.item.media, resolution.item.episode,
-                result, providerName, 0L, remaining);
+        PlaybackRequest next = resolution.fromEpisodeCatalogue
+                ? request.startCatalogueEpisode(resolution.item, result, providerName, null)
+                : request.startNext(resolution.item, result, providerName, null);
         applySavedProviderSourcePreference(next, result, resolution.provider, null, false);
         next.activateProviderHooks(providerOperationCoordinator);
         return next;
@@ -2440,6 +2734,8 @@ public final class OrbitPlayerActivity extends Activity {
         if (!isQueuedEpisodeResolutionCurrent(resolution)) {
             finishQueuedEpisodeResolution(resolution);
             queuedEpisodeNaturalEndPending = false;
+            restorePlayerAfterEpisodeSelectionFailure(
+                    resolution.fromEpisodeCatalogue && resolution.playWhenReadyOnSuccess);
             showStatus("The active profile or provider changed. Choose another title to continue.");
             return;
         }
@@ -2453,7 +2749,8 @@ public final class OrbitPlayerActivity extends Activity {
                 }
                 if (nextRequest != null) {
                     commitQueuedEpisodeAdvance(resolution.item, nextRequest,
-                            resolution.completeCurrentOnSuccess, resolution.saveAtDuration);
+                            resolution.completeCurrentOnSuccess, resolution.saveAtDuration,
+                            resolution.playWhenReadyOnSuccess);
                     resolution.playbackStarted = true;
                 }
             } else if (!queuedEpisodeNaturalEndPending) {
@@ -2472,6 +2769,8 @@ public final class OrbitPlayerActivity extends Activity {
             if (player != null && player.getPlaybackState() == Player.STATE_ENDED) {
                 recordCurrentEpisodeCompletion();
             }
+            restorePlayerAfterEpisodeSelectionFailure(
+                    resolution.fromEpisodeCatalogue && resolution.playWhenReadyOnSuccess);
             showNextEpisodeUnavailable(resolution.item);
         } else {
             hideStatus();
@@ -2536,7 +2835,8 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private void commitQueuedEpisodeAdvance(PlaybackRequest.QueueItem item,
-            PlaybackRequest nextRequest, boolean completeCurrentOnSuccess, boolean saveAtDuration) {
+            PlaybackRequest nextRequest, boolean completeCurrentOnSuccess, boolean saveAtDuration,
+            boolean playWhenReady) {
         if (itemEndHandled || request == null || item == null || nextRequest == null) return;
         if (!currentEpisodeCompletionRecorded) {
             boolean complete = completeCurrentOnSuccess;
@@ -2573,6 +2873,7 @@ public final class OrbitPlayerActivity extends Activity {
         pendingNativeAudioTrackIndex = -1;
         nativeAudioTrackSelected = false;
         resetAudioSelectionOverrides();
+        resetVideoSelectionOverrides();
         torrentSessionReleased = false;
         currentSource = request.getDefaultSource();
         updateTitleAndEpisode();
@@ -2592,7 +2893,7 @@ public final class OrbitPlayerActivity extends Activity {
         observerReadyForCurrentItem = false;
         startedForCurrentItem = false;
         setControlsVisible(true);
-        loadSource(currentSource, 0L, activityResumed);
+        loadSource(currentSource, 0L, playWhenReady && activityResumed);
         requestDiscoveredSkipSegments();
     }
 
@@ -2626,9 +2927,14 @@ public final class OrbitPlayerActivity extends Activity {
         LinearLayout headingBlock = new LinearLayout(this);
         headingBlock.setOrientation(LinearLayout.VERTICAL);
         headingBlock.setGravity(Gravity.CENTER_VERTICAL);
-        headingBlock.addView(text("PLAYBACK OPTIONS", 10, TEAL, true));
-        headingBlock.addView(text("Sources & subtitles", television ? 20 : 17, TEXT, true));
-        headingBlock.addView(text("Subtitle availability can vary by selected link.", 11, MUTED, false));
+        if (television) {
+            headingBlock.addView(text("Sources", 20, TEXT, true));
+        } else {
+            headingBlock.addView(text("PLAYBACK OPTIONS", 10, TEAL, true));
+            headingBlock.addView(text("Sources & subtitles", 17, TEXT, true));
+            headingBlock.addView(text("Subtitle availability can vary by selected link.",
+                    11, MUTED, false));
+        }
         header.addView(headingBlock, new LinearLayout.LayoutParams(0, -2, 1f));
         header.addView(button("×", v -> dialog.dismiss()), new LinearLayout.LayoutParams(dp(44), dp(44)));
         panel.addView(header);
@@ -2645,10 +2951,13 @@ public final class OrbitPlayerActivity extends Activity {
         subtitlePane.setOrientation(LinearLayout.VERTICAL);
         sourcePane.setPadding(dp(8), dp(4), dp(10), dp(4));
         subtitlePane.setPadding(dp(10), dp(4), dp(8), dp(4));
-        providerSourceHeading = text("VIDEO LINKS · " + request.sources.size() + " AVAILABLE",
+        providerSourceHeading = text(television
+                        ? "LINKS · " + request.sources.size()
+                        : "VIDEO LINKS · " + request.sources.size() + " AVAILABLE",
                 13, TEAL, true);
         sourcePane.addView(providerSourceHeading);
-        subtitlePane.addView(text("SUBTITLES · THIS LINK", 13, TEAL, true));
+        subtitlePane.addView(text(television ? "SUBTITLES" : "SUBTITLES · THIS LINK",
+                13, TEAL, true));
         RecyclerView sourceRows = new RecyclerView(this);
         sourceRows.setLayoutManager(new LinearLayoutManager(this, RecyclerView.VERTICAL, false));
         sourceRows.setItemAnimator(null);
@@ -2671,8 +2980,13 @@ public final class OrbitPlayerActivity extends Activity {
         panes.addView(subtitlePane, new LinearLayout.LayoutParams(0, -1, 1f));
         panel.addView(panes, new LinearLayout.LayoutParams(-1, 0, 1f));
 
-        TextView selectionCaption = text(sourceCaption(currentSource) + subtitleCaption(dialogSubtitleId),
+        TextView selectionCaption = text(providerDialogSelectionCaption(currentSource,
+                        dialogSubtitleId),
                 12, MUTED, false);
+        if (television) {
+            selectionCaption.setSingleLine(true);
+            selectionCaption.setEllipsize(TextUtils.TruncateAt.END);
+        }
         providerSelectionCaption = selectionCaption;
         LinearLayout footer = new LinearLayout(this);
         footer.setGravity(Gravity.CENTER_VERTICAL);
@@ -2707,6 +3021,10 @@ public final class OrbitPlayerActivity extends Activity {
                     + subtitleCaption(subtitlesEnabled ? selectedSubtitleId : ""));
             if (bottomSourceView != null) bottomSourceView.setText(sourceCaption(chosenSource));
         });
+        if (television) {
+            providerDialogApplyButtonId = View.generateViewId();
+            apply.setId(providerDialogApplyButtonId);
+        }
         footer.addView(apply, marginLayout(6, 0));
         panel.addView(footer);
 
@@ -2723,6 +3041,7 @@ public final class OrbitPlayerActivity extends Activity {
                 providerSubtitleRows = null;
                 providerSelectionCaption = null;
                 providerSourceHeading = null;
+                providerDialogApplyButtonId = View.NO_ID;
                 rememberProviderSubtitleRows(null);
             }
             scheduleControlsHide();
@@ -2772,8 +3091,9 @@ public final class OrbitPlayerActivity extends Activity {
             row.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
             row.setLayoutParams(new RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(66)));
-            row.setSingleLine(false);
-            row.setMaxLines(3);
+            row.setSingleLine(true);
+            row.setMaxLines(1);
+            row.setEllipsize(TextUtils.TruncateAt.MIDDLE);
             row.setAllCaps(false);
             return new ProviderSourceViewHolder(row);
         }
@@ -2783,6 +3103,7 @@ public final class OrbitPlayerActivity extends Activity {
             PlaybackRequest.Source source = request.sources.get(position);
             Button row = holder.row;
             row.setText(providerSourceRowText(source));
+            row.setContentDescription(providerSourceRowAccessibilityLabel(source));
             row.setTag(providerSourceRowFocusTag(source.id));
             row.setBackground(roundRect(source == dialogSource ? 0x55242E33 : SURFACE, dp(5)));
             row.setOnClickListener(view -> {
@@ -2808,21 +3129,17 @@ public final class OrbitPlayerActivity extends Activity {
 
     private CharSequence providerSourceRowText(PlaybackRequest.Source source) {
         ProviderLinkLabelFormatter.DisplayParts metadata = source.providerLinkDisplayParts();
-        String selection = (source == dialogSource ? "●  " : "○  ")
+        return (source == dialogSource ? "●  " : "○  ")
                 + (metadata == null ? safeLabel(source.label) : metadata.mainLabel)
                 + (source == currentSource ? "   · Playing" : "   · Ready");
-        String details = metadata == null ? "" : metadata.secondaryLabel();
-        if (details.isEmpty()) return selection;
-        String value = selection + "\n" + details;
-        SpannableString styled = new SpannableString(value);
-        int mainLength = selection.length();
-        styled.setSpan(new StyleSpan(Typeface.BOLD), 0, mainLength,
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        styled.setSpan(new RelativeSizeSpan(0.76f), mainLength + 1, value.length(),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        styled.setSpan(new ForegroundColorSpan(MUTED), mainLength + 1, value.length(),
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        return styled;
+    }
+
+    private String providerSourceRowAccessibilityLabel(PlaybackRequest.Source source) {
+        ProviderLinkLabelFormatter.DisplayParts metadata = source.providerLinkDisplayParts();
+        String label = metadata == null ? safeLabel(source.label) : metadata.mainLabel;
+        String selection = source == dialogSource ? "Selected source: " : "Source: ";
+        String state = source == currentSource ? "Currently playing." : "Ready to play.";
+        return selection + label + ". " + state;
     }
 
     private void rememberManualProviderSourceSelection(PlaybackRequest.Source source) {
@@ -2852,91 +3169,126 @@ public final class OrbitPlayerActivity extends Activity {
         providerSourceAdapter.notifyDataSetChanged();
         refillSubtitleRowsPreservingFocus(providerSubtitleRows, dialogSource,
                 providerSelectionCaption);
-        providerSelectionCaption.setText(sourceCaption(dialogSource)
-                + subtitleCaption(dialogSubtitleId));
+        providerSelectionCaption.setText(providerDialogSelectionCaption(dialogSource,
+                dialogSubtitleId));
     }
 
     private void fillSubtitleRows(LinearLayout rows, PlaybackRequest.Source source, TextView caption) {
         rows.removeAllViews();
         Button searchOnline = button("⌕  Search online", v -> openOnlineSubtitleSearch(source));
+        linkSubtitleRowToApply(searchOnline);
         searchOnline.setTag("subtitle-action:search");
         searchOnline.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
         rows.addView(searchOnline, new LinearLayout.LayoutParams(-1, dp(48)));
-        Button loadLocal = button("▣  Load subtitle file", v -> openSubtitleDocumentPicker());
+        Button loadLocal = button(television ? "▣  Load file" : "▣  Load subtitle file",
+                v -> openSubtitleDocumentPicker());
+        linkSubtitleRowToApply(loadLocal);
         loadLocal.setTag("subtitle-action:file");
         loadLocal.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
         rows.addView(loadLocal, new LinearLayout.LayoutParams(-1, dp(48)));
         Button off = button((dialogSubtitleId.isEmpty() ? "●  " : "○  ") + "Off", v -> {
             dialogSubtitleId = "";
             refillSubtitleRowsPreservingFocus(rows, source, caption, "subtitle-off");
-            caption.setText(sourceCaption(dialogSource) + subtitleCaption(dialogSubtitleId));
+            caption.setText(providerDialogSelectionCaption(dialogSource, dialogSubtitleId));
         });
+        linkSubtitleRowToApply(off);
         off.setTag("subtitle-off");
         off.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
         rows.addView(off, new LinearLayout.LayoutParams(-1, dp(48)));
 
         boolean hasOptions = false;
-        if (!source.subtitles.isEmpty()) {
+        List<TrackChoice> visibleEmbedded = visibleEmbeddedSubtitleChoices(source);
+        List<String> distinctSubtitleNames = subtitleDisplayNames(source, visibleEmbedded);
+
+        if (!television && !source.subtitles.isEmpty()) {
             rows.addView(text("REPORTED DURING LINK LOADING", 10, TEAL, true),
                     marginParams(-1, -2, 2, dp(8), 0, dp(2)));
         }
-        for (PlaybackRequest.Subtitle subtitle : source.subtitles) {
+        for (int i = 0; i < source.subtitles.size(); i++) {
+            PlaybackRequest.Subtitle subtitle = source.subtitles.get(i);
             hasOptions = true;
             String id = "external:" + subtitle.id;
             String choiceTag = "subtitle-choice:" + id;
-            String detail = SubtitleFormat.UNKNOWN_MIME_TYPE.equals(subtitle.mimeType)
-                    ? "Pending content detection"
-                    : "Format hint · " + subtitle.mimeType;
-            if (!subtitle.language.isEmpty()) detail += " · " + subtitle.language;
-            Button option = button((id.equals(dialogSubtitleId) ? "●  " : "○  ") + safeLabel(subtitle.label)
-                    + "   · " + detail, v -> {
+            String displayName = distinctSubtitleNames.get(i);
+            Button option = button((id.equals(dialogSubtitleId) ? "●  " : "○  ") + displayName, v -> {
                 dialogSubtitleId = id;
                 refillSubtitleRowsPreservingFocus(rows, source, caption, choiceTag);
-                caption.setText(sourceCaption(dialogSource) + subtitleCaption(dialogSubtitleId));
+                caption.setText(providerDialogSelectionCaption(dialogSource, dialogSubtitleId));
             });
+            linkSubtitleRowToApply(option);
             option.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
             option.setTag(choiceTag);
             rows.addView(option, new LinearLayout.LayoutParams(-1, dp(48)));
         }
-        if (source == currentSource && player != null) {
-            List<TrackChoice> embedded = getTrackChoices(C.TRACK_TYPE_TEXT);
-            boolean hasEmbedded = false;
-            for (TrackChoice track : embedded) {
-                if (!track.choiceId.startsWith("external:")
-                        || !hasSubtitleId(source, track.choiceId.substring("external:".length()))) {
-                    hasEmbedded = true;
-                    break;
-                }
-            }
-            if (hasEmbedded) rows.addView(text("EMBEDDED IN SELECTED VIDEO", 10, TEAL, true),
+        if (!visibleEmbedded.isEmpty()) {
+            if (!television) rows.addView(text("EMBEDDED IN SELECTED VIDEO", 10, TEAL, true),
                     marginParams(-1, -2, 2, dp(8), 0, dp(2)));
-            for (TrackChoice track : embedded) {
+            for (int i = 0; i < visibleEmbedded.size(); i++) {
+                TrackChoice track = visibleEmbedded.get(i);
                 String id = track.choiceId;
                 String choiceTag = "subtitle-choice:" + id;
-                if (id.startsWith("external:") && hasSubtitleId(source, id.substring("external:".length()))) continue;
                 hasOptions = true;
-                Button option = button((id.equals(dialogSubtitleId) ? "●  " : "○  ") + track.name
-                        + (track.detail.isEmpty() ? "" : "   · " + track.detail), v -> {
+                String displayName = distinctSubtitleNames.get(source.subtitles.size() + i);
+                Button option = button((id.equals(dialogSubtitleId) ? "●  " : "○  ") + displayName, v -> {
                     dialogSubtitleId = id;
                     refillSubtitleRowsPreservingFocus(rows, source, caption, choiceTag);
-                    caption.setText(sourceCaption(dialogSource) + subtitleCaption(dialogSubtitleId));
+                    caption.setText(providerDialogSelectionCaption(dialogSource, dialogSubtitleId));
                 });
+                linkSubtitleRowToApply(option);
                 option.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
                 option.setTag(choiceTag);
                 rows.addView(option, new LinearLayout.LayoutParams(-1, dp(48)));
             }
         }
         if (source.unsupportedSubtitleCount > 0) {
-            rows.addView(text("Skipped " + source.unsupportedSubtitleCount
+            String skippedSubtitleText = television
+                    ? source.unsupportedSubtitleCount + " unsupported subtitle(s) skipped."
+                    : "Skipped " + source.unsupportedSubtitleCount
                             + " provider subtitle candidate(s): invalid or unsafe URL/headers, "
-                            + "or beyond the 30-track limit.", 11, MUTED, false),
+                            + "or beyond the 30-track limit.";
+            rows.addView(text(skippedSubtitleText, 11, MUTED, false),
                     marginParams(-1, -2, 2, dp(8), 0, dp(4)));
         }
         if (!hasOptions) {
-            rows.addView(text("No other subtitles are available for this link.", 12, MUTED, false),
+            rows.addView(text(television ? "No other subtitles for this link."
+                    : "No other subtitles are available for this link.", 12, MUTED, false),
                     marginParams(-1, -2, 0, dp(8), 0, 0));
         }
         if (rows == providerSubtitleRows) rememberProviderSubtitleRows(source);
+    }
+
+    private String providerDialogSelectionCaption(PlaybackRequest.Source source, String subtitleId) {
+        String sourceLabel = television ? safeLabel(source.label) : sourceCaption(source);
+        return sourceLabel + subtitleCaption(subtitleId);
+    }
+
+    private List<TrackChoice> visibleEmbeddedSubtitleChoices(PlaybackRequest.Source source) {
+        if (source != currentSource || player == null) return Collections.emptyList();
+        ArrayList<TrackChoice> visible = new ArrayList<>();
+        for (TrackChoice track : getTrackChoices(C.TRACK_TYPE_TEXT)) {
+            if (track.choiceId.startsWith("external:")
+                    && hasSubtitleId(source, track.choiceId.substring("external:".length()))) continue;
+            visible.add(track);
+        }
+        return visible;
+    }
+
+    private List<String> subtitleDisplayNames(PlaybackRequest.Source source,
+            List<TrackChoice> embedded) {
+        ArrayList<String> names = new ArrayList<>();
+        for (int i = 0; i < source.subtitles.size(); i++) {
+            PlaybackRequest.Subtitle subtitle = source.subtitles.get(i);
+            names.add(SubtitleDisplayNameFormatter.format(subtitle.language, subtitle.label,
+                    (subtitle.selectionFlags & C.SELECTION_FLAG_FORCED) != 0, false, i + 1));
+        }
+        for (TrackChoice track : embedded) names.add(track.name);
+        return SubtitleDisplayNameFormatter.disambiguate(names);
+    }
+
+    private void linkSubtitleRowToApply(Button row) {
+        if (television && providerDialogApplyButtonId != View.NO_ID) {
+            row.setNextFocusRightId(providerDialogApplyButtonId);
+        }
     }
 
     private void refillSubtitleRowsPreservingFocus(LinearLayout rows,
@@ -3321,7 +3673,8 @@ public final class OrbitPlayerActivity extends Activity {
             refillSubtitleRowsPreservingFocus(providerSubtitleRows, source,
                     providerSelectionCaption);
             if (providerSelectionCaption != null) {
-                providerSelectionCaption.setText(sourceCaption(source) + subtitleCaption(dialogSubtitleId));
+                providerSelectionCaption.setText(providerDialogSelectionCaption(source,
+                        dialogSubtitleId));
             }
         }
     }
@@ -3402,9 +3755,40 @@ public final class OrbitPlayerActivity extends Activity {
                 .build());
     }
 
+    private void resetVideoSelectionOverrides() {
+        pendingVideoTrackSelection = false;
+        pendingVideoTrackGroupId = "";
+        pendingVideoTrackIndex = -1;
+        if (player == null) return;
+        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                .build());
+    }
+
     /** Applies a selected external file as the sole audio track while retaining the video source. */
     private void applyPendingAudioTrackSelection(boolean ready) {
         if (player == null) return;
+        if (pendingVideoTrackSelection && !pendingVideoTrackGroupId.isEmpty()
+                && (ready || player.getPlaybackState() == Player.STATE_READY)) {
+            for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
+                if (group.getType() != C.TRACK_TYPE_VIDEO
+                        || !pendingVideoTrackGroupId.equals(group.getMediaTrackGroup().id)
+                        || pendingVideoTrackIndex < 0
+                        || pendingVideoTrackIndex >= group.length
+                        || !group.isTrackSupported(pendingVideoTrackIndex)) continue;
+                TrackSelectionParameters.Builder builder = player.getTrackSelectionParameters().buildUpon()
+                        .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                        .addOverride(new TrackSelectionOverride(group.getMediaTrackGroup(),
+                                Collections.singletonList(pendingVideoTrackIndex)));
+                player.setTrackSelectionParameters(builder.build());
+                pendingVideoTrackSelection = false;
+                pendingVideoTrackGroupId = "";
+                pendingVideoTrackIndex = -1;
+                break;
+            }
+        }
         if (pendingExternalAudioTrackSelection) {
             Tracks.Group external = null;
             for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
@@ -3464,114 +3848,263 @@ public final class OrbitPlayerActivity extends Activity {
 
     private void openAudioTracksDialog() {
         main.removeCallbacks(hideControlsTask);
+        if (player == null || currentSource == null) return;
+        List<TrackChoice> video = getTrackChoices(C.TRACK_TYPE_VIDEO);
         List<TrackChoice> audio = getTrackChoices(C.TRACK_TYPE_AUDIO);
         ArrayList<PlaybackRequest.AudioTrack> externalAudio = new ArrayList<>();
-        if (currentSource != null) {
-            for (PlaybackRequest.AudioTrack track : currentSource.audioTracks) {
-                if (isUnsafeCleartextMediaUri(track.uri, track.headers)) continue;
-                externalAudio.add(track);
-            }
+        for (PlaybackRequest.AudioTrack track : currentSource.audioTracks) {
+            if (isUnsafeCleartextMediaUri(track.uri, track.headers)) continue;
+            externalAudio.add(track);
         }
-        ArrayList<String> options = new ArrayList<>();
-        ArrayList<TrackChoice> choices = new ArrayList<>();
-        options.add("Automatic");
-        for (TrackChoice choice : audio) {
-            choices.add(choice);
-            options.add(choice.name + (choice.detail.isEmpty() ? "" : " · " + choice.detail));
-        }
-        int selected = 0;
+
+        int selectedVideo = selectedTrackOverrideIndex(C.TRACK_TYPE_VIDEO, video);
+        int selectedAudio = 0;
         if (!selectedExternalAudioTrackId.isEmpty()) {
             for (int i = 0; i < externalAudio.size(); i++) {
                 if (selectedExternalAudioTrackId.equals(externalAudio.get(i).id)) {
-                    selected = choices.size() + i + 1;
+                    selectedAudio = audio.size() + i + 1;
                     break;
                 }
             }
         } else {
-            for (int i = 0; i < choices.size(); i++) if (choices.get(i).selected) selected = i + 1;
+            for (int i = 0; i < audio.size(); i++) if (audio.get(i).selected) selectedAudio = i + 1;
+        }
+
+        final int[] pendingVideo = {selectedVideo};
+        final int[] pendingAudio = {selectedAudio};
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        rows.setPadding(dp(18), dp(8), dp(18), dp(8));
+
+        RadioGroup videoGroup = new RadioGroup(this);
+        videoGroup.setOrientation(RadioGroup.VERTICAL);
+        videoGroup.setTag("tracks-video");
+        rows.addView(text("VIDEO", 12, TEAL, true),
+                marginParams(-1, -2, 0, dp(8), 0, dp(3)));
+        addTrackRadio(videoGroup, "tracks-video:automatic", "Automatic", 0, selectedVideo,
+                () -> pendingVideo[0] = 0);
+        for (int i = 0; i < video.size(); i++) {
+            final int option = i + 1;
+            TrackChoice choice = video.get(i);
+            String label = choice.name + (choice.detail.isEmpty() ? "" : " · " + choice.detail);
+            addTrackRadio(videoGroup, "tracks-video:" + choice.choiceId, label, option,
+                    selectedVideo, () -> pendingVideo[0] = option);
+        }
+        if (video.isEmpty()) rows.addView(text("No supported video renditions reported", 14, MUTED, false),
+                marginParams(-1, dp(44), dp(8), 0, 0, dp(4)));
+        rows.addView(videoGroup, new LinearLayout.LayoutParams(-1, -2));
+
+        RadioGroup audioGroup = new RadioGroup(this);
+        audioGroup.setOrientation(RadioGroup.VERTICAL);
+        audioGroup.setTag("tracks-audio");
+        rows.addView(text("AUDIO", 12, TEAL, true),
+                marginParams(-1, -2, 0, dp(14), 0, dp(3)));
+        addTrackRadio(audioGroup, "tracks-audio:automatic", "Automatic", 0, selectedAudio,
+                () -> pendingAudio[0] = 0);
+        for (int i = 0; i < audio.size(); i++) {
+            final int option = i + 1;
+            TrackChoice choice = audio.get(i);
+            String label = choice.name + (choice.detail.isEmpty() ? "" : " · " + choice.detail);
+            addTrackRadio(audioGroup, "tracks-audio:" + choice.choiceId, label, option,
+                    selectedAudio, () -> pendingAudio[0] = option);
         }
         for (int i = 0; i < externalAudio.size(); i++) {
-            options.add("External audio track " + (i + 1));
+            final int option = audio.size() + i + 1;
+            addTrackRadio(audioGroup, "tracks-audio:external:" + externalAudio.get(i).id,
+                    "External audio track " + (i + 1), option, selectedAudio,
+                    () -> pendingAudio[0] = option);
         }
-        if (choices.isEmpty() && externalAudio.isEmpty()) {
-            options.add("No alternate audio tracks reported by this source");
+        if (audio.isEmpty() && externalAudio.isEmpty()) {
+            rows.addView(text("No alternate audio tracks reported by this source", 14, MUTED, false),
+                    marginParams(-1, dp(44), dp(8), 0, 0, dp(4)));
         }
-        final int[] pending = {selected};
+        rows.addView(audioGroup, new LinearLayout.LayoutParams(-1, -2));
+
+        BoundedTrackScrollView scroll = new BoundedTrackScrollView(this,
+                Math.min(dp(520), Math.round(getResources().getDisplayMetrics().heightPixels * 0.60f)));
+        scroll.setFillViewport(false);
+        scroll.setVerticalScrollBarEnabled(true);
+        scroll.addView(rows, new ScrollView.LayoutParams(-1, -2));
         android.app.AlertDialog trackDialog = new android.app.AlertDialog.Builder(this)
-                .setTitle("Tracks · Audio")
-                .setSingleChoiceItems(options.toArray(new String[0]), selected, (dialog, which) -> pending[0] = which)
+                .setTitle("Tracks")
+                .setView(scroll)
                 .setPositiveButton("Apply", (dialog, which) -> {
-                    if (pending[0] == 0) {
-                        if (!selectedExternalAudioTrackId.isEmpty()) {
-                            selectedExternalAudioTrackId = "";
-                            externalAudioTrackGroup = null;
-                            pendingExternalAudioTrackSelection = false;
-                            pendingNativeAudioTrackSelection = false;
-                            pendingNativeAudioGroupId = "";
-                            pendingNativeAudioTrackIndex = -1;
-                            nativeAudioTrackSelected = false;
-                            resetAudioSelectionOverrides();
-                            loadSource(currentSource, Math.max(0L, player.getCurrentPosition()), true);
-                        } else {
-                            nativeAudioTrackSelected = false;
-                            TrackSelectionParameters.Builder builder = player.getTrackSelectionParameters().buildUpon()
-                                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
-                                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false);
-                            player.setTrackSelectionParameters(builder.build());
-                        }
-                    } else if (pending[0] <= choices.size()) {
-                        TrackChoice choice = choices.get(pending[0] - 1);
-                        TrackSelectionParameters.Builder builder = player.getTrackSelectionParameters().buildUpon()
-                                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
-                                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false);
-                        if (!selectedExternalAudioTrackId.isEmpty()) {
-                            for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
-                                if (group.getType() == C.TRACK_TYPE_AUDIO
-                                        && group.getMediaTrackGroup() != choice.group.getMediaTrackGroup()) {
-                                    builder.addOverride(new TrackSelectionOverride(
-                                            group.getMediaTrackGroup(), Collections.emptyList()));
-                                }
-                            }
-                            pendingNativeAudioGroupId = choice.group.getMediaTrackGroup().id;
-                            pendingNativeAudioTrackIndex = choice.trackIndex;
-                            pendingNativeAudioTrackSelection = !pendingNativeAudioGroupId.isEmpty();
-                            nativeAudioTrackSelected = true;
-                            selectedExternalAudioTrackId = "";
-                            externalAudioTrackGroup = null;
-                            pendingExternalAudioTrackSelection = false;
-                            builder.addOverride(new TrackSelectionOverride(
-                                    choice.group.getMediaTrackGroup(), Collections.singletonList(choice.trackIndex)));
-                            player.setTrackSelectionParameters(builder.build());
-                            loadSource(currentSource, Math.max(0L, player.getCurrentPosition()), true);
-                        } else {
-                            nativeAudioTrackSelected = true;
-                            builder.addOverride(new TrackSelectionOverride(choice.group.getMediaTrackGroup(),
-                                    Collections.singletonList(choice.trackIndex)));
-                            player.setTrackSelectionParameters(builder.build());
-                        }
-                    } else if (pending[0] <= choices.size() + externalAudio.size()) {
-                        PlaybackRequest.AudioTrack track = externalAudio.get(pending[0] - choices.size() - 1);
-                        if (!track.id.equals(selectedExternalAudioTrackId)) {
-                            selectedExternalAudioTrackId = track.id;
-                            externalAudioTrackGroup = null;
-                            pendingExternalAudioTrackSelection = true;
-                            pendingNativeAudioTrackSelection = false;
-                            pendingNativeAudioGroupId = "";
-                            pendingNativeAudioTrackIndex = -1;
-                            nativeAudioTrackSelected = false;
-                            loadSource(currentSource, Math.max(0L, player.getCurrentPosition()), true);
-                        }
-                    }
+                    boolean audioReloadsSource = audioSelectionReloadsSource(
+                            pendingAudio[0], audio, externalAudio);
+                    applyVideoTrackChoice(pendingVideo[0], video, audioReloadsSource);
+                    applyAudioTrackChoice(pendingAudio[0], audio, externalAudio);
                     setControlsVisible(false);
                 })
                 .setNegativeButton("Close", (dialog, which) -> setControlsVisible(true))
                 .create();
         audioTracksDialog = trackDialog;
+        trackDialog.setOnShowListener(dialog -> configureTrackDialogFocus(
+                trackDialog, scroll, videoGroup, audioGroup));
         trackDialog.setOnDismissListener(d -> {
             if (audioTracksDialog == trackDialog) audioTracksDialog = null;
             scheduleControlsHide();
         });
         trackDialog.show();
+    }
+
+    private int selectedTrackOverrideIndex(int trackType, List<TrackChoice> choices) {
+        if (player == null) return 0;
+        for (TrackSelectionOverride override : player.getTrackSelectionParameters().overrides.values()) {
+            if (override.getType() != trackType) continue;
+            for (int i = 0; i < choices.size(); i++) {
+                TrackChoice choice = choices.get(i);
+                if (choice.group.getMediaTrackGroup().equals(override.mediaTrackGroup)
+                        && override.trackIndices.contains(choice.trackIndex)) return i + 1;
+            }
+        }
+        return 0;
+    }
+
+    private void addTrackRadio(RadioGroup group, String tag, String label, int option,
+            int selected, Runnable onClick) {
+        RadioButton choice = new RadioButton(this);
+        choice.setId(View.generateViewId());
+        choice.setTag(tag);
+        choice.setText(label);
+        choice.setTextSize(15);
+        choice.setTextColor(TEXT);
+        choice.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        choice.setPadding(dp(8), 0, dp(12), 0);
+        choice.setMinHeight(dp(48));
+        choice.setSingleLine(true);
+        choice.setEllipsize(TextUtils.TruncateAt.END);
+        choice.setButtonTintList(new ColorStateList(
+                new int[][] {new int[] {android.R.attr.state_checked}, new int[0]},
+                new int[] {TEAL, MUTED}));
+        choice.setContentDescription(label);
+        choice.setOnFocusChangeListener((view, focused) -> view.setBackground(
+                roundRect(focused ? SURFACE_HI : Color.TRANSPARENT, dp(4))));
+        choice.setOnClickListener(view -> onClick.run());
+        group.addView(choice, new RadioGroup.LayoutParams(-1, dp(48)));
+        if (option == selected) choice.setChecked(true);
+    }
+
+    private void configureTrackDialogFocus(android.app.AlertDialog dialog, ScrollView scroll,
+            RadioGroup videoGroup, RadioGroup audioGroup) {
+        if (!television) return;
+        Button apply = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE);
+        RadioButton lastVideo = videoGroup.getChildCount() == 0 ? null
+                : (RadioButton) videoGroup.getChildAt(videoGroup.getChildCount() - 1);
+        RadioButton firstAudio = audioGroup.getChildCount() == 0 ? null
+                : (RadioButton) audioGroup.getChildAt(0);
+        RadioButton lastAudio = audioGroup.getChildCount() == 0 ? null
+                : (RadioButton) audioGroup.getChildAt(audioGroup.getChildCount() - 1);
+        if (lastVideo != null && firstAudio != null) lastVideo.setNextFocusDownId(firstAudio.getId());
+        if (lastAudio != null && apply != null) lastAudio.setNextFocusDownId(apply.getId());
+        RadioButton initial = videoGroup.findViewById(videoGroup.getCheckedRadioButtonId());
+        if (initial == null && videoGroup.getChildCount() > 0) {
+            initial = (RadioButton) videoGroup.getChildAt(0);
+        }
+        if (initial == null && audioGroup.getChildCount() > 0) {
+            initial = (RadioButton) audioGroup.getChildAt(0);
+        }
+        if (initial != null) {
+            initial.requestFocus();
+            scroll.smoothScrollTo(0, initial.getTop());
+        }
+    }
+
+    private boolean audioSelectionReloadsSource(int selection, List<TrackChoice> choices,
+            List<PlaybackRequest.AudioTrack> externalAudio) {
+        if (selection == 0) return !selectedExternalAudioTrackId.isEmpty();
+        if (selection <= choices.size()) return !selectedExternalAudioTrackId.isEmpty();
+        int externalIndex = selection - choices.size() - 1;
+        return externalIndex >= 0 && externalIndex < externalAudio.size()
+                && !externalAudio.get(externalIndex).id.equals(selectedExternalAudioTrackId);
+    }
+
+    private void applyVideoTrackChoice(int selection, List<TrackChoice> choices,
+            boolean audioReloadsSource) {
+        if (player == null) return;
+        TrackSelectionParameters.Builder builder = player.getTrackSelectionParameters().buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false);
+        if (selection <= 0 || selection > choices.size()) {
+            pendingVideoTrackSelection = false;
+            pendingVideoTrackGroupId = "";
+            pendingVideoTrackIndex = -1;
+            player.setTrackSelectionParameters(builder.build());
+            return;
+        }
+        TrackChoice choice = choices.get(selection - 1);
+        builder.addOverride(new TrackSelectionOverride(choice.group.getMediaTrackGroup(),
+                Collections.singletonList(choice.trackIndex)));
+        player.setTrackSelectionParameters(builder.build());
+        pendingVideoTrackSelection = audioReloadsSource;
+        pendingVideoTrackGroupId = pendingVideoTrackSelection
+                ? choice.group.getMediaTrackGroup().id : "";
+        pendingVideoTrackIndex = pendingVideoTrackSelection ? choice.trackIndex : -1;
+    }
+
+    private void applyAudioTrackChoice(int selection, List<TrackChoice> choices,
+            List<PlaybackRequest.AudioTrack> externalAudio) {
+        if (player == null || currentSource == null) return;
+        if (selection == 0) {
+            if (!selectedExternalAudioTrackId.isEmpty()) {
+                selectedExternalAudioTrackId = "";
+                externalAudioTrackGroup = null;
+                pendingExternalAudioTrackSelection = false;
+                pendingNativeAudioTrackSelection = false;
+                pendingNativeAudioGroupId = "";
+                pendingNativeAudioTrackIndex = -1;
+                nativeAudioTrackSelected = false;
+                resetAudioSelectionOverrides();
+                loadSource(currentSource, Math.max(0L, player.getCurrentPosition()), true);
+            } else {
+                nativeAudioTrackSelected = false;
+                TrackSelectionParameters.Builder builder = player.getTrackSelectionParameters().buildUpon()
+                        .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false);
+                player.setTrackSelectionParameters(builder.build());
+            }
+        } else if (selection <= choices.size()) {
+            TrackChoice choice = choices.get(selection - 1);
+            TrackSelectionParameters.Builder builder = player.getTrackSelectionParameters().buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false);
+            if (!selectedExternalAudioTrackId.isEmpty()) {
+                for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
+                    if (group.getType() == C.TRACK_TYPE_AUDIO
+                            && group.getMediaTrackGroup() != choice.group.getMediaTrackGroup()) {
+                        builder.addOverride(new TrackSelectionOverride(
+                                group.getMediaTrackGroup(), Collections.emptyList()));
+                    }
+                }
+                pendingNativeAudioGroupId = choice.group.getMediaTrackGroup().id;
+                pendingNativeAudioTrackIndex = choice.trackIndex;
+                pendingNativeAudioTrackSelection = !pendingNativeAudioGroupId.isEmpty();
+                nativeAudioTrackSelected = true;
+                selectedExternalAudioTrackId = "";
+                externalAudioTrackGroup = null;
+                pendingExternalAudioTrackSelection = false;
+                builder.addOverride(new TrackSelectionOverride(
+                        choice.group.getMediaTrackGroup(), Collections.singletonList(choice.trackIndex)));
+                player.setTrackSelectionParameters(builder.build());
+                loadSource(currentSource, Math.max(0L, player.getCurrentPosition()), true);
+            } else {
+                nativeAudioTrackSelected = true;
+                builder.addOverride(new TrackSelectionOverride(choice.group.getMediaTrackGroup(),
+                        Collections.singletonList(choice.trackIndex)));
+                player.setTrackSelectionParameters(builder.build());
+            }
+        } else if (selection <= choices.size() + externalAudio.size()) {
+            PlaybackRequest.AudioTrack track = externalAudio.get(selection - choices.size() - 1);
+            if (!track.id.equals(selectedExternalAudioTrackId)) {
+                selectedExternalAudioTrackId = track.id;
+                externalAudioTrackGroup = null;
+                pendingExternalAudioTrackSelection = true;
+                pendingNativeAudioTrackSelection = false;
+                pendingNativeAudioGroupId = "";
+                pendingNativeAudioTrackIndex = -1;
+                nativeAudioTrackSelected = false;
+                loadSource(currentSource, Math.max(0L, player.getCurrentPosition()), true);
+            }
+        }
     }
 
     private List<TrackChoice> getTrackChoices(int trackType) {
@@ -3584,22 +4117,83 @@ public final class OrbitPlayerActivity extends Activity {
             for (int i = 0; i < group.length; i++) {
                 if (!group.isTrackSupported(i)) continue;
                 Format format = group.getTrackFormat(i);
-                String name = !isEmpty(format.label) ? safeLabel(format.label)
-                        : (!isEmpty(format.language) ? format.language : trackType == C.TRACK_TYPE_TEXT ? "Subtitle" : "Audio track");
+                String name = trackType == C.TRACK_TYPE_VIDEO
+                        ? videoTrackQualityLabel(format, i + 1)
+                        : (!isEmpty(format.label) ? safeLabel(format.label)
+                                : (!isEmpty(format.language) ? format.language
+                                        : trackType == C.TRACK_TYPE_TEXT ? "Subtitle" : "Audio track"));
+                String rawName = name;
                 String detail = trackType == C.TRACK_TYPE_AUDIO
-                        ? audioDetail(format) : (!isEmpty(format.language) ? format.language : "");
-                String id = !isEmpty(format.id) ? format.id : name + ":" + i;
+                        ? audioDetail(format) : trackType == C.TRACK_TYPE_VIDEO
+                                ? videoTrackDetail(format, rawName)
+                                : (!isEmpty(format.language) ? format.language : "");
+                String id = !isEmpty(format.id) ? format.id : rawName + ":" + i;
                 String choiceId;
                 if (trackType == C.TRACK_TYPE_TEXT) {
                     String externalId = findExternalSubtitleId(id, format.label);
                     choiceId = externalId == null ? "track:" + id : "external:" + externalId;
+                    name = SubtitleDisplayNameFormatter.format(format.language, rawName,
+                            (format.selectionFlags & C.SELECTION_FLAG_FORCED) != 0,
+                            (format.roleFlags & C.ROLE_FLAG_CAPTION) != 0, i + 1);
+                } else if (trackType == C.TRACK_TYPE_VIDEO) {
+                    choiceId = "video:" + group.getMediaTrackGroup().id + ":" + id + ":" + i;
                 } else {
                     choiceId = "audio:" + id;
                 }
                 result.add(new TrackChoice(choiceId, name, detail, group, i, group.isTrackSelected(i)));
             }
         }
+        if (trackType == C.TRACK_TYPE_VIDEO || trackType == C.TRACK_TYPE_AUDIO) {
+            result.sort((left, right) -> compareTrackChoices(left, right, trackType));
+        }
         return result;
+    }
+
+    private String videoTrackQualityLabel(Format format, int ordinal) {
+        if (format.height > 0) {
+            String quality = format.height + "p";
+            if (format.height >= 2160) quality += " · 4K";
+            return quality;
+        }
+        if (!isEmpty(format.label)) return safeLabel(format.label);
+        if (format.width > 0) return format.width + " px wide";
+        return "Video track " + ordinal;
+    }
+
+    private String videoTrackDetail(Format format, String qualityLabel) {
+        ArrayList<String> details = new ArrayList<>(3);
+        if (format.width > 0 && format.height > 0) {
+            details.add(format.width + "×" + format.height);
+        }
+        if (format.frameRate > 0f) {
+            details.add(String.format(Locale.ROOT, "%.0f fps", format.frameRate));
+        }
+        if (!isEmpty(format.label)
+                && !format.label.toLowerCase(Locale.ROOT).contains(qualityLabel.toLowerCase(Locale.ROOT))) {
+            details.add(safeLabel(format.label));
+        }
+        return TextUtils.join(" · ", details);
+    }
+
+    private int compareTrackChoices(TrackChoice left, TrackChoice right, int trackType) {
+        Format leftFormat = left.group.getTrackFormat(left.trackIndex);
+        Format rightFormat = right.group.getTrackFormat(right.trackIndex);
+        int compared;
+        if (trackType == C.TRACK_TYPE_VIDEO) {
+            compared = Integer.compare(rightFormat.height, leftFormat.height);
+            if (compared == 0) compared = Integer.compare(rightFormat.width, leftFormat.width);
+            if (compared == 0) compared = Integer.compare(rightFormat.bitrate, leftFormat.bitrate);
+        } else {
+            compared = left.name.compareToIgnoreCase(right.name);
+            if (compared == 0) compared = left.detail.compareToIgnoreCase(right.detail);
+        }
+        if (compared == 0) compared = left.name.compareToIgnoreCase(right.name);
+        if (compared == 0) compared = left.detail.compareToIgnoreCase(right.detail);
+        if (compared == 0) compared = left.group.getMediaTrackGroup().id
+                .compareTo(right.group.getMediaTrackGroup().id);
+        if (compared == 0) compared = left.choiceId.compareTo(right.choiceId);
+        if (compared == 0) compared = Integer.compare(left.trackIndex, right.trackIndex);
+        return compared;
     }
 
     private void applySubtitleChoice(String choiceId) {
@@ -3800,6 +4394,7 @@ public final class OrbitPlayerActivity extends Activity {
         if (request == null || player == null || activePromptId.isEmpty()
                 || queuedEpisodeResolution != null) return;
         if (activePromptId.startsWith("skip:")) {
+            if (television) focusPlayPauseFromPrompt();
             String id = activePromptId.substring("skip:".length());
             for (PlaybackRequest.SkipSegment segment : activeSkipSegments) if (segment.id.equals(id)) {
                 long durationMs = player.getDuration();
@@ -3852,10 +4447,27 @@ public final class OrbitPlayerActivity extends Activity {
                     ? request.queue.get(0).media.title : request.queue.get(0).episode.title));
             promptButton.setVisibility(View.VISIBLE);
         } else {
+            boolean focusedPrompt = television && promptButton.hasFocus();
             activePromptId = "";
             promptButton.setVisibility(View.GONE);
+            if (focusedPrompt && root != null) {
+                root.post(() -> {
+                    if (promptButton != null && !promptButton.isShown()) {
+                        focusPlayPauseFromPrompt();
+                    }
+                });
+            }
         }
         promptButton.setEnabled(queuedEpisodeResolution == null);
+    }
+
+    private void focusPlayPauseFromPrompt() {
+        if (!television || root == null || playPauseButton == null) return;
+        if (!controlsVisible) setControlsVisible(true);
+        if (playPauseButton.isShown() && playPauseButton.isEnabled()
+                && playPauseButton.isFocusable()) {
+            playPauseButton.requestFocus();
+        }
     }
 
     private void updateSeekPreviewTarget(int progress) {
@@ -4140,6 +4752,27 @@ public final class OrbitPlayerActivity extends Activity {
         return button;
     }
 
+    private FrameLayout createEpisodeCatalogueNavigationButton() {
+        FrameLayout button = playerNavigationButton(
+                "Browse episodes", v -> openEpisodeDrawer());
+        Drawable icon = getDrawable(R.drawable.orbit_player_episode_list);
+        if (icon != null) {
+            icon = icon.mutate();
+            icon.setTint(Color.WHITE);
+            button.addView(playerNavigationGlyph(icon, dp(19), dp(19)));
+        }
+        return button;
+    }
+
+    private void updateEpisodeCatalogueButton() {
+        if (episodeCatalogueButton == null) return;
+        boolean available = television && request != null
+                && !request.episodeCatalogue.isEmpty();
+        episodeCatalogueButton.setVisibility(available ? View.VISIBLE : View.GONE);
+        episodeCatalogueButton.setEnabled(available);
+        episodeCatalogueButton.setFocusable(available);
+    }
+
     private void stylePlayerNavigationFocus(FrameLayout control) {
         if (!television) {
             control.setBackground(playerIconRipple());
@@ -4152,6 +4785,925 @@ public final class OrbitPlayerActivity extends Activity {
             view.setScaleX(focused ? 1.13f : 1f);
             view.setScaleY(focused ? 1.13f : 1f);
         });
+    }
+
+    private void openEpisodeDrawer() {
+        if (!television || request == null || request.episodeCatalogue.isEmpty()
+                || root == null || episodeDrawerPanel != null || hasOpenDialog()) return;
+        episodeDrawerPlayWhenReady = player != null && player.getPlayWhenReady();
+        main.removeCallbacks(hideControlsTask);
+        View backdrop = new View(this);
+        backdrop.setBackgroundColor(0x9905080A);
+        backdrop.setOnClickListener(view -> closeEpisodeDrawer());
+        episodeDrawerBackdrop = backdrop;
+        root.addView(backdrop, new FrameLayout.LayoutParams(-1, -1));
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(14), dp(18), dp(14), dp(18));
+        panel.setBackgroundColor(0xFF10191B);
+        GradientDrawable panelBorder = new GradientDrawable();
+        panelBorder.setColor(0xFF10191B);
+        panelBorder.setStroke(dp(1), 0x884DCDB8);
+        panel.setBackground(panelBorder);
+        panel.setElevation(dp(12));
+        episodeDrawerPanel = panel;
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView heading = text("Episodes", 23, TEXT, true);
+        header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1f));
+        Button close = button("×", view -> closeEpisodeDrawer());
+        close.setContentDescription("Close episode list");
+        close.setTextSize(24);
+        close.setMinWidth(dp(48));
+        close.setMinHeight(dp(48));
+        header.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        panel.addView(header, new LinearLayout.LayoutParams(-1, -2));
+
+        Set<Integer> seasons = episodeDrawerSeasons();
+        episodeDrawerSeason = initialEpisodeDrawerSeason(seasons);
+        episodeDrawerTmdbArtwork.clear();
+        episodeDrawerTmdbArtworkCheckedSeasons.clear();
+        final PlaybackRequest drawerRequest = request;
+        final int drawerGeneration = ++episodeArtworkGeneration;
+        episodeDrawerSeasonChoices = new LinearLayout(this);
+        episodeDrawerSeasonChoices.setGravity(Gravity.CENTER_VERTICAL);
+        episodeDrawerSeasonChoices.setOrientation(LinearLayout.HORIZONTAL);
+        final android.widget.HorizontalScrollView seasonScroll =
+                new android.widget.HorizontalScrollView(this);
+        if (seasons.size() > 1) {
+            int visibleSeasonTabs = Math.min(4, seasons.size());
+            int seasonTabWidth = Math.max(dp(1),
+                    (episodeDrawerWidthPx() - dp(32)) / visibleSeasonTabs);
+            for (Integer season : seasons) {
+                final int seasonNumber = season;
+                Button choice = button(episodeDrawerSeasonLabel(seasonNumber), view -> {
+                    int generation = ++episodeArtworkGeneration;
+                    cancelEpisodeDrawerThumbnailLoads();
+                    episodeDrawerSeason = seasonNumber;
+                    updateEpisodeDrawerSeasonFocus();
+                    if (episodeDrawerAdapter != null) episodeDrawerAdapter.refresh();
+                    focusEpisodeDrawerRowForCurrentEpisode();
+                    loadEpisodeDrawerTmdbArtwork(drawerRequest, generation, seasonNumber);
+                });
+                choice.setId(View.generateViewId());
+                choice.setTag(seasonNumber);
+                choice.setTextSize(12);
+                choice.setMinHeight(dp(42));
+                choice.setMinWidth(0);
+                choice.setMinimumWidth(0);
+                choice.setPadding(dp(2), 0, dp(2), 0);
+                LinearLayout.LayoutParams choiceParams =
+                        new LinearLayout.LayoutParams(
+                                Math.max(dp(1), seasonTabWidth - dp(4)), dp(42));
+                choiceParams.leftMargin = dp(2);
+                choiceParams.rightMargin = dp(2);
+                episodeDrawerSeasonChoices.addView(choice, choiceParams);
+                choice.setOnFocusChangeListener((view, focused) -> {
+                    boolean selected = view.getTag() instanceof Integer
+                            && ((Integer) view.getTag()) == episodeDrawerSeason;
+                    view.setBackground(roundRect(focused ? SURFACE_HI
+                            : selected ? 0xFF203B3A : SURFACE, dp(6)));
+                    choice.setTextColor(focused || selected ? TEAL : TEXT);
+                    if (focused) scrollEpisodeSeasonTabIntoView(seasonScroll, view);
+                });
+            }
+            View endInset = new View(this);
+            endInset.setFocusable(false);
+            episodeDrawerSeasonChoices.addView(endInset,
+                    new LinearLayout.LayoutParams(dp(4), dp(1)));
+            updateEpisodeDrawerSeasonFocus();
+            seasonScroll.setHorizontalScrollBarEnabled(false);
+            seasonScroll.setFillViewport(true);
+            seasonScroll.addView(episodeDrawerSeasonChoices,
+                    new ViewGroup.LayoutParams(-2, -2));
+            LinearLayout.LayoutParams seasonParams =
+                    new LinearLayout.LayoutParams(-1, -2);
+            seasonParams.topMargin = dp(10);
+            seasonParams.bottomMargin = dp(10);
+            panel.addView(seasonScroll, seasonParams);
+            close.setNextFocusDownId(selectedEpisodeDrawerSeasonChoiceId());
+        } else {
+            episodeDrawerSeasonChoices = null;
+        }
+
+        RecyclerView rows = new RecyclerView(this);
+        rows.setId(View.generateViewId());
+        rows.setLayoutManager(new LinearLayoutManager(this, RecyclerView.VERTICAL, false));
+        rows.setItemAnimator(null);
+        rows.setClipChildren(false);
+        rows.setClipToPadding(false);
+        rows.setFocusable(true);
+        rows.setFocusableInTouchMode(true);
+        episodeDrawerRows = rows;
+        episodeDrawerAdapter = new EpisodeDrawerAdapter();
+        rows.setAdapter(episodeDrawerAdapter);
+        if (seasons.size() > 1) {
+            for (int index = 0; index < episodeDrawerSeasonChoices.getChildCount(); index++) {
+                episodeDrawerSeasonChoices.getChildAt(index).setNextFocusDownId(rows.getId());
+            }
+            rows.setNextFocusUpId(selectedEpisodeDrawerSeasonChoiceId());
+        } else {
+            close.setNextFocusDownId(rows.getId());
+        }
+        LinearLayout.LayoutParams rowsParams = new LinearLayout.LayoutParams(-1, 0, 1f);
+        rowsParams.topMargin = dp(seasons.size() > 1 ? 0 : 14);
+        panel.addView(rows, rowsParams);
+
+        FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(
+                episodeDrawerWidthPx(), -1, Gravity.RIGHT | Gravity.TOP);
+        root.addView(panel, panelParams);
+        if (seasons.size() > 1) {
+            View initialSeasonChoice = findViewById(selectedEpisodeDrawerSeasonChoiceId());
+            if (initialSeasonChoice != null) {
+                seasonScroll.post(() -> scrollEpisodeSeasonTabIntoView(
+                        seasonScroll, initialSeasonChoice));
+            }
+        }
+        if (player != null && episodeDrawerPlayWhenReady) player.pause();
+        focusEpisodeDrawerRowForCurrentEpisode();
+        loadEpisodeDrawerTmdbArtwork(drawerRequest, drawerGeneration, episodeDrawerSeason);
+    }
+
+    private int episodeDrawerWidthPx() {
+        int screenWidth = getResources().getDisplayMetrics().widthPixels;
+        return Math.min(screenWidth, dp(200));
+    }
+
+    private void scrollEpisodeSeasonTabIntoView(
+            android.widget.HorizontalScrollView scroll, View tab) {
+        if (scroll == null || tab == null) return;
+        scroll.post(() -> {
+            int scrollX = scroll.getScrollX();
+            if (tab.getLeft() < scrollX) {
+                scroll.smoothScrollTo(tab.getLeft(), 0);
+            } else if (tab.getRight() > scrollX + scroll.getWidth()) {
+                scroll.smoothScrollTo(tab.getLeft(), 0);
+            }
+        });
+    }
+
+    private void loadEpisodeDrawerTmdbArtwork(PlaybackRequest expectedRequest,
+            int generation, int season) {
+        if (!isCurrentEpisodeDrawerArtworkContext(expectedRequest, generation, season)
+                || !(getApplication() instanceof OrbitApplication)
+                || expectedRequest.media.providerId.isEmpty()
+                || expectedRequest.media.stableId.isEmpty()) return;
+        final String profileId = expectedRequest.profileId;
+        final String providerId = expectedRequest.media.providerId;
+        final com.auras.orbit.providers.MediaItem seed;
+        try {
+            String title = expectedRequest.media.title.isEmpty()
+                    ? "Series" : expectedRequest.media.title;
+            seed = new com.auras.orbit.providers.MediaItem(expectedRequest.media.stableId,
+                    title, com.auras.orbit.providers.MediaKind.SERIES,
+                    expectedRequest.media.detailUrl, "", "", "");
+        } catch (RuntimeException invalidIdentity) {
+            return;
+        }
+        OrbitApplication application = (OrbitApplication) getApplication();
+        application.readSafeMetadataDisplay(profileId, providerId, seed, snapshot -> {
+            if (!isCurrentEpisodeDrawerArtworkContext(expectedRequest, generation, season)
+                    || snapshot == null || !snapshot.tmdbDecisionReadSucceeded) return;
+            final com.auras.orbit.metadata.store.OrbitMetadataUserDecisions.TmdbLink link =
+                    snapshot.tmdbLink;
+            if (link == null || link.rejected || link.id <= 0
+                    || !"SERIES".equals(link.kind)) return;
+            application.readCachedProviderTmdbEpisodeArtwork(profileId, providerId, seed,
+                    link, cached -> {
+                        if (!isCurrentEpisodeDrawerArtworkContext(expectedRequest,
+                                generation, season)) return;
+                        mergeEpisodeDrawerTmdbArtwork(cached, null);
+                        if (episodeDrawerAdapter != null) episodeDrawerAdapter.refresh();
+                        refreshMissingEpisodeDrawerTmdbArtwork(application, expectedRequest,
+                                generation, season, profileId, providerId, seed, link);
+                    });
+        });
+    }
+
+    private void refreshMissingEpisodeDrawerTmdbArtwork(OrbitApplication application,
+            PlaybackRequest expectedRequest, int generation, int season, String profileId,
+            String providerId, com.auras.orbit.providers.MediaItem seed,
+            com.auras.orbit.metadata.store.OrbitMetadataUserDecisions.TmdbLink link) {
+        if (!isCurrentEpisodeDrawerArtworkContext(expectedRequest, generation, season)
+                || episodeDrawerTmdbArtworkCheckedSeasons.contains(season)) return;
+        HashSet<Long> missingPositions = new HashSet<>();
+        for (PlaybackRequest.EpisodeCatalogueItem item : visibleEpisodeDrawerItems()) {
+            PlaybackRequest.EpisodeMetadata episode = item.episode;
+            if (episode == null || episode.season != season || episode.number < 1
+                    || episode.season < 0 || episode.season > 999) continue;
+            long position = com.auras.orbit.metadata.TmdbEpisodeArtworkRepository
+                    .positionKey(episode.season, episode.number);
+            String cachedStill = episodeDrawerTmdbArtwork.get(position);
+            boolean hasTmdbStill = PlaybackRequest.isSafeTmdbEpisodeArtworkUrl(cachedStill)
+                    || PlaybackRequest.isSafeTmdbEpisodeArtworkUrl(episode.tmdbStillUrl);
+            boolean hasProviderArt = PlaybackRequest.isSafeProviderEpisodeArtworkUrl(
+                    episode.providerArtworkUrl);
+            boolean hasRetainedEpisodeArt = hasRetainedEpisodeArtwork(
+                    episodeArtworkReference(episode));
+            if (!hasTmdbStill && !hasProviderArt && !hasRetainedEpisodeArt) {
+                missingPositions.add(position);
+            }
+        }
+        if (missingPositions.isEmpty()) return;
+        // The persistent cache is title-scoped, not season-scoped. Track negative results per
+        // selected season for this drawer session, and only make one bounded season request.
+        episodeDrawerTmdbArtworkCheckedSeasons.add(season);
+        application.refreshProviderTmdbEpisodeArtwork(profileId, providerId, seed, link,
+                missingPositions, artwork -> {
+                    if (!isCurrentEpisodeDrawerArtworkContext(expectedRequest,
+                            generation, season)) return;
+                    mergeEpisodeDrawerTmdbArtwork(artwork, season);
+                    if (episodeDrawerAdapter != null) episodeDrawerAdapter.refresh();
+                });
+    }
+
+    private void mergeEpisodeDrawerTmdbArtwork(Map<Long, String> artwork, Integer onlySeason) {
+        if (artwork == null || artwork.isEmpty()) return;
+        for (Map.Entry<Long, String> entry : artwork.entrySet()) {
+            Long position = entry.getKey();
+            String url = entry.getValue();
+            if (position == null || !PlaybackRequest.isSafeTmdbEpisodeArtworkUrl(url)) continue;
+            int season = (int) (position >>> 32);
+            if (onlySeason != null && season != onlySeason) continue;
+            episodeDrawerTmdbArtwork.put(position, url);
+        }
+    }
+
+    private boolean isCurrentEpisodeDrawerArtworkContext(PlaybackRequest expectedRequest,
+            int generation, int season) {
+        return expectedRequest != null && request == expectedRequest
+                && episodeDrawerPanel != null && episodeDrawerSeason == season
+                && generation == episodeArtworkGeneration && !isFinishing() && !isDestroyed()
+                && TextUtils.equals(request.profileId, expectedRequest.profileId)
+                && TextUtils.equals(request.media.providerId, expectedRequest.media.providerId)
+                && TextUtils.equals(request.media.stableId, expectedRequest.media.stableId)
+                && TextUtils.equals(request.media.detailUrl, expectedRequest.media.detailUrl);
+    }
+
+    private Set<Integer> episodeDrawerSeasons() {
+        LinkedHashSet<Integer> seasons = new LinkedHashSet<>();
+        if (request != null) {
+            for (PlaybackRequest.EpisodeCatalogueItem item : request.episodeCatalogue) {
+                seasons.add(item.episode.season);
+            }
+        }
+        return seasons;
+    }
+
+    private int initialEpisodeDrawerSeason(Set<Integer> seasons) {
+        if (request != null) {
+            for (Integer season : seasons) {
+                if (season == request.episode.season) return season;
+            }
+        }
+        return seasons.isEmpty() ? Integer.MIN_VALUE : seasons.iterator().next();
+    }
+
+    private String episodeDrawerSeasonLabel(int season) {
+        if (season < 1) return "S00";
+        return season < 10 ? "S0" + season : "S" + season;
+    }
+
+    private void updateEpisodeDrawerSeasonFocus() {
+        if (episodeDrawerSeasonChoices == null) return;
+        for (int index = 0; index < episodeDrawerSeasonChoices.getChildCount(); index++) {
+            View child = episodeDrawerSeasonChoices.getChildAt(index);
+            if (!(child instanceof Button)) continue;
+            Button choice = (Button) child;
+            boolean selected = child.getTag() instanceof Integer
+                    && ((Integer) child.getTag()) == episodeDrawerSeason;
+            child.setSelected(selected);
+            choice.setTextColor(selected ? TEAL : TEXT);
+            GradientDrawable background = new GradientDrawable();
+            background.setColor(selected ? 0xFF203B3A : 0xFF1A2426);
+            background.setCornerRadius(dp(6));
+            background.setStroke(dp(selected ? 2 : 1),
+                    selected ? TEAL : 0x553E5557);
+            child.setBackground(background);
+        }
+    }
+
+    private int selectedEpisodeDrawerSeasonChoiceId() {
+        if (episodeDrawerSeasonChoices == null) return View.NO_ID;
+        for (int index = 0; index < episodeDrawerSeasonChoices.getChildCount(); index++) {
+            View child = episodeDrawerSeasonChoices.getChildAt(index);
+            if (child.getTag() instanceof Integer
+                    && ((Integer) child.getTag()) == episodeDrawerSeason) {
+                return child.getId();
+            }
+        }
+        return episodeDrawerSeasonChoices.getChildCount() == 0
+                ? View.NO_ID : episodeDrawerSeasonChoices.getChildAt(0).getId();
+    }
+
+    private List<PlaybackRequest.EpisodeCatalogueItem> visibleEpisodeDrawerItems() {
+        ArrayList<PlaybackRequest.EpisodeCatalogueItem> visible = new ArrayList<>();
+        if (request == null) return visible;
+        for (PlaybackRequest.EpisodeCatalogueItem item : request.episodeCatalogue) {
+            if (item.episode.season == episodeDrawerSeason) visible.add(item);
+        }
+        return visible;
+    }
+
+    private void focusEpisodeDrawerRowForCurrentEpisode() {
+        RecyclerView rows = episodeDrawerRows;
+        if (rows == null || episodeDrawerAdapter == null) {
+            focusSelectedEpisodeDrawerSeason();
+            return;
+        }
+        int index = episodeDrawerAdapter.indexForCurrentEpisode();
+        if (index < 0) index = episodeDrawerAdapter.firstPlayableIndex();
+        if (index < 0 && episodeDrawerAdapter.getItemCount() > 0) index = 0;
+        if (index < 0) {
+            focusSelectedEpisodeDrawerSeason();
+            return;
+        }
+        final int focusIndex = index;
+        rows.scrollToPosition(focusIndex);
+        rows.post(() -> {
+            RecyclerView.ViewHolder holder = rows.findViewHolderForAdapterPosition(focusIndex);
+            if (holder != null && holder.itemView.isFocusable()) {
+                holder.itemView.requestFocus();
+            } else {
+                focusSelectedEpisodeDrawerSeason();
+            }
+        });
+    }
+
+    private void focusSelectedEpisodeDrawerSeason() {
+        LinearLayout choices = episodeDrawerSeasonChoices;
+        if (choices == null) return;
+        int selectedId = selectedEpisodeDrawerSeasonChoiceId();
+        if (selectedId == View.NO_ID) return;
+        View selected = choices.findViewById(selectedId);
+        if (selected != null && selected.isShown() && selected.isFocusable()) {
+            selected.requestFocus();
+        }
+    }
+
+    private void selectEpisodeFromDrawer(PlaybackRequest.EpisodeCatalogueItem entry) {
+        if (entry == null || !entry.isPlayable() || request == null) return;
+        PlaybackRequest.QueueItem selected;
+        try {
+            selected = new PlaybackRequest.QueueItem("episode-selection-" + UUID.randomUUID(),
+                    request.media.providerId, entry.providerData, request.media, entry.episode,
+                    Collections.emptyList());
+        } catch (RuntimeException malformedEpisode) {
+            return;
+        }
+        if (!request.containsEpisodeCatalogueItem(selected)) return;
+        boolean alreadyCurrent = request.episode.id.equals(entry.episode.id);
+        boolean playWhenReady = episodeDrawerPlayWhenReady;
+        closeEpisodeDrawer(alreadyCurrent);
+        // An explicit catalogue choice supersedes any earlier Next or catalogue lookup.
+        // Closing the batch and advancing its generation makes any late callback stale.
+        if (queuedEpisodeResolution != null) cancelQueuedEpisodeResolution();
+        if (alreadyCurrent) return;
+        beginEpisodeAdvance(selected, false, false, true, playWhenReady);
+    }
+
+    private void closeEpisodeDrawer() {
+        closeEpisodeDrawer(true);
+    }
+
+    private void closeEpisodeDrawer(boolean resumeIfPlaying) {
+        if (episodeDrawerPanel == null) return;
+        boolean resume = resumeIfPlaying && episodeDrawerPlayWhenReady;
+        episodeDrawerPlayWhenReady = false;
+        episodeArtworkGeneration++;
+        cancelEpisodeDrawerThumbnailLoads();
+        if (root != null) {
+            root.removeView(episodeDrawerPanel);
+            if (episodeDrawerBackdrop != null) root.removeView(episodeDrawerBackdrop);
+        }
+        episodeDrawerPanel = null;
+        episodeDrawerBackdrop = null;
+        episodeDrawerRows = null;
+        episodeDrawerAdapter = null;
+        episodeDrawerSeasonChoices = null;
+        episodeDrawerTmdbArtwork.clear();
+        episodeDrawerTmdbArtworkCheckedSeasons.clear();
+        if (episodeCatalogueButton != null && episodeCatalogueButton.isShown()) {
+            episodeCatalogueButton.requestFocus();
+        }
+        if (resume && player != null && activityResumed) player.play();
+        if (controlsVisible) scheduleControlsHide();
+    }
+
+    private void restorePlayerAfterEpisodeSelectionFailure(boolean resume) {
+        if (resume && player != null && activityResumed && !player.isPlaying()) player.play();
+    }
+
+    private Drawable episodeDrawerCardBackground(boolean selected) {
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(selected ? 0xFF172622 : Color.TRANSPARENT);
+        background.setCornerRadius(dp(7));
+        return background;
+    }
+
+    private String episodeArtworkReference(PlaybackRequest.EpisodeMetadata episode) {
+        if (episode != null && PlaybackRequest.isSafeLibraryArtworkReference(episode.artworkRef)) {
+            return episode.artworkRef;
+        }
+        return "";
+    }
+
+    private static final class EpisodeArtworkLoad {
+        private volatile boolean cancelled;
+        private Future<?> future;
+        private HttpURLConnection connection;
+
+        synchronized void setFuture(Future<?> value) {
+            if (cancelled) value.cancel(true);
+            else future = value;
+        }
+
+        synchronized void attachConnection(HttpURLConnection value) {
+            if (cancelled) value.disconnect();
+            else connection = value;
+        }
+
+        synchronized void clearConnection(HttpURLConnection value) {
+            if (connection == value) connection = null;
+        }
+
+        boolean isCancelled() { return cancelled || Thread.currentThread().isInterrupted(); }
+
+        void cancel() {
+            Future<?> pending;
+            HttpURLConnection active;
+            synchronized (this) {
+                cancelled = true;
+                pending = future;
+                active = connection;
+                future = null;
+                connection = null;
+            }
+            if (pending != null) {
+                pending.cancel(true);
+                if (pending instanceof Runnable && LOGO_EXECUTOR instanceof ThreadPoolExecutor) {
+                    ((ThreadPoolExecutor) LOGO_EXECUTOR).remove((Runnable) pending);
+                }
+            }
+            if (active != null) active.disconnect();
+        }
+    }
+
+    private void cancelEpisodeDrawerThumbnailLoad(ImageView image) {
+        EpisodeArtworkLoad load;
+        synchronized (episodeArtworkLoadsLock) {
+            load = episodeArtworkLoads.remove(image);
+        }
+        if (load != null) load.cancel();
+    }
+
+    private void cancelEpisodeDrawerThumbnailLoads() {
+        ArrayList<EpisodeArtworkLoad> loads;
+        synchronized (episodeArtworkLoadsLock) {
+            loads = new ArrayList<>(episodeArtworkLoads.values());
+            episodeArtworkLoads.clear();
+        }
+        for (EpisodeArtworkLoad load : loads) load.cancel();
+    }
+
+    private void removeEpisodeDrawerThumbnailLoad(ImageView image, EpisodeArtworkLoad load) {
+        synchronized (episodeArtworkLoadsLock) {
+            if (episodeArtworkLoads.get(image) == load) episodeArtworkLoads.remove(image);
+        }
+    }
+
+    private void loadEpisodeDrawerThumbnail(ImageView image, PlaybackRequest.EpisodeMetadata episode) {
+        loadEpisodeDrawerThumbnail(image, episode, 0);
+    }
+
+    private void loadEpisodeDrawerThumbnail(ImageView image,
+            PlaybackRequest.EpisodeMetadata episode, int retainedArtworkRetry) {
+        cancelEpisodeDrawerThumbnailLoad(image);
+        String selectedTmdbStillUrl = "";
+        if (episode != null && episode.season >= 0 && episode.number >= 1) {
+            long position = com.auras.orbit.metadata.TmdbEpisodeArtworkRepository
+                    .positionKey(episode.season, episode.number);
+            String cachedStill = episodeDrawerTmdbArtwork.get(position);
+            if (PlaybackRequest.isSafeTmdbEpisodeArtworkUrl(cachedStill)) {
+                selectedTmdbStillUrl = cachedStill;
+            }
+        }
+        if (TextUtils.isEmpty(selectedTmdbStillUrl) && episode != null
+                && PlaybackRequest.isSafeTmdbEpisodeArtworkUrl(episode.tmdbStillUrl)) {
+            selectedTmdbStillUrl = episode.tmdbStillUrl;
+        }
+        final String tmdbStillUrl = selectedTmdbStillUrl;
+        String providerArtworkUrl = episode != null
+                && PlaybackRequest.isSafeProviderEpisodeArtworkUrl(episode.providerArtworkUrl)
+                ? episode.providerArtworkUrl : "";
+        String episodeReference = episodeArtworkReference(episode);
+        String imageKey = (episode == null ? "" : episode.id) + "|" + tmdbStillUrl
+                + "|" + providerArtworkUrl + "|" + episodeReference;
+        image.setImageDrawable(null);
+        image.setImageTintList(null);
+        image.setBackgroundColor(0xFF172120);
+        image.setTag(imageKey);
+        if (TextUtils.isEmpty(tmdbStillUrl) && TextUtils.isEmpty(providerArtworkUrl)
+                && TextUtils.isEmpty(episodeReference)) return;
+        final int generation = episodeArtworkGeneration;
+        final EpisodeArtworkLoad load = new EpisodeArtworkLoad();
+        synchronized (episodeArtworkLoadsLock) {
+            episodeArtworkLoads.put(image, load);
+        }
+        try {
+            Future<?> future = LOGO_EXECUTOR.submit(() -> {
+                try {
+                    if (load.isCancelled()) return;
+                    Bitmap bitmap = TextUtils.isEmpty(tmdbStillUrl)
+                            ? null : EPISODE_STILL_CACHE.get(tmdbStillUrl);
+                    if (bitmap == null && retainedArtworkRetry == 0
+                            && !TextUtils.isEmpty(tmdbStillUrl)) {
+                        bitmap = downloadEpisodeArtwork(tmdbStillUrl, true, "", load);
+                        if (bitmap != null && !load.isCancelled()) {
+                            EPISODE_STILL_CACHE.put(tmdbStillUrl, bitmap);
+                        }
+                    }
+                    if (bitmap == null && !load.isCancelled()) {
+                        bitmap = loadRetainedEpisodeArtwork(episodeReference);
+                    }
+                    if (bitmap == null && !load.isCancelled()
+                            && !TextUtils.isEmpty(providerArtworkUrl)) {
+                        bitmap = EPISODE_STILL_CACHE.get(providerArtworkUrl);
+                        if (bitmap == null && !load.isCancelled()) {
+                            bitmap = downloadEpisodeArtwork(providerArtworkUrl, false,
+                                    episode.providerArtworkHeaderOrigin, load);
+                            if (bitmap != null && !load.isCancelled()) {
+                                EPISODE_STILL_CACHE.put(providerArtworkUrl, bitmap);
+                            }
+                        }
+                    }
+                    if (bitmap == null || load.isCancelled()) {
+                        if (!load.isCancelled()
+                                && retainedArtworkRetry < MAX_EPISODE_ARTWORK_RETRIES
+                                && !TextUtils.isEmpty(episodeReference)) {
+                            int nextRetry = retainedArtworkRetry + 1;
+                            main.postDelayed(() -> {
+                                if (episodeDrawerPanel == null
+                                        || generation != episodeArtworkGeneration
+                                        || !image.isAttachedToWindow()
+                                        || !TextUtils.equals(imageKey, (String) image.getTag())) return;
+                                loadEpisodeDrawerThumbnail(image, episode, nextRetry);
+                            }, EPISODE_ARTWORK_RETRY_DELAY_MS * nextRetry);
+                        }
+                        return;
+                    }
+                    Bitmap result = bitmap;
+                    main.post(() -> {
+                        if (load.isCancelled() || episodeDrawerPanel == null
+                                || generation != episodeArtworkGeneration
+                                || !TextUtils.equals(imageKey, (String) image.getTag())) return;
+                        image.setImageTintList(null);
+                        image.setImageDrawable(null);
+                        image.setImageBitmap(result);
+                    });
+                } finally {
+                    removeEpisodeDrawerThumbnailLoad(image, load);
+                }
+            });
+            load.setFuture(future);
+        } catch (RuntimeException busy) {
+            removeEpisodeDrawerThumbnailLoad(image, load);
+            load.cancel();
+            // Missing episode art keeps the neutral dark tile under its metadata overlay.
+        }
+    }
+
+    private Bitmap downloadEpisodeArtwork(String rawUrl, boolean tmdbOnly,
+            String providerArtworkHeaderOrigin, EpisodeArtworkLoad load) {
+        boolean safeInitialUrl = tmdbOnly
+                ? PlaybackRequest.isSafeTmdbEpisodeArtworkUrl(rawUrl)
+                : PlaybackRequest.isSafeProviderEpisodeArtworkUrl(rawUrl);
+        if (!safeInitialUrl || load.isCancelled()) return null;
+        long deadline = SystemClock.elapsedRealtime() + MAX_EPISODE_STILL_LOAD_MS;
+        String target = rawUrl;
+        for (int redirect = 0; redirect <= MAX_EPISODE_STILL_REDIRECTS; redirect++) {
+            HttpURLConnection connection = null;
+            try {
+                if (load.isCancelled() || SystemClock.elapsedRealtime() >= deadline) return null;
+                connection = (HttpURLConnection) new URL(target).openConnection();
+                load.attachConnection(connection);
+                if (load.isCancelled()) return null;
+                connection.setInstanceFollowRedirects(false);
+                connection.setUseCaches(false);
+                connection.setConnectTimeout(episodeStillTimeoutMs(deadline));
+                connection.setReadTimeout(episodeStillTimeoutMs(deadline));
+                connection.setRequestMethod("GET");
+                connection.setRequestProperty("Accept", "image/*");
+                if (!tmdbOnly && request != null
+                        && PlaybackRequest.isSameHttpsArtworkOrigin(target,
+                                providerArtworkHeaderOrigin)) {
+                    for (Map.Entry<String, String> header : request.media.posterHeaders.entrySet()) {
+                        String name = header.getKey();
+                        if (TextUtils.isEmpty(name) || "accept".equalsIgnoreCase(name)
+                                || "host".equalsIgnoreCase(name)) continue;
+                        connection.setRequestProperty(name, header.getValue());
+                    }
+                }
+                int status = connection.getResponseCode();
+                if (load.isCancelled() || SystemClock.elapsedRealtime() >= deadline) return null;
+                if (isEpisodeStillRedirect(status)) {
+                    if (redirect == MAX_EPISODE_STILL_REDIRECTS) return null;
+                    String location = connection.getHeaderField("Location");
+                    if (TextUtils.isEmpty(location) || location.length() > 8_192) return null;
+                    URI next = new URI(target).resolve(location);
+                    String nextTarget = next.toString();
+                    boolean safeRedirect = tmdbOnly
+                            ? PlaybackRequest.isSafeTmdbEpisodeArtworkUrl(nextTarget)
+                            : PlaybackRequest.isSafeProviderEpisodeArtworkUrl(nextTarget)
+                                    && PlaybackRequest.isSameArtworkOrigin(rawUrl, nextTarget);
+                    if (!safeRedirect) return null;
+                    target = nextTarget;
+                    continue;
+                }
+                if (status < HttpURLConnection.HTTP_OK
+                        || status >= HttpURLConnection.HTTP_MULT_CHOICE) return null;
+                String contentType = connection.getContentType();
+                if (contentType != null
+                        && !contentType.toLowerCase(Locale.ROOT).startsWith("image/")) return null;
+                int declaredLength = connection.getContentLength();
+                if (declaredLength > MAX_EPISODE_STILL_BYTES) return null;
+                try (InputStream input = connection.getInputStream();
+                     ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                    byte[] buffer = new byte[8 * 1024];
+                    int total = 0;
+                    int count;
+                    while (true) {
+                        if (load.isCancelled() || SystemClock.elapsedRealtime() >= deadline) return null;
+                        connection.setReadTimeout(episodeStillTimeoutMs(deadline));
+                        count = input.read(buffer);
+                        if (count == -1) break;
+                        if (load.isCancelled() || SystemClock.elapsedRealtime() >= deadline
+                                || count > MAX_EPISODE_STILL_BYTES - total) return null;
+                        output.write(buffer, 0, count);
+                        total += count;
+                    }
+                    if (load.isCancelled() || SystemClock.elapsedRealtime() >= deadline) return null;
+                    return decodeEpisodeDrawerArtwork(output.toByteArray());
+                }
+            } catch (Exception unavailableArtwork) {
+                return null;
+            } finally {
+                if (connection != null) {
+                    load.clearConnection(connection);
+                    connection.disconnect();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isEpisodeStillRedirect(int status) {
+        return status == HttpURLConnection.HTTP_MOVED_PERM
+                || status == HttpURLConnection.HTTP_MOVED_TEMP
+                || status == HttpURLConnection.HTTP_SEE_OTHER
+                || status == 307 || status == 308;
+    }
+
+    private int episodeStillTimeoutMs(long deadline) {
+        long remaining = deadline - SystemClock.elapsedRealtime();
+        return remaining <= 0L ? 1 : (int) Math.min(2_500L, remaining);
+    }
+
+    private Bitmap decodeEpisodeDrawerArtwork(byte[] bytes) {
+        if (bytes == null || bytes.length == 0 || bytes.length > MAX_EPISODE_STILL_BYTES) return null;
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = 1;
+        while (bounds.outWidth / options.inSampleSize > 640
+                || bounds.outHeight / options.inSampleSize > 360) {
+            options.inSampleSize *= 2;
+        }
+        try {
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        } catch (RuntimeException malformedImage) {
+            return null;
+        }
+    }
+
+    private Bitmap loadRetainedEpisodeArtwork(String reference) {
+        if (!PlaybackRequest.isSafeLibraryArtworkReference(reference)) return null;
+        String encoded = reference.substring("orbit-library-artwork:".length());
+        String profileHash = encoded.substring(0, 64);
+        String digest = encoded.substring(65);
+        File file = new File(new File(new File(getFilesDir(), "provider-library-artwork"),
+                profileHash), digest + ".img");
+        if (!file.isFile() || file.length() <= 0L || file.length() > MAX_EPISODE_STILL_BYTES) return null;
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = 1;
+        while (bounds.outWidth / options.inSampleSize > 640
+                || bounds.outHeight / options.inSampleSize > 360) {
+            options.inSampleSize *= 2;
+        }
+        try {
+            return BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+        } catch (RuntimeException malformedImage) {
+            return null;
+        }
+    }
+
+    private boolean hasRetainedEpisodeArtwork(String reference) {
+        if (!PlaybackRequest.isSafeLibraryArtworkReference(reference)) return false;
+        String encoded = reference.substring("orbit-library-artwork:".length());
+        String profileHash = encoded.substring(0, 64);
+        String digest = encoded.substring(65);
+        File file = new File(new File(new File(getFilesDir(), "provider-library-artwork"),
+                profileHash), digest + ".img");
+        return file.isFile() && file.length() > 0L
+                && file.length() <= MAX_EPISODE_STILL_BYTES;
+    }
+
+    private final class EpisodeDrawerAdapter
+            extends RecyclerView.Adapter<EpisodeDrawerViewHolder> {
+        private List<PlaybackRequest.EpisodeCatalogueItem> items =
+                Collections.emptyList();
+
+        EpisodeDrawerAdapter() { refresh(); }
+
+        void refresh() {
+            items = visibleEpisodeDrawerItems();
+            notifyDataSetChanged();
+        }
+
+        int indexForCurrentEpisode() {
+            if (request == null) return -1;
+            for (int index = 0; index < items.size(); index++) {
+                if (request.episode.id.equals(items.get(index).episode.id)) return index;
+            }
+            return -1;
+        }
+
+        int firstPlayableIndex() {
+            for (int index = 0; index < items.size(); index++) {
+                if (items.get(index).isPlayable()) return index;
+            }
+            return -1;
+        }
+
+        @Override public EpisodeDrawerViewHolder onCreateViewHolder(ViewGroup parent,
+                int viewType) {
+            LinearLayout row = new LinearLayout(OrbitPlayerActivity.this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            RecyclerView.LayoutParams rowParams = new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowParams.bottomMargin = dp(10);
+            row.setLayoutParams(rowParams);
+            row.setFocusable(true);
+            row.setFocusableInTouchMode(true);
+            row.setClickable(true);
+            row.setClipChildren(false);
+            row.setClipToPadding(false);
+            row.setPadding(0, 0, 0, 0);
+
+            EpisodeDrawerArtworkFrame artworkFrame = new EpisodeDrawerArtworkFrame(
+                    OrbitPlayerActivity.this);
+            GradientDrawable artworkBackground = new GradientDrawable();
+            artworkBackground.setColor(0xFF18302F);
+            artworkBackground.setCornerRadius(dp(5));
+            artworkFrame.setBackground(artworkBackground);
+            if (Build.VERSION.SDK_INT >= 21) artworkFrame.setClipToOutline(true);
+            ImageView artwork = new ImageView(OrbitPlayerActivity.this);
+            artwork.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            artwork.setBackgroundColor(0xFF18302F);
+            artworkFrame.addView(artwork, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            LinearLayout.LayoutParams artworkParams = new LinearLayout.LayoutParams(
+                    dp(170), dp(96));
+            row.addView(artworkFrame, artworkParams);
+
+            View scrim = new View(OrbitPlayerActivity.this);
+            GradientDrawable scrimGradient = new GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[] {0xAA05090C, 0x1805090C, 0xE805090C});
+            scrim.setBackground(scrimGradient);
+            scrim.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            artworkFrame.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
+
+            LinearLayout overlay = new LinearLayout(OrbitPlayerActivity.this);
+            overlay.setOrientation(LinearLayout.VERTICAL);
+            overlay.setPadding(dp(8), dp(6), dp(8), dp(6));
+            overlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            artworkFrame.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
+
+            TextView coordinate = text("", 10, Color.WHITE, true);
+            coordinate.setSingleLine(true);
+            coordinate.setEllipsize(TextUtils.TruncateAt.END);
+            coordinate.setShadowLayer(dp(2), 0, dp(1), Color.BLACK);
+            overlay.addView(coordinate, new LinearLayout.LayoutParams(-1, -2));
+
+            TextView title = text("", 12, Color.WHITE, true);
+            title.setMaxLines(2);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            title.setShadowLayer(dp(2), 0, dp(1), Color.BLACK);
+            overlay.addView(title, new LinearLayout.LayoutParams(-1, -2));
+
+            View spacer = new View(OrbitPlayerActivity.this);
+            overlay.addView(spacer, new LinearLayout.LayoutParams(1, 0, 1f));
+
+            TextView caption = text("", 9, 0xFFE1E7E8, false);
+            caption.setMaxLines(2);
+            caption.setEllipsize(TextUtils.TruncateAt.END);
+            caption.setShadowLayer(dp(2), 0, dp(1), Color.BLACK);
+            overlay.addView(caption, new LinearLayout.LayoutParams(-1, -2));
+
+            View focusUnderline = new View(OrbitPlayerActivity.this);
+            focusUnderline.setBackgroundColor(TEAL);
+            focusUnderline.setVisibility(View.INVISIBLE);
+            LinearLayout.LayoutParams underlineParams = new LinearLayout.LayoutParams(
+                    dp(170), dp(3));
+            underlineParams.topMargin = dp(7);
+            row.addView(focusUnderline, underlineParams);
+            return new EpisodeDrawerViewHolder(row, artworkFrame, artwork, focusUnderline,
+                    coordinate, title, caption);
+        }
+
+        @Override public void onBindViewHolder(EpisodeDrawerViewHolder holder, int position) {
+            PlaybackRequest.EpisodeCatalogueItem item = items.get(position);
+            boolean current = request != null && request.episode.id.equals(item.episode.id);
+            String coordinate = item.episode.season < 1
+                    ? "Specials" : "S" + item.episode.season;
+            if (item.episode.number > 0) coordinate += " · E" + item.episode.number;
+            holder.coordinate.setText(coordinate);
+            holder.title.setText(item.episode.title.isEmpty()
+                    ? "Episode " + (item.episode.number > 0 ? item.episode.number : position + 1)
+                    : item.episode.title);
+            String overview = item.episode.overview == null ? "" : item.episode.overview.trim();
+            holder.caption.setText(overview.isEmpty()
+                    ? current ? "Now playing"
+                    : item.isPlayable() ? "Select to play" : "Playback unavailable"
+                    : overview);
+            holder.caption.setTextColor(overview.isEmpty() && current ? TEAL : 0xFFE1E7E8);
+            holder.row.setAlpha(item.isPlayable() || current ? 1f : 0.58f);
+            holder.row.setBackground(episodeDrawerCardBackground(current));
+            holder.row.setContentDescription(coordinate + ", " + holder.title.getText()
+                    + (overview.isEmpty() ? current ? ", now playing"
+                            : item.isPlayable() ? ", select to play"
+                                    : ", playback unavailable" : ", " + overview));
+            holder.focusUnderline.setVisibility(holder.row.hasFocus() ? View.VISIBLE : View.INVISIBLE);
+            holder.row.setOnFocusChangeListener((view, focused) -> {
+                holder.focusUnderline.setVisibility(focused ? View.VISIBLE : View.INVISIBLE);
+            });
+            holder.row.setOnClickListener(view -> selectEpisodeFromDrawer(item));
+            loadEpisodeDrawerThumbnail(holder.artwork, item.episode);
+            holder.row.setNextFocusUpId(selectedEpisodeDrawerSeasonChoiceId());
+        }
+
+        @Override public void onViewRecycled(EpisodeDrawerViewHolder holder) {
+            cancelEpisodeDrawerThumbnailLoad(holder.artwork);
+            holder.artwork.setTag(null);
+            super.onViewRecycled(holder);
+        }
+
+        @Override public int getItemCount() { return items.size(); }
+    }
+
+    private static final class EpisodeDrawerArtworkFrame extends FrameLayout {
+        EpisodeDrawerArtworkFrame(Context context) { super(context); }
+
+        @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int width = MeasureSpec.getSize(widthMeasureSpec);
+            int widthMode = MeasureSpec.getMode(widthMeasureSpec);
+            if (widthMode == MeasureSpec.UNSPECIFIED) {
+                width = MeasureSpec.getSize(heightMeasureSpec) * 16 / 9;
+            }
+            int height = Math.round(width * 9f / 16f);
+            super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
+        }
+    }
+
+    private static final class EpisodeDrawerViewHolder extends RecyclerView.ViewHolder {
+        final LinearLayout row;
+        final FrameLayout artworkFrame;
+        final ImageView artwork;
+        final View focusUnderline;
+        final TextView coordinate;
+        final TextView title;
+        final TextView caption;
+        EpisodeDrawerViewHolder(LinearLayout row, FrameLayout artworkFrame, ImageView artwork,
+                View focusUnderline, TextView coordinate, TextView title, TextView caption) {
+            super(row);
+            this.row = row;
+            this.artworkFrame = artworkFrame;
+            this.artwork = artwork;
+            this.focusUnderline = focusUnderline;
+            this.coordinate = coordinate;
+            this.title = title;
+            this.caption = caption;
+        }
     }
 
     private ImageView playerNavigationGlyph(Drawable glyph, int width, int height) {
@@ -4210,6 +5762,144 @@ public final class OrbitPlayerActivity extends Activity {
         return params;
     }
 
+    private void cycleTelevisionPlaybackSpeed() {
+        if (!television || player == null) return;
+        float[] speeds = {0.75f, 1f, 1.25f, 1.5f};
+        int current = 1;
+        for (int i = 0; i < speeds.length; i++) {
+            if (Math.abs(speeds[i] - playbackSpeed) < 0.001f) {
+                current = i;
+                break;
+            }
+        }
+        playbackSpeed = speeds[(current + 1) % speeds.length];
+        player.setPlaybackParameters(
+                new androidx.media3.common.PlaybackParameters(playbackSpeed, 1f));
+        updateTelevisionSpeedButton();
+    }
+
+    private void updateTelevisionSpeedButton() {
+        if (televisionSpeedButton == null) return;
+        String value = currentPlaybackSpeedLabel();
+        televisionSpeedButton.setText("Speed " + value);
+        televisionSpeedButton.setContentDescription(
+                "Playback speed " + value + ". Activate to cycle playback speed.");
+    }
+
+    private void cycleTelevisionScreenFit() {
+        if (!television || playerView == null) return;
+        int[] modes = {AspectRatioFrameLayout.RESIZE_MODE_FIT,
+                AspectRatioFrameLayout.RESIZE_MODE_FILL,
+                AspectRatioFrameLayout.RESIZE_MODE_ZOOM};
+        int current = 0;
+        for (int i = 0; i < modes.length; i++) {
+            if (modes[i] == screenFitMode) {
+                current = i;
+                break;
+            }
+        }
+        screenFitMode = modes[(current + 1) % modes.length];
+        playerView.setResizeMode(screenFitMode);
+        updateTelevisionFitButton();
+    }
+
+    private void updateTelevisionFitButton() {
+        if (televisionFitButton == null) return;
+        String value = screenFitLabel();
+        televisionFitButton.setText(value);
+        televisionFitButton.setContentDescription(
+                "Screen fit is " + value + ". Activate to cycle screen fit.");
+    }
+
+    private void updateTelevisionSubtitleDelayButton() {
+        if (televisionSubtitleDelayButton == null) return;
+        String label = televisionSubtitleDelayLabel();
+        televisionSubtitleDelayButton.setText(label);
+        televisionSubtitleDelayButton.setContentDescription(
+                "Subtitle delay, " + subtitleDelayHintLabel() + ". Activate to adjust.");
+    }
+
+    private String televisionSubtitleDelayLabel() {
+        if (subtitleDelayMs == 0L) return "Subs 0.00s";
+        String sign = subtitleDelayMs > 0L ? "+" : "−";
+        String value = String.format(Locale.ROOT, "%.2fs",
+                Math.abs(subtitleDelayMs) / 1000f);
+        return "Subs " + sign + value;
+    }
+
+    private void openTelevisionSubtitleDelayDialog() {
+        if (!television || player == null || playerView == null) return;
+        if (settingsDialog != null && settingsDialog.isShowing()) return;
+        main.removeCallbacks(hideControlsTask);
+
+        Dialog dialog = new Dialog(this);
+        settingsDialog = dialog;
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(20), dp(14), dp(20), dp(16));
+        panel.setBackground(roundRect(SURFACE, dp(television ? 0 : 17)));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = text("Subtitle delay", 19, TEXT, true);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+        Button close = button("×", v -> dialog.dismiss());
+        close.setContentDescription("Close subtitle delay controls");
+        header.addView(close, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        panel.addView(header);
+
+        televisionSubtitleDelayValue = text(subtitleDelayHintLabel(), 13, MUTED, false);
+        televisionSubtitleDelayValue.setGravity(Gravity.CENTER);
+        panel.addView(televisionSubtitleDelayValue, marginParams(-1, -2, 0, dp(4), 0, dp(10)));
+
+        LinearLayout adjustments = new LinearLayout(this);
+        adjustments.setGravity(Gravity.CENTER);
+        Button decrease = button("−0.25s", v -> adjustSubtitleDelay(-250L));
+        decrease.setContentDescription("Move subtitles earlier by 0.25 seconds");
+        adjustments.addView(decrease, new LinearLayout.LayoutParams(-2, dp(46)));
+        Button increase = button("+0.25s", v -> adjustSubtitleDelay(250L));
+        increase.setContentDescription("Move subtitles later by 0.25 seconds");
+        LinearLayout.LayoutParams increaseParams = new LinearLayout.LayoutParams(-2, dp(46));
+        increaseParams.leftMargin = dp(8);
+        adjustments.addView(increase, increaseParams);
+        panel.addView(adjustments);
+
+        Button reset = button("Reset", v -> setSubtitleDelay(0L));
+        reset.setContentDescription("Reset subtitle delay");
+        panel.addView(reset, marginParams(-1, dp(46), 0, dp(8), 0, 0));
+
+        dialog.setContentView(panel);
+        dialog.setCancelable(true);
+        dialog.setOnDismissListener(ignored -> {
+            if (settingsDialog == dialog) settingsDialog = null;
+            televisionSubtitleDelayValue = null;
+            main.post(() -> {
+                Button returnFocus = televisionSubtitleDelayButton;
+                if (!isFinishing() && !isDestroyed() && returnFocus != null
+                        && returnFocus.isShown()) returnFocus.requestFocus();
+            });
+            scheduleControlsHide();
+        });
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) {
+            applyImmersiveSystemBars(window);
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.dimAmount = 0.28f;
+            lp.width = Math.min(dp(420), Math.round(
+                    getResources().getDisplayMetrics().widthPixels * 0.70f));
+            lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
+            lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            lp.x = 0;
+            lp.y = dp(104);
+            window.setAttributes(lp);
+            window.setLayout(lp.width, lp.height);
+        }
+        decrease.requestFocus();
+    }
+
     private void openPlaybackSettingsDialog() {
         if (player == null || playerView == null) return;
         if (settingsDialog != null && settingsDialog.isShowing()) return;
@@ -4242,9 +5932,10 @@ public final class OrbitPlayerActivity extends Activity {
         settingsSpeedHint = text(playbackSpeedHintLabel(), 10, MUTED, false);
         speedCopy.addView(settingsSpeedHint);
         speedRow.addView(speedCopy, new LinearLayout.LayoutParams(0, -2, 1f));
-        settingsSpeedButton = button(currentPlaybackSpeedLabel(), v -> showPlaybackSpeedChoices());
-        applySettingsChoiceButton(settingsSpeedButton, "Playback speed",
-                currentPlaybackSpeedLabel(), "player_settings_speed");
+        settingsSpeedButton = button(currentPlaybackSpeedLabel(),
+                v -> cyclePlaybackSpeedInSettings());
+        settingsSpeedButton.setTag("player_settings_speed");
+        updateSettingsSpeedButton();
         speedRow.addView(settingsSpeedButton, new LinearLayout.LayoutParams(dp(112), dp(46)));
         panel.addView(speedRow, marginParams(-1, -2, 0, dp(4), 0, dp(8)));
 
@@ -4256,9 +5947,9 @@ public final class OrbitPlayerActivity extends Activity {
         fitCopy.addView(fitLabel);
         fitCopy.addView(text("Video framing", 10, MUTED, false));
         fitRow.addView(fitCopy, new LinearLayout.LayoutParams(0, -2, 1f));
-        settingsFitButton = button(screenFitLabel(), v -> showScreenFitChoices());
-        applySettingsChoiceButton(settingsFitButton, "Screen fit",
-                screenFitLabel(), "player_settings_fit");
+        settingsFitButton = button(screenFitLabel(), v -> cycleScreenFitInSettings());
+        settingsFitButton.setTag("player_settings_fit");
+        updateSettingsFitButton();
         fitRow.addView(settingsFitButton, new LinearLayout.LayoutParams(dp(112), dp(46)));
         panel.addView(fitRow, marginParams(-1, -2, 0, dp(4), 0, 0));
 
@@ -4342,6 +6033,10 @@ public final class OrbitPlayerActivity extends Activity {
         if (settingsSubtitleDelayHint != null) {
             settingsSubtitleDelayHint.setText(subtitleDelayHintLabel());
         }
+        if (televisionSubtitleDelayValue != null) {
+            televisionSubtitleDelayValue.setText(subtitleDelayHintLabel());
+        }
+        updateTelevisionSubtitleDelayButton();
         if (selectedSubtitleId.startsWith("external:") && currentSource != null
                 && !hasSubtitleId(currentSource, selectedSubtitleId.substring("external:".length()))) {
             selected = "";
@@ -4354,59 +6049,54 @@ public final class OrbitPlayerActivity extends Activity {
         }
     }
 
-    private void showPlaybackSpeedChoices() {
-        final String[] labels = {"1×", "1.25×", "1.5×", "0.75×"};
-        final float[] values = {1f, 1.25f, 1.5f, 0.75f};
-        int selected = 0;
-        for (int i = 0; i < values.length; i++) {
-            if (Math.abs(values[i] - playbackSpeed) < 0.001f) selected = i;
+    private void cyclePlaybackSpeedInSettings() {
+        if (player == null) return;
+        float[] speeds = {1f, 1.25f, 1.5f, 0.75f};
+        int current = 0;
+        for (int i = 0; i < speeds.length; i++) {
+            if (Math.abs(speeds[i] - playbackSpeed) < 0.001f) {
+                current = i;
+                break;
+            }
         }
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("Playback speed")
-                .setSingleChoiceItems(labels, selected, (choiceDialog, which) -> {
-                    playbackSpeed = values[which];
-                    player.setPlaybackParameters(new androidx.media3.common.PlaybackParameters(playbackSpeed, 1f));
-                    if (settingsSpeedButton != null) applySettingsChoiceButton(settingsSpeedButton,
-                            "Playback speed", labels[which], "player_settings_speed");
-                    if (settingsSpeedHint != null) settingsSpeedHint.setText(playbackSpeedHintLabel());
-                    choiceDialog.dismiss();
-                })
-                .setNegativeButton("Close", null)
-                .show();
+        playbackSpeed = speeds[(current + 1) % speeds.length];
+        player.setPlaybackParameters(
+                new androidx.media3.common.PlaybackParameters(playbackSpeed, 1f));
+        updateSettingsSpeedButton();
+        if (settingsSpeedHint != null) settingsSpeedHint.setText(playbackSpeedHintLabel());
     }
 
-    private void showScreenFitChoices() {
-        final String[] labels = {"Fit", "Fill", "Zoom"};
-        final int[] modes = {AspectRatioFrameLayout.RESIZE_MODE_FIT,
-                AspectRatioFrameLayout.RESIZE_MODE_FILL, AspectRatioFrameLayout.RESIZE_MODE_ZOOM};
-        int selected = 0;
-        for (int i = 0; i < modes.length; i++) if (modes[i] == screenFitMode) selected = i;
-        new android.app.AlertDialog.Builder(this)
-                .setTitle("Screen fit")
-                .setSingleChoiceItems(labels, selected, (choiceDialog, which) -> {
-                    screenFitMode = modes[which];
-                    playerView.setResizeMode(screenFitMode);
-                    if (settingsFitButton != null) applySettingsChoiceButton(settingsFitButton,
-                            "Screen fit", labels[which], "player_settings_fit");
-                    choiceDialog.dismiss();
-                })
-                .setNegativeButton("Close", null)
-                .show();
+    private void updateSettingsSpeedButton() {
+        if (settingsSpeedButton == null) return;
+        String value = currentPlaybackSpeedLabel();
+        settingsSpeedButton.setText(value);
+        settingsSpeedButton.setContentDescription(
+                "Playback speed is " + value + ". Tap to cycle playback speed.");
     }
 
-    private void applySettingsChoiceButton(Button choice, String setting, String value, String tag) {
-        choice.setText(value);
-        choice.setTag(tag);
-        choice.setContentDescription(setting + ", " + value + ". Change "
-                + setting.toLowerCase(Locale.ROOT) + ".");
-        Drawable chevron = getDrawable(R.drawable.orbit_chevron_down);
-        if (chevron != null) {
-            chevron = chevron.mutate();
-            chevron.setTint(CHEVRON_COLOR);
-            chevron.setBounds(0, 0, dp(12), dp(12));
-            choice.setCompoundDrawablesRelative(null, null, chevron, null);
-            choice.setCompoundDrawablePadding(dp(7));
+    private void cycleScreenFitInSettings() {
+        if (playerView == null) return;
+        int[] modes = {AspectRatioFrameLayout.RESIZE_MODE_FIT,
+                AspectRatioFrameLayout.RESIZE_MODE_FILL,
+                AspectRatioFrameLayout.RESIZE_MODE_ZOOM};
+        int current = 0;
+        for (int i = 0; i < modes.length; i++) {
+            if (modes[i] == screenFitMode) {
+                current = i;
+                break;
+            }
         }
+        screenFitMode = modes[(current + 1) % modes.length];
+        playerView.setResizeMode(screenFitMode);
+        updateSettingsFitButton();
+    }
+
+    private void updateSettingsFitButton() {
+        if (settingsFitButton == null) return;
+        String value = screenFitLabel();
+        settingsFitButton.setText(value);
+        settingsFitButton.setContentDescription(
+                "Screen fit is " + value + ". Tap to cycle screen fit.");
     }
 
     private String currentPlaybackSpeedLabel() {
@@ -4448,9 +6138,16 @@ public final class OrbitPlayerActivity extends Activity {
         controlsScrim.setVisibility(visibility);
         topBar.setVisibility(visibility);
         bottomBar.setVisibility(visibility);
-        centerControls.setVisibility(visible && player != null && !player.isPlaying() ? View.VISIBLE : visibility);
+        if (centerControls != null) {
+            centerControls.setVisibility(visible && player != null && !player.isPlaying()
+                    ? View.VISIBLE : visibility);
+        }
         infoView.setVisibility(visible && !television ? View.VISIBLE : View.GONE);
-        pauseMetaView.setVisibility(visible && player != null && !player.isPlaying() ? View.VISIBLE : View.GONE);
+        updateTelevisionMetadataVisibility();
+        if (pauseMetaView != null) {
+            pauseMetaView.setVisibility(visible && player != null && !player.isPlaying()
+                    ? View.VISIBLE : View.GONE);
+        }
         if (visible) {
             updateTimeAndPrompts();
             scheduleTimelineRefresh();
@@ -4499,7 +6196,8 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private boolean hasOpenDialog() {
-        return (sourcesDialog != null && sourcesDialog.isShowing())
+        return episodeDrawerPanel != null
+                || (sourcesDialog != null && sourcesDialog.isShowing())
                 || (audioTracksDialog != null && audioTracksDialog.isShowing())
                 || (settingsDialog != null && settingsDialog.isShowing());
     }
@@ -4519,7 +6217,8 @@ public final class OrbitPlayerActivity extends Activity {
         long position = positionMsOverride >= 0L ? positionMsOverride : Math.max(0L, player.getCurrentPosition());
         try {
             SavedTitle title = new SavedTitle(request.media.stableId, request.media.providerId,
-                    request.media.title, request.media.mediaType, "", request.media.posterUri,
+                    request.media.title, request.media.mediaType, request.media.detailUrl,
+                    request.media.posterUri,
                     request.media.year, request.media.summary, request.media.creator);
             String resumeArtworkRef = request.episode.artworkRef;
             if (TextUtils.isEmpty(resumeArtworkRef)
@@ -4599,6 +6298,7 @@ public final class OrbitPlayerActivity extends Activity {
             providerSubtitleRows = null;
             providerSelectionCaption = null;
             providerSourceHeading = null;
+            providerDialogApplyButtonId = View.NO_ID;
             rememberProviderSubtitleRows(null);
             if (dialog.isShowing()) dialog.dismiss();
         }
@@ -4671,18 +6371,233 @@ public final class OrbitPlayerActivity extends Activity {
     private void hideStatus() { if (statusView != null) statusView.setVisibility(View.GONE); }
 
     private void updateTitleAndEpisode() {
+        if (request == null) return;
         if (titleView != null) titleView.setText(request.media.title);
-        if (episodeView != null) {
+        if (episodeView != null && !television) {
             String caption = episodeCaption();
             episodeView.setText(caption);
             episodeView.setVisibility(caption.isEmpty() ? View.GONE : View.VISIBLE);
         }
-        if (bottomEpisodeView != null) bottomEpisodeView.setText(episodeCaption());
+        if (television) {
+            updateTelevisionMetadata();
+            updateMediaLogo();
+        }
+        if (bottomEpisodeView != null) {
+            bottomEpisodeView.setText(episodeCaption());
+            if (television) bottomEpisodeView.setVisibility(View.GONE);
+        }
         updateNextEpisodeButton();
+    }
+
+    private void updateTelevisionMetadata() {
+        if (televisionFactsView == null || televisionSynopsisView == null) return;
+        String date = firstDisplayValue(request.episode.airDate, request.media.releaseDate,
+                request.media.year);
+        String rating = numericScore(firstDisplayValue(
+                request.episode.rating, request.media.rating));
+        String identity;
+        if (request.episode.season > 0 && request.episode.number > 0) {
+            identity = String.format(Locale.ROOT, "S%02dE%02d", request.episode.season,
+                    request.episode.number);
+            if (!request.episode.title.isEmpty()) identity += ": " + request.episode.title;
+        } else if (!request.episode.title.isEmpty()) {
+            identity = request.episode.title;
+        } else {
+            identity = request.media.title;
+        }
+        SpannableStringBuilder facts = new SpannableStringBuilder();
+        if (!date.isEmpty()) facts.append(date);
+        if (!rating.isEmpty()) {
+            if (facts.length() > 0) facts.append("  ·  ");
+            int ratingStarStart = facts.length();
+            facts.append("★ ");
+            facts.setSpan(new ForegroundColorSpan(RATING_STAR_GOLD), ratingStarStart,
+                    ratingStarStart + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            facts.append(rating);
+        }
+        if (facts.length() > 0) facts.append("  ·  ");
+        facts.append(identity);
+        televisionFactsView.setText(facts);
+        boolean hasEpisodeIdentity = !request.episode.id.isEmpty()
+                || !request.episode.title.isEmpty() || request.episode.season > 0
+                || request.episode.number > 0;
+        String episodeOverview = request.episode.overview.trim();
+        String synopsis = hasEpisodeIdentity && !episodeOverview.isEmpty()
+                ? episodeOverview : request.media.summary;
+        televisionSynopsisView.setText(synopsis);
+        televisionSynopsisView.setVisibility(synopsis.trim().isEmpty()
+                ? View.GONE : View.VISIBLE);
+    }
+
+    private void updateTelevisionMetadataVisibility() {
+        if (televisionMetadataBlock == null) return;
+        boolean pausedWithControls = television && controlsVisible
+                && player != null && !player.isPlaying();
+        televisionMetadataBlock.setVisibility(pausedWithControls ? View.VISIBLE : View.GONE);
+    }
+
+    private static String firstDisplayValue(String... values) {
+        if (values == null) return "";
+        for (String value : values) {
+            if (value == null) continue;
+            String normalized = value.trim().replace('\n', ' ').replace('\r', ' ');
+            if (!normalized.isEmpty()) return normalized;
+        }
+        return "";
+    }
+
+    private static String numericScore(String value) {
+        if (TextUtils.isEmpty(value)) return "";
+        Matcher matcher = NUMERIC_SCORE.matcher(value);
+        return matcher.find() ? matcher.group() : "";
+    }
+
+    private void updateMediaLogo() {
+        if (!television || mediaLogoView == null || titleView == null || request == null) return;
+        String logoUri = request.media.logoUri;
+        if (TextUtils.equals(displayedLogoUri, logoUri)) {
+            if (TextUtils.isEmpty(logoUri)) titleView.setVisibility(View.VISIBLE);
+            return;
+        }
+        cancelMediaLogoLoad();
+        displayedLogoUri = logoUri;
+        mediaLogoView.setImageDrawable(null);
+        mediaLogoView.setContentDescription(request.media.title + " logo");
+        titleView.setVisibility(View.VISIBLE);
+        if (TextUtils.isEmpty(logoUri)) return;
+
+        final int generation = logoLoadGeneration;
+        final String title = request.media.title;
+        final String headerOrigin = request.media.logoHeaderOrigin;
+        final Map<String, String> headers = request.media.logoHeaders;
+        try {
+            logoLoadTask = LOGO_EXECUTOR.submit(() -> {
+                Bitmap bitmap = downloadMediaLogo(logoUri, headerOrigin, headers);
+                if (bitmap == null) return;
+                main.post(() -> {
+                    if (generation != logoLoadGeneration || isFinishing()
+                            || mediaLogoView == null || !TextUtils.equals(displayedLogoUri, logoUri)) {
+                        bitmap.recycle();
+                        return;
+                    }
+                    mediaLogoView.setImageBitmap(bitmap);
+                    titleView.setVisibility(View.GONE);
+                    logoLoadTask = null;
+                });
+            });
+        } catch (RuntimeException ignored) {
+            logoLoadTask = null;
+        }
+    }
+
+    private Bitmap downloadMediaLogo(String rawUrl, String headerOriginValue,
+            Map<String, String> headers) {
+        Origin initialOrigin = Origin.parse(rawUrl);
+        Origin permittedHeaderOrigin = Origin.parse(headerOriginValue);
+        if (initialOrigin == null) return null;
+        boolean sendHeaders = "https".equals(initialOrigin.scheme)
+                && initialOrigin.sameAs(permittedHeaderOrigin);
+        String target = rawUrl;
+        for (int redirectCount = 0; redirectCount <= MAX_LOGO_REDIRECTS; redirectCount++) {
+            if (Thread.currentThread().isInterrupted()) return null;
+            Origin currentOrigin = Origin.parse(target);
+            if (currentOrigin == null) return null;
+            HttpURLConnection connection = null;
+            try {
+                connection = (HttpURLConnection) new URL(target).openConnection();
+                connection.setInstanceFollowRedirects(false);
+                connection.setConnectTimeout(5_000);
+                connection.setReadTimeout(7_000);
+                connection.setRequestMethod("GET");
+                connection.setRequestProperty("Accept", "image/*");
+                if (sendHeaders && initialOrigin.sameAs(currentOrigin) && headers != null) {
+                    for (Map.Entry<String, String> entry : headers.entrySet()) {
+                        connection.setRequestProperty(entry.getKey(), entry.getValue());
+                    }
+                }
+                logoConnection = connection;
+                if (Thread.currentThread().isInterrupted()) return null;
+                int status = connection.getResponseCode();
+                if (isLogoRedirect(status)) {
+                    if (redirectCount == MAX_LOGO_REDIRECTS) return null;
+                    String location = connection.getHeaderField("Location");
+                    if (TextUtils.isEmpty(location) || location.length() > 8192) return null;
+                    URI next = new URI(target).resolve(location);
+                    Origin nextOrigin = Origin.parse(next.toString());
+                    if (nextOrigin == null) return null;
+                    if (!currentOrigin.sameAs(nextOrigin)) sendHeaders = false;
+                    target = next.toString();
+                    continue;
+                }
+                if (status < HttpURLConnection.HTTP_OK
+                        || status >= HttpURLConnection.HTTP_MULT_CHOICE) return null;
+                long declaredLength = contentLength(connection.getHeaderField("Content-Length"));
+                if (declaredLength > MAX_LOGO_BYTES) return null;
+                try (InputStream input = connection.getInputStream();
+                     ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                    byte[] buffer = new byte[8192];
+                    int total = 0;
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        if (Thread.currentThread().isInterrupted()) return null;
+                        if (count > MAX_LOGO_BYTES - total) return null;
+                        output.write(buffer, 0, count);
+                        total += count;
+                    }
+                    return decodeMediaLogo(output.toByteArray());
+                }
+            } catch (Exception ignored) {
+                return null;
+            } finally {
+                if (connection != null) {
+                    connection.disconnect();
+                    if (logoConnection == connection) logoConnection = null;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isLogoRedirect(int status) {
+        return status == HttpURLConnection.HTTP_MOVED_PERM
+                || status == HttpURLConnection.HTTP_MOVED_TEMP
+                || status == HttpURLConnection.HTTP_SEE_OTHER
+                || status == 307 || status == 308;
+    }
+
+    private static long contentLength(String value) {
+        if (TextUtils.isEmpty(value)) return -1L;
+        try { return Math.max(-1L, Long.parseLong(value.trim())); }
+        catch (NumberFormatException ignored) { return -1L; }
+    }
+
+    private static Bitmap decodeMediaLogo(byte[] bytes) {
+        if (bytes == null || bytes.length == 0 || bytes.length > MAX_LOGO_BYTES) return null;
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = 1;
+        while (bounds.outWidth / options.inSampleSize > 1600
+                || bounds.outHeight / options.inSampleSize > 500) {
+            options.inSampleSize *= 2;
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+    }
+
+    private void cancelMediaLogoLoad() {
+        logoLoadGeneration++;
+        if (logoLoadTask != null) logoLoadTask.cancel(true);
+        logoLoadTask = null;
+        HttpURLConnection connection = logoConnection;
+        logoConnection = null;
+        if (connection != null) connection.disconnect();
     }
 
     private void updateNextEpisodeButton() {
         if (nextEpisodeButton == null) {
+            updateEpisodeCatalogueButton();
             updatePictureInPictureParams();
             return;
         }
@@ -4708,6 +6623,7 @@ public final class OrbitPlayerActivity extends Activity {
             restoreNextEpisodeFocus = false;
             restoreRestartFocus = true;
         }
+        updateEpisodeCatalogueButton();
         restorePendingNavigationFocus();
         updatePictureInPictureParams();
     }
@@ -4778,19 +6694,29 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private String sourceCaption(PlaybackRequest.Source source) {
-        return safeLabel(source.label) + (source.mimeType.isEmpty() ? "" : " · " + source.mimeType);
+        return safeLabel(source.label);
     }
 
     private String subtitleCaption(String subtitleId) {
         if (subtitleId == null || subtitleId.isEmpty()) return " · Subtitles off";
         if (subtitleId.startsWith("external:")) {
             String id = subtitleId.substring("external:".length());
-            for (PlaybackRequest.Subtitle subtitle : dialogSource == null ? currentSource.subtitles : dialogSource.subtitles) {
-                if (subtitle.id.equals(id)) return " · " + safeLabel(subtitle.label);
+            PlaybackRequest.Source source = dialogSource == null ? currentSource : dialogSource;
+            List<TrackChoice> embedded = visibleEmbeddedSubtitleChoices(source);
+            List<String> names = subtitleDisplayNames(source, embedded);
+            for (int i = 0; i < source.subtitles.size(); i++) {
+                PlaybackRequest.Subtitle subtitle = source.subtitles.get(i);
+                if (subtitle.id.equals(id)) {
+                    return " · " + names.get(i);
+                }
             }
         }
-        for (TrackChoice choice : getTrackChoices(C.TRACK_TYPE_TEXT)) if (choice.choiceId.equals(subtitleId)) {
-            return " · " + choice.name;
+        List<TrackChoice> embedded = visibleEmbeddedSubtitleChoices(currentSource);
+        List<String> names = subtitleDisplayNames(currentSource, embedded);
+        for (int i = 0; i < embedded.size(); i++) {
+            if (embedded.get(i).choiceId.equals(subtitleId)) {
+                return " · " + names.get(currentSource.subtitles.size() + i);
+            }
         }
         return " · Subtitle selected";
     }
@@ -5679,6 +7605,21 @@ public final class OrbitPlayerActivity extends Activity {
         }
     }
 
+    private final class BoundedTrackScrollView extends ScrollView {
+        private final int maxHeight;
+
+        BoundedTrackScrollView(Context context, int maxHeight) {
+            super(context);
+            this.maxHeight = Math.max(1, maxHeight);
+        }
+
+        @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int availableHeight = MeasureSpec.getSize(heightMeasureSpec);
+            int limit = availableHeight == 0 ? maxHeight : Math.min(maxHeight, availableHeight);
+            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST));
+        }
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
@@ -5792,6 +7733,11 @@ public final class OrbitPlayerActivity extends Activity {
 
     @Override protected void onDestroy() {
         unregisterApi33BackCallback();
+        cancelMediaLogoLoad();
+        episodeArtworkGeneration++;
+        cancelEpisodeDrawerThumbnailLoads();
+        episodeDrawerTmdbArtwork.clear();
+        episodeDrawerTmdbArtworkCheckedSeasons.clear();
         cancelDeferredTrailerResolution();
         resetSeekPreviewForSource();
         synchronized (PIP_ACTIVITY_LOCK) {

@@ -552,7 +552,7 @@
     }
 
     // Panel toggles
-    const panels = ['qualityServerPopover','audioSubsPopover','episodesPanel','chaptersPanel','serversPanel','subsPanel','settingsPanel','qualityPanel','audioPanel','speedPanel','aspectPanel'];
+    const panels = ['sourcesPopover','tracksPopover','ccPopover','episodesPanel','chaptersPanel','serversPanel','subsPanel','settingsPanel','qualityPanel','audioPanel','speedPanel','aspectPanel'];
 
     // SVG Icons
     const SVGS = {
@@ -786,8 +786,9 @@
         const returnFocusTarget = focusedPanel ? panelReturnFocus.get(focusedPanel.id) : null;
         panels.forEach(id => document.getElementById(id)?.classList.remove('open'));
         document.getElementById('playerModalBackdrop')?.classList.remove('active');
-        document.getElementById('qualityServerBtn')?.classList.remove('active');
-        document.getElementById('audioSubsBtn')?.classList.remove('active');
+        document.getElementById('sourcesBtn')?.classList.remove('active');
+        document.getElementById('tracksBtn')?.classList.remove('active');
+        document.getElementById('ccBtn')?.classList.remove('active');
         if (typeof switchToSubTracksView === 'function') switchToSubTracksView();
         isMenuOpen = false;
         showControls();
@@ -810,10 +811,12 @@
             el.classList.add('open');
             document.getElementById('playerModalBackdrop')?.classList.add('active');
             isMenuOpen = true;
-            if (id === 'qualityServerPopover') {
-                document.getElementById('qualityServerBtn')?.classList.add('active');
-            } else if (id === 'audioSubsPopover') {
-                document.getElementById('audioSubsBtn')?.classList.add('active');
+            if (id === 'sourcesPopover') {
+                document.getElementById('sourcesBtn')?.classList.add('active');
+            } else if (id === 'tracksPopover') {
+                document.getElementById('tracksBtn')?.classList.add('active');
+            } else if (id === 'ccPopover') {
+                document.getElementById('ccBtn')?.classList.add('active');
             } else if (id === 'episodesPanel') {
                 if (typeof renderFilteredEpisodes === 'function' && typeof currentSelectedSeason !== 'undefined') {
                     renderFilteredEpisodes(currentSelectedSeason, typeof currentSelectedChunk !== 'undefined' ? currentSelectedChunk : -1);
@@ -2498,8 +2501,10 @@
             linksData = [];
             const serverSub = document.getElementById('serverSubtitle');
             if (serverSub) serverSub.innerText = '0 sources available';
+            const filterWrap = document.getElementById('serversFilterWrap');
+            if (filterWrap) filterWrap.style.display = 'none';
             const sList = document.getElementById('serversList');
-            if (sList) sList.innerHTML = '';
+            if (sList) sList.innerHTML = '<div style="padding:20px;text-align:center;color:rgba(255,255,255,0.5);">No provider links available.</div>';
         }
         // Audio Tracks
         let audioHtml = '';
@@ -2512,101 +2517,109 @@
                 renderedAudioNames.add(displayName.toLowerCase().trim());
                 const normalized = normalizeAudioName(displayName);
                 if (normalized) renderedAudioNames.add(normalized);
+                const isSelected = t.isSelected && !meta.activeLazyAudioTrackUrl;
 
                 audioHtml += `
-                    <div class="track-item ${t.isSelected ? 'active' : ''}" onclick="send('setAudioTrack','${t.id}');closeAllPanels();">
-                        <span class="track-check">${t.isSelected ? SVGS.check : ''}</span>
-                        <span class="track-name">${displayName}</span>
+                    <div class="track-item ${isSelected ? 'active' : ''}" onclick="send('setAudioTrack','${t.id}');closeAllPanels();">
+                        <span class="track-check">${isSelected ? SVGS.check : ''}</span>
+                        <span class="track-name">${escapeHtml(displayName)}</span>
                     </div>`;
             }
         }
 
         // 2. Lazy Proxy Audio Tracks (available alternative languages)
         if (meta.lazyAudioTracks && meta.lazyAudioTracks.length > 0) {
-            for (const t of meta.lazyAudioTracks) {
-                const displayName = t.name;
+            meta.lazyAudioTracks.forEach((t, index) => {
+                const displayName = t.name || ('Audio ' + (index + 1));
                 const normalized = normalizeAudioName(displayName);
-                const isAlreadyAttached = (meta.activeLazyAudioTrackUrl && meta.activeLazyAudioTrackUrl === t.url);
+                const isActive = meta.activeLazyAudioTrackUrl === t.url;
                 const isNameRendered = renderedAudioNames.has(displayName.toLowerCase().trim()) || (normalized && renderedAudioNames.has(normalized));
 
-                if (!isAlreadyAttached && !isNameRendered) {
+                if (isActive || !isNameRendered) {
                     audioHtml += `
-                        <div class="track-item" onclick="send('loadLazyAudioTrack','${t.url}');closeAllPanels();">
-                            <span class="track-check"></span>
-                            <span class="track-name">${displayName}</span>
+                        <div class="track-item ${isActive ? 'active' : ''}" onclick="send('loadLazyAudioTrack','${t.url}');closeAllPanels();">
+                            <span class="track-check">${isActive ? SVGS.check : ''}</span>
+                            <span class="track-name">${escapeHtml(displayName)}</span>
                         </div>`;
                 }
-            }
+            });
         }
         const audioListElem = document.getElementById('audioList');
         if (audioListElem) audioListElem.innerHTML = audioHtml || `<div style="padding:10px 20px;font-size:13px;color:#666;">No audio tracks</div>`;
 
-        // Video Tracks (Qualities)
+        // Video renditions and player video tracks for this link
         let videoHtml = '';
         const renderedVideoNames = new Set();
+        const lazyVideoTracks = Array.isArray(meta.lazyVideoTracks) ? meta.lazyVideoTracks : [];
+        const nativeVideoTracks = (Array.isArray(meta.videoTracks) ? meta.videoTracks : [])
+            .filter(t => !/\.(png|jpe?g|webp|bmp|gif)$/i.test(t.name || ''));
 
-        // 1. Lazy Video Quality Variants (from HLS / DASH manifests)
-        if (meta.lazyVideoTracks && meta.lazyVideoTracks.length > 0) {
-            const anyMatched = meta.lazyVideoTracks.some(t => isTrackMatchingResolution(t.name, t.url, meta));
+        if (lazyVideoTracks.length > 0) {
+            videoHtml += '<div class="track-list-section-label">Stream renditions</div>';
+            let activeLazyVideoIndex = lazyVideoTracks.findIndex(t => meta.activeLazyVideoTrackUrl && t.url === meta.activeLazyVideoTrackUrl);
+            if (activeLazyVideoIndex < 0) {
+                activeLazyVideoIndex = lazyVideoTracks.findIndex(t => isTrackMatchingResolution(t.name, t.url, meta));
+            }
 
-            meta.lazyVideoTracks.forEach((t, index) => {
-                const displayName = t.name;
+            lazyVideoTracks.forEach((t, index) => {
+                const displayName = t.name || ('Video ' + (index + 1));
                 renderedVideoNames.add(displayName.toLowerCase().trim());
                 const hd = isTrackHD(displayName, meta);
                 const resBadge = `<span class="srv-badge ${hd ? 'hd' : 'sd'}">${hd ? 'HD' : 'SD'}</span>`;
-                
-                const isActive = anyMatched 
-                    ? isTrackMatchingResolution(t.name, t.url, meta)
-                    : (index === 0);
+                const isActive = index === activeLazyVideoIndex;
                     
                 videoHtml += `
                     <div class="track-item ${isActive ? 'active' : ''}" onclick="send('loadLazyVideoTrack','${t.url}');closeAllPanels();">
                         <span class="track-check">${isActive ? SVGS.check : ''}</span>
-                        <span class="track-name">${displayName} ${resBadge}</span>
+                        <span class="track-name">${escapeHtml(displayName)} ${resBadge}</span>
                     </div>`;
             });
         }
 
-        // 2. Native MPV Video Tracks (if multiple native video tracks exist)
-        if (meta.videoTracks && meta.videoTracks.length > 1) {
-            for (const t of meta.videoTracks) {
-                const displayName = t.name || ('Track ' + t.id);
-                if (!renderedVideoNames.has(displayName.toLowerCase().trim())) {
-                    const hd = isTrackHD(displayName, meta);
-                    const resBadge = `<span class="srv-badge ${hd ? 'hd' : 'sd'}">${hd ? 'HD' : 'SD'}</span>`;
-                    videoHtml += `
-                        <div class="track-item ${t.isSelected ? 'active' : ''}" onclick="send('setVideoTrack','${t.id}');closeAllPanels();">
-                            <span class="track-check">${t.isSelected ? SVGS.check : ''}</span>
-                            <span class="track-name">${displayName} ${resBadge}</span>
-                        </div>`;
-                }
-            }
-        } else if (meta.videoTracks && meta.videoTracks.length === 1 && videoHtml === '') {
-            const t = meta.videoTracks[0];
-            const displayName = meta.resolution || t.name || 'Auto';
-            const hd = isTrackHD(displayName, meta);
-            const resBadge = `<span class="srv-badge ${hd ? 'hd' : 'sd'}">${hd ? 'HD' : 'SD'}</span>`;
-            videoHtml += `
-                <div class="track-item active" onclick="send('setVideoTrack','${t.id}');closeAllPanels();">
-                    <span class="track-check">${SVGS.check}</span>
-                    <span class="track-name">${displayName} ${resBadge}</span>
-                </div>`;
+        if (nativeVideoTracks.length > 0) {
+            if (lazyVideoTracks.length > 0) videoHtml += '<div class="track-list-section-label">Player video tracks</div>';
+            nativeVideoTracks.forEach(t => {
+                const rawName = nativeVideoTracks.length === 1 && meta.resolution
+                    ? formatResolutionLabel(meta.resolution)
+                    : (t.name || ('Track ' + t.id));
+                const normalizedName = rawName.toLowerCase().trim();
+                const hasDuplicateName = renderedVideoNames.has(normalizedName);
+                const displayName = hasDuplicateName ? `${rawName} · Player track` : rawName;
+                renderedVideoNames.add(normalizedName);
+                const hd = isTrackHD(rawName, meta);
+                const resBadge = `<span class="srv-badge ${hd ? 'hd' : 'sd'}">${hd ? 'HD' : 'SD'}</span>`;
+                const isSelected = Boolean(t.isSelected) && !meta.activeLazyVideoTrackUrl;
+                videoHtml += `
+                    <div class="track-item ${isSelected ? 'active' : ''}" onclick="send('setVideoTrack','${t.id}');closeAllPanels();">
+                        <span class="track-check">${isSelected ? SVGS.check : ''}</span>
+                        <span class="track-name">${escapeHtml(displayName)} ${resBadge}</span>
+                    </div>`;
+            });
         }
         const videoListElem = document.getElementById('videoList');
-        if (videoListElem) videoListElem.innerHTML = videoHtml || `<div style="padding:10px 20px;font-size:13px;color:#666;">Auto (Default)</div>`;
+        if (videoListElem) videoListElem.innerHTML = videoHtml || `<div style="padding:10px 20px;font-size:13px;color:#888;">No video renditions available</div>`;
 
-        // Update the capsule button badge with the active resolution or 'Auto'
+        // Update the Tracks button badge with the active resolution or 'Auto'
         let activeQualityLabel = 'Auto';
         if (meta.resolution) {
             activeQualityLabel = formatResolutionLabel(meta.resolution);
+        } else if (meta.activeLazyVideoTrackUrl) {
+            const activeLazy = lazyVideoTracks.find(t => t.url === meta.activeLazyVideoTrackUrl);
+            if (activeLazy?.name) activeQualityLabel = activeLazy.name;
         } else if (meta.videoTracks && meta.videoTracks.length > 0) {
             const sel = meta.videoTracks.find(t => t.isSelected);
             if (sel && sel.name) activeQualityLabel = sel.name;
         }
-        const qBadge = document.getElementById('qualityServerBadge');
+        const qBadge = document.getElementById('tracksBadge');
         if (qBadge) {
             qBadge.innerText = activeQualityLabel;
             qBadge.title = meta.resolution || activeQualityLabel;
+        }
+        const tracksButton = document.getElementById('tracksBtn');
+        if (tracksButton) {
+            const currentVideoLabel = activeQualityLabel === 'Auto' ? 'Auto video quality' : `Current video quality: ${activeQualityLabel}`;
+            tracksButton.title = `Video and audio tracks. ${currentVideoLabel}.`;
+            tracksButton.setAttribute('aria-label', `Video and audio tracks. ${currentVideoLabel}.`);
         }
 
         // Subtitle Tracks
@@ -2617,8 +2630,8 @@
                     <span class="sub-name">Off</span>
                 </div>`;
         if (meta.subTracks && meta.subTracks.length > 0) {
-            subHtml += meta.subTracks.map(t => {
-                const displayName = t.name || ('Track ' + t.id);
+            subHtml += meta.subTracks.map((t, index) => {
+                const displayName = escapeHtml(t.name || ('Subtitle ' + (index + 1)));
                 return `
                     <div class="sub-item ${t.isSelected ? 'active' : ''}" onclick="send('setSubtitleTrack','${t.id}');closeAllPanels();">
                         <span class="check-icon">${t.isSelected ? SVGS.check : ''}</span>
@@ -2627,12 +2640,10 @@
             }).join('');
         }
         if (meta.lazySubTracks && meta.lazySubTracks.length > 0) {
-            // Deduplicate against the already rendered native tracks to prevent lazy duplicates
-            const lazyUnique = meta.lazySubTracks.filter(t => !subHtml.includes(t.name));
-            subHtml += lazyUnique.map(t => `
+            subHtml += meta.lazySubTracks.map((t, index) => `
                 <div class="sub-item" onclick="send('loadLazySubtitleTrack','${t.url}');closeAllPanels();">
                     <span class="check-icon"></span>
-                    <span class="sub-name">${t.name}</span>
+                    <span class="sub-name">${escapeHtml(t.name || ('Subtitle ' + (index + 1)))}</span>
                 </div>`).join('');
         }
 
@@ -3523,11 +3534,11 @@
     window.updateSearchTypeBadge = updateSearchTypeBadge;
 
     const switchToSubSearchView = (autoTriggerSearch = false) => {
-        const tracksHeader = document.getElementById('audioSubsTracksHeader');
-        const searchHeader = document.getElementById('audioSubsSearchHeader');
-        const tracksView = document.getElementById('audioSubsTracksView');
-        const tracksFooter = document.getElementById('audioSubsTracksFooter');
-        const searchView = document.getElementById('audioSubsSearchView');
+        const tracksHeader = document.getElementById('ccTracksHeader');
+        const searchHeader = document.getElementById('ccSearchHeader');
+        const tracksView = document.getElementById('ccTracksView');
+        const tracksFooter = document.getElementById('ccTracksFooter');
+        const searchView = document.getElementById('ccSearchView');
 
         if (tracksHeader) tracksHeader.style.display = 'none';
         if (tracksView) tracksView.style.display = 'none';
@@ -3610,11 +3621,11 @@
     window.switchToSubSearchView = switchToSubSearchView;
 
     const switchToSubTracksView = () => {
-        const tracksHeader = document.getElementById('audioSubsTracksHeader');
-        const searchHeader = document.getElementById('audioSubsSearchHeader');
-        const tracksView = document.getElementById('audioSubsTracksView');
-        const tracksFooter = document.getElementById('audioSubsTracksFooter');
-        const searchView = document.getElementById('audioSubsSearchView');
+        const tracksHeader = document.getElementById('ccTracksHeader');
+        const searchHeader = document.getElementById('ccSearchHeader');
+        const tracksView = document.getElementById('ccTracksView');
+        const tracksFooter = document.getElementById('ccTracksFooter');
+        const searchView = document.getElementById('ccSearchView');
         const langPopover = document.getElementById('customLangPopover');
 
         if (searchHeader) searchHeader.style.display = 'none';
@@ -3628,9 +3639,9 @@
     window.switchToSubTracksView = switchToSubTracksView;
 
     window.openSubSearchModal = (autoSearch = false) => {
-        const popover = document.getElementById('audioSubsPopover');
+        const popover = document.getElementById('ccPopover');
         if (popover && !popover.classList.contains('open')) {
-            togglePanel('audioSubsPopover');
+            togglePanel('ccPopover');
         }
         switchToSubSearchView(autoSearch);
     };
@@ -4012,7 +4023,7 @@
     });
     document.getElementById('probingServersBtn')?.addEventListener('click', e => {
         e.stopPropagation();
-        togglePanel('serversPanel');
+        togglePanel('sourcesPopover');
     });
     document.getElementById('probingCopyDiagBtn')?.addEventListener('click', e => {
         e.stopPropagation();
@@ -4080,40 +4091,29 @@
 
     episodesBtn.addEventListener('click', e => { e.stopPropagation(); togglePanel('episodesPanel'); });
     chaptersBtn?.addEventListener('click', e => { e.stopPropagation(); togglePanel('chaptersPanel'); });
-    document.getElementById('serversBtn')?.addEventListener('click', e => { e.stopPropagation(); togglePanel('serversPanel'); });
-    document.getElementById('subtitlesBtn')?.addEventListener('click', e => { e.stopPropagation(); togglePanel('subsPanel'); });
+    document.getElementById('serversBtn')?.addEventListener('click', e => { e.stopPropagation(); togglePanel('sourcesPopover'); });
+    document.getElementById('subtitlesBtn')?.addEventListener('click', e => { e.stopPropagation(); togglePanel('ccPopover'); });
     document.getElementById('settingsBtn')?.addEventListener('click', e => { e.stopPropagation(); togglePanel('settingsPanel'); });
-    document.getElementById('qualityBtn')?.addEventListener('click', e => { e.stopPropagation(); togglePanel('qualityPanel'); });
-    document.getElementById('audioBtn')?.addEventListener('click', e => { e.stopPropagation(); togglePanel('audioPanel'); });
+    document.getElementById('qualityBtn')?.addEventListener('click', e => { e.stopPropagation(); togglePanel('tracksPopover'); });
+    document.getElementById('audioBtn')?.addEventListener('click', e => { e.stopPropagation(); togglePanel('tracksPopover'); });
     document.getElementById('speedBtn')?.addEventListener('click', e => { e.stopPropagation(); togglePanel('speedPanel'); });
     document.getElementById('aspectBtn')?.addEventListener('click', e => { e.stopPropagation(); togglePanel('aspectPanel'); });
 
-    // Capsule Buttons (Quality & Server, Audio & Subtitles)
-    document.getElementById('qualityServerBtn')?.addEventListener('click', e => {
+    // Player track and source controls
+    document.getElementById('sourcesBtn')?.addEventListener('click', e => {
         e.stopPropagation();
-        togglePanel('qualityServerPopover');
+        togglePanel('sourcesPopover');
     });
-    document.getElementById('audioSubsBtn')?.addEventListener('click', e => {
+    document.getElementById('tracksBtn')?.addEventListener('click', e => {
         e.stopPropagation();
-        togglePanel('audioSubsPopover');
+        togglePanel('tracksPopover');
+    });
+    document.getElementById('ccBtn')?.addEventListener('click', e => {
+        e.stopPropagation();
+        togglePanel('ccPopover');
     });
 
-    // Popover inline controls: Speed chips, Gear, Upload sub, Sub search, Customize
-    document.querySelectorAll('#speedChipsRow .cs-speed-chip').forEach(chip => {
-        chip.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const sp = parseFloat(chip.dataset.speed);
-            if (!isNaN(sp)) {
-                send('setSpeed', sp);
-                if (typeof syncSpeedBadge === 'function') syncSpeedBadge(sp);
-            }
-        });
-    });
-    document.getElementById('popoverGearBtn')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        closeAllPanels();
-        togglePanel('settingsPanel');
-    });
+    // Subtitle controls: upload a file, search online, or adjust appearance
     document.getElementById('uploadSubBtn')?.addEventListener('click', (e) => {
         e.stopPropagation();
         closeAllPanels();
@@ -4491,7 +4491,7 @@
         if (speedSliderVal) speedSliderVal.innerText = valStr + "×";
 
         // Sync speed chips active state
-        document.querySelectorAll('#speedChipsRow .cs-speed-chip, #speedChips .chip').forEach(chip => {
+        document.querySelectorAll('#speedChips .chip').forEach(chip => {
             const sp = parseFloat(chip.dataset.speed);
             const isSelected = Math.abs(val - sp) < 0.01;
             chip.classList.toggle('active', isSelected);
@@ -5131,8 +5131,8 @@
                 </div>`;
 
             if (meta.subTracks && meta.subTracks.length > 0) {
-                for (const t of meta.subTracks) {
-                    const name = t.name || ('Track ' + t.id);
+                for (const [index, t] of meta.subTracks.entries()) {
+                    const name = escapeHtml(t.name || ('Subtitle ' + (index + 1)));
                     html += `
                         <div class="ctx-sub-item ${t.isSelected ? 'active' : ''}" onclick="send('setSubtitleTrack','${t.id}');closeContextMenu();">
                             <span>${name}</span>
@@ -5142,16 +5142,13 @@
             }
 
             if (meta.lazySubTracks && meta.lazySubTracks.length > 0) {
-                const renderedSubNames = new Set(meta.subTracks ? meta.subTracks.map(t => (t.name || '').toLowerCase().trim()) : []);
                 for (const t of meta.lazySubTracks) {
-                    const name = t.name;
-                    if (!renderedSubNames.has(name.toLowerCase().trim())) {
-                        html += `
-                            <div class="ctx-sub-item" onclick="send('loadLazySubtitleTrack','${t.url}');closeContextMenu();">
-                                <span>${name}</span>
-                                <span class="ctx-sub-check"></span>
-                            </div>`;
-                    }
+                    const name = escapeHtml(t.name || 'Subtitle');
+                    html += `
+                        <div class="ctx-sub-item" onclick="send('loadLazySubtitleTrack','${t.url}');closeContextMenu();">
+                            <span>${name}</span>
+                            <span class="ctx-sub-check"></span>
+                        </div>`;
                 }
             }
 

@@ -16,9 +16,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream3.desktop.ui.screens.QualitySelector
+import com.lagradost.cloudstream3.desktop.ui.screens.links.StreamLinkLabelFormatter
 import com.lagradost.cloudstream3.utils.ExtractorLink
 
 @Composable
@@ -28,6 +30,7 @@ fun SourcesOverlay(
     failedLinks: Map<Int, String> = emptyMap(),
     onLinkSelected: (Int) -> Unit,
     onClose: () -> Unit,
+    isP2pEnabled: Boolean? = null,
 ) {
     var selectedQuality by remember { mutableStateOf<Int?>(null) }
 
@@ -99,6 +102,10 @@ fun SourcesOverlay(
                 ) { i ->
                     val (originalIndex, link) = filteredLinks[i]
                     val isSelected = originalIndex == currentIndex
+                    val label = remember(link, isP2pEnabled) {
+                        StreamLinkLabelFormatter.format(link, isP2pEnabled)
+                    }
+                    val isP2pOff = StreamLinkLabelFormatter.isTorrent(link) && isP2pEnabled == false
 
                     Row(
                         modifier = Modifier
@@ -115,23 +122,18 @@ fun SourcesOverlay(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = link.name,
-                                color = if (failedLinks.containsKey(originalIndex)) Color.Red else Color.White,
+                                text = label,
+                                color = when {
+                                    failedLinks.containsKey(originalIndex) -> Color.Red
+                                    isP2pOff -> Color(0xFFF59E0B)
+                                    else -> Color.White
+                                },
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                overflow = TextOverflow.Ellipsis,
+                                softWrap = false,
                             )
-                            if (link.url.isNotBlank()) {
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = link.url,
-                                    color = if (failedLinks.containsKey(originalIndex)) Color.Red.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.5f),
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                )
-                            }
                         }
 
                         if (failedLinks.containsKey(originalIndex)) {

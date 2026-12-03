@@ -107,6 +107,7 @@ fun HomeHistoryRow(
             CategoryRowWithHeader(
                 title = "Continue Watching",
                 itemCount = currentList.size,
+                isHomeNavigationRow = true,
                 onViewAll = onViewAllClick,
                 rowContentPadding = androidx.compose.foundation.layout.PaddingValues(
                     start = paddingStart,
@@ -172,6 +173,7 @@ fun HomeHistoryRow(
                                         com.lagradost.cloudstream3.desktop.ui.GlobalMediaLauncher.playNetworkStreamHistory(history)
                                     }
                                 },
+                                keyboardRowIndex = index,
                             )
                         }
                         com.lagradost.cloudstream3.desktop.ui.theme.ContinueWatchingStyle.DETAILED -> {
@@ -203,6 +205,7 @@ fun HomeHistoryRow(
                                         com.lagradost.cloudstream3.desktop.ui.GlobalMediaLauncher.playNetworkStreamHistory(history)
                                     }
                                 },
+                                keyboardRowIndex = index,
                             )
                         }
                         com.lagradost.cloudstream3.desktop.ui.theme.ContinueWatchingStyle.THUMBNAIL -> {
@@ -235,6 +238,7 @@ fun HomeHistoryRow(
                                         com.lagradost.cloudstream3.desktop.ui.GlobalMediaLauncher.playNetworkStreamHistory(history)
                                     }
                                 },
+                                keyboardRowIndex = index,
                             )
                         }
                     }

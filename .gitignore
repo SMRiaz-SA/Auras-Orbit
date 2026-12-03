@@ -2,6 +2,7 @@
 .gradle
 build/
 **/build/
+desktop-app/build-local-*/
 **/bin/
 **/out/
 

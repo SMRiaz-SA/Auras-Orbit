@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -63,6 +64,7 @@ fun WatchHistoryCard(
     onClick: () -> Unit,
     onPlayClick: (() -> Unit)? = null,
     onPrimaryClick: (() -> Unit)? = null,
+    keyboardRowIndex: Int? = null,
 ) {
     val style = LocalPosterCardStyle.current
     val posterHoverGlowEnabled = style.hoverGlowEnabled
@@ -70,6 +72,7 @@ fun WatchHistoryCard(
     val shape = remember(style.roundingDp) { RoundedCornerShape(style.roundingDp.dp) }
 
     val interactionSource = remember { MutableInteractionSource() }
+    val keyboardFocusRequester = remember { FocusRequester() }
     val isHovered by interactionSource.collectIsHoveredAsState()
     val scale by animateFloatAsState(
         targetValue = if (isHovered) 1.03f else 1f,
@@ -146,6 +149,13 @@ fun WatchHistoryCard(
                 .fillMaxWidth()
                 .then(if (isHovered) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape) else Modifier)
                 .clip(shape)
+                .desktopKeyboardAction(
+                    onActivate = { (currentOnPrimaryClick ?: currentOnClick).invoke() },
+                    shape = shape,
+                    focusRequester = keyboardFocusRequester,
+                    rowIndex = keyboardRowIndex,
+                    interactionSource = interactionSource,
+                )
                 .hoverable(interactionSource)
                 .onGloballyPositioned { coordinates ->
                     boundsHolder.bounds = Rect(
@@ -168,6 +178,7 @@ fun WatchHistoryCard(
                                         onPlayClick = currentOnPlayClick,
                                     )
                                 } else if (event.button == PointerButton.Primary) {
+                                    keyboardFocusRequester.requestFocus()
                                     (currentOnPrimaryClick ?: currentOnClick).invoke()
                                 }
                             }
@@ -405,6 +416,7 @@ fun WatchHistoryCardDetailed(
     onClick: () -> Unit,
     onPlayClick: (() -> Unit)? = null,
     onPrimaryClick: (() -> Unit)? = null,
+    keyboardRowIndex: Int? = null,
 ) {
     val style = LocalPosterCardStyle.current
     val posterHoverGlowEnabled = style.hoverGlowEnabled
@@ -413,6 +425,7 @@ fun WatchHistoryCardDetailed(
     val cardShape = remember(style.roundingDp) { RoundedCornerShape(style.roundingDp.dp + 2.dp) }
 
     val interactionSource = remember { MutableInteractionSource() }
+    val keyboardFocusRequester = remember { FocusRequester() }
     val isHovered by interactionSource.collectIsHoveredAsState()
     val scale by animateFloatAsState(
         targetValue = if (isHovered) 1.025f else 1f,
@@ -485,6 +498,13 @@ fun WatchHistoryCardDetailed(
                 .fillMaxSize()
                 .then(if (isHovered) Modifier.border(2.dp, primary, cardShape) else Modifier)
                 .clip(cardShape)
+                .desktopKeyboardAction(
+                    onActivate = { (currentOnPrimaryClick ?: currentOnClick).invoke() },
+                    shape = cardShape,
+                    focusRequester = keyboardFocusRequester,
+                    rowIndex = keyboardRowIndex,
+                    interactionSource = interactionSource,
+                )
                 .background(backgroundColor)
                 .hoverable(interactionSource)
                 .onGloballyPositioned { coordinates ->
@@ -508,6 +528,7 @@ fun WatchHistoryCardDetailed(
                                         onPlayClick = currentOnPlayClick,
                                     )
                                 } else if (event.button == PointerButton.Primary) {
+                                    keyboardFocusRequester.requestFocus()
                                     (currentOnPrimaryClick ?: currentOnClick).invoke()
                                 }
                             }

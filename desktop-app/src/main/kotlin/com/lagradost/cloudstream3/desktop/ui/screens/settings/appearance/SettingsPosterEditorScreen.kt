@@ -383,6 +383,7 @@ fun SettingsPosterEditorScreen(onBack: () -> Unit = {}) {
                             itemWidth = optimalItemWidth,
                             onClick = {},
                             onPlayClick = {},
+                            keyboardRowIndex = index,
                         )
                     }
                 }
@@ -414,6 +415,7 @@ fun SettingsPosterEditorScreen(onBack: () -> Unit = {}) {
                             itemWidth = optimalItemWidth,
                             onClick = {},
                             onPlayClick = {},
+                            keyboardRowIndex = index,
                         )
                     }
                 }

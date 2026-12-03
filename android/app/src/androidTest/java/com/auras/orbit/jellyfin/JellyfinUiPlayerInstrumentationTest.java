@@ -350,7 +350,21 @@ public final class JellyfinUiPlayerInstrumentationTest {
         capture("title-details");
 
         System.out.println("JELLYFIN_UI_PHASE play-action");
-        clickExact("Play");
+        android.app.Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        android.app.Instrumentation.ActivityMonitor playerMonitor = instrumentation.addMonitor(
+                OrbitPlayerActivity.class.getName(), null, false);
+        OrbitPlayerActivity playerActivity = null;
+        try {
+            clickExact("Play");
+            Activity startedPlayer = instrumentation.waitForMonitorWithTimeout(
+                    playerMonitor, UI_WAIT_MS);
+            assertNotNull("the title Play action starts OrbitPlayerActivity", startedPlayer);
+            assertTrue("the title Play action opens the Orbit player",
+                    startedPlayer instanceof OrbitPlayerActivity);
+            playerActivity = (OrbitPlayerActivity) startedPlayer;
+        } finally {
+            instrumentation.removeMonitor(playerMonitor);
+        }
         CapturedRequest stream = fixture.awaitRequest("GET", "/jellyfin/Videos/"
                 + JellyfinFixtureServer.ITEM_ID + "/stream", REQUEST_WAIT_MS);
         assertNotNull("the normal title Play action must request the selected Jellyfin stream", stream);
@@ -405,7 +419,7 @@ public final class JellyfinUiPlayerInstrumentationTest {
                 + (television ? "tv" : "phone") + " before=" + firstProgressPositionTicks
                 + " after=" + replayPositionTicks);
         awaitExact("Stop playback and return to title details", UI_WAIT_MS);
-        assertPlayerControlsMatchMockup();
+        assertPlayerControlsMatchMockup(playerActivity);
         assertPlaybackAccessibilityState(true);
         if (!television) assertPrimaryTransportVisualState(false, "playing");
         clickExact("Pause playback");
@@ -570,6 +584,55 @@ public final class JellyfinUiPlayerInstrumentationTest {
         }
     }
 
+    @Test public void tvSkipPromptKeepsPausedPlaybackAndRestoresRemoteFocus() throws Exception {
+        org.junit.Assume.assumeTrue("skip-prompt focus regression is TV-only", television);
+        shellActivity = startNormalOrbitShell();
+        TestPlaybackObserver observer = new TestPlaybackObserver();
+        String observerKey = OrbitPlayerActivity.registerPlaybackObserver(observer);
+        OrbitPlayerActivity playerActivity = null;
+        try {
+            List<PlaybackRequest.SkipSegment> skipSegments = Collections.singletonList(
+                    new PlaybackRequest.SkipSegment(
+                            "fixture-intro", "intro", "Skip intro", 250L, 8_000L));
+            PlaybackRequest request = directFixtureRequest(observerKey, "tv-skip-focus",
+                    "TV Skip Focus Fixture", "direct-tv-skip-focus", skipSegments);
+            playerActivity = startDirectFixturePlayer(request);
+            assertTrue("the direct MP4 test stream starts Orbit Player",
+                    observer.awaitStarted(UI_WAIT_MS));
+            awaitSnapshotDuration(observer, UI_WAIT_MS);
+            awaitExact("Skip intro", UI_WAIT_MS);
+            clickExact("Pause playback");
+            PlaybackSnapshot paused = awaitSnapshotState(observer, false, UI_WAIT_MS);
+            assertNotNull("the playback is paused before activating Skip intro", paused);
+
+            AccessibilityNodeInfo skipButton = awaitExact("Skip intro", UI_WAIT_MS);
+            assertTrue("the TV skip prompt accepts D-pad focus",
+                    skipButton.performAction(AccessibilityNodeInfo.ACTION_FOCUS));
+            assertTrue("Skip intro is focused before remote activation",
+                    awaitExact("Skip intro", UI_WAIT_MS).isFocused());
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(
+                    KeyEvent.KEYCODE_DPAD_CENTER);
+
+            AccessibilityNodeInfo resume = awaitExact("Resume playback", UI_WAIT_MS);
+            assertTrue("focus returns to Play/Pause after Skip intro disappears", resume.isFocused());
+            PlaybackSnapshot skippedPaused = awaitSnapshotPosition(observer, 7_900L, UI_WAIT_MS);
+            assertNotNull("skipping while paused does not resume playback", skippedPaused);
+            assertFalse("skipping while paused leaves playback paused", skippedPaused.isPlaying);
+            assertTrue("the skip seeks to the segment end", skippedPaused.positionMs >= 7_900L);
+
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(
+                    KeyEvent.KEYCODE_DPAD_CENTER);
+            PlaybackSnapshot resumed = awaitSnapshotState(observer, true, UI_WAIT_MS);
+            assertNotNull("D-pad center on restored Play/Pause resumes the episode", resumed);
+            System.out.println("JELLYFIN_TV_SKIP_FOCUS_ACCEPTED pausedPosition="
+                    + paused.positionMs + " skippedPosition=" + skippedPaused.positionMs
+                    + " focusRestored=true resumed=" + resumed.isPlaying);
+        } finally {
+            finishTestPlayer(playerActivity);
+            OrbitPlayerActivity.unregisterPlaybackObserver(observerKey);
+        }
+    }
+
     @Test public void pictureInPictureReceiverSeeksAndTogglesPlayback() throws Exception {
         org.junit.Assume.assumeFalse("picture-in-picture is phone-only", television);
         org.junit.Assume.assumeTrue("the phone device supports picture-in-picture",
@@ -653,6 +716,11 @@ public final class JellyfinUiPlayerInstrumentationTest {
 
     private PlaybackRequest directFixtureRequest(String observerKey, String itemId,
             String title, String sourceId) {
+        return directFixtureRequest(observerKey, itemId, title, sourceId, Collections.emptyList());
+    }
+
+    private PlaybackRequest directFixtureRequest(String observerKey, String itemId,
+            String title, String sourceId, List<PlaybackRequest.SkipSegment> skipSegments) {
         PlaybackRequest.Source source = new PlaybackRequest.Source(sourceId,
                 "Direct MP4 fixture", fixture.directMp4Url(), "video/mp4",
                 Collections.emptyMap(), Collections.emptyList());
@@ -660,7 +728,7 @@ public final class JellyfinUiPlayerInstrumentationTest {
                 "fixture", title, "Movie", "2026", "Synthetic test-only MP4.", "");
         return new PlaybackRequest(fixtureProfileId, observerKey, media,
                 new PlaybackRequest.EpisodeMetadata(itemId + "-episode", "", -1, -1),
-                Collections.singletonList(source), source.id, Collections.emptyList(),
+                Collections.singletonList(source), source.id, skipSegments,
                 Collections.emptyList(), 0L);
     }
 
@@ -963,7 +1031,7 @@ public final class JellyfinUiPlayerInstrumentationTest {
         }
     }
 
-    private void assertPlayerControlsMatchMockup() {
+    private void assertPlayerControlsMatchMockup(OrbitPlayerActivity playerActivity) throws Exception {
         Rect screen = new Rect();
         AccessibilityNodeInfo rootNode = ui.getRootInActiveWindow();
         assertNotNull("player accessibility root is available", rootNode);
@@ -974,11 +1042,8 @@ public final class JellyfinUiPlayerInstrumentationTest {
         AccessibilityNodeInfo replayNode = awaitExact("Replay from beginning", UI_WAIT_MS);
         Rect back = visibleBounds("Stop playback and return to title details");
         Rect replay = visibleBounds("Replay from beginning");
-        Rect rewind = visibleBounds("↶\n10");
-        Rect playPause = visibleBounds("Ⅱ");
-        Rect forward = visibleBounds("↷\n10");
-        AccessibilityNodeInfo rewindNode = awaitExact("Rewind 10 seconds", UI_WAIT_MS);
-        AccessibilityNodeInfo forwardNode = awaitExact("Forward 10 seconds", UI_WAIT_MS);
+        Rect playPause = visibleBounds(television ? "Pause playback" : "Ⅱ");
+        Rect timeline = visibleBounds("Playback timeline");
         System.out.println("JELLYFIN_PLAYER_NAV_BOUNDS device=" + (television ? "tv" : "phone")
                 + " screen=" + screen.toShortString() + " back=" + back.toShortString()
                 + " replay=" + replay.toShortString());
@@ -1021,67 +1086,70 @@ public final class JellyfinUiPlayerInstrumentationTest {
                         && back.top <= screen.top + Math.round(screen.height() * 0.20f),
                 "back=" + back.toShortString() + " replay=" + replay.toShortString());
 
-        int sideTransport = dpPixels(television ? 48 : 76);
-        int mainTransport = dpPixels(television ? 65 : 104);
-        System.out.println("JELLYFIN_PLAYER_CENTER_BOUNDS device=" + (television ? "tv" : "phone")
-                + " rewind=" + rewind.toShortString() + " playPause=" + playPause.toShortString()
-                + " forward=" + forward.toShortString());
-        recordControlSize("rewind", rewind, sideTransport);
-        if (!television) recordControlSize("play/pause", playPause, mainTransport);
-        recordControlSize("forward", forward, sideTransport);
-        int expectedCenterOffset = dpPixels(television ? 10.5f : 16f);
-        int observedCenterOffset = playPause.centerX() - screen.centerX();
-        recordMockup("center transport group follows the mockup's +10 CSS pixel offset",
-                Math.abs(observedCenterOffset - expectedCenterOffset) <= dpPixels(2),
-                "device=" + (television ? "tv" : "phone")
-                        + " playPauseCenterX=" + playPause.centerX()
-                        + " screenCenterX=" + screen.centerX()
-                        + " observedOffsetPx=" + observedCenterOffset
-                        + " expectedOffsetPx=" + expectedCenterOffset);
-        assertEquals("Rewind retains its visible 10-second label", "↶\n10",
-                rewindNode.getText().toString());
-        assertEquals("Forward retains its visible 10-second label", "↷\n10",
-                forwardNode.getText().toString());
-        assertTrue("Rewind remains clickable and focusable",
-                rewindNode.isClickable() && rewindNode.isFocusable());
-        assertTrue("Forward remains clickable and focusable",
-                forwardNode.isClickable() && forwardNode.isFocusable());
-        recordMockup("10-second transport controls keep their visible labels and accessible focus",
-                "↶\n10".contentEquals(rewindNode.getText())
-                        && "↷\n10".contentEquals(forwardNode.getText())
-                        && rewindNode.isClickable() && rewindNode.isFocusable()
-                        && forwardNode.isClickable() && forwardNode.isFocusable(),
-                "rewindText=" + rewindNode.getText() + " rewindFocusable=" + rewindNode.isFocusable()
-                        + " rewindClickable=" + rewindNode.isClickable()
-                        + " forwardText=" + forwardNode.getText()
-                        + " forwardFocusable=" + forwardNode.isFocusable()
-                        + " forwardClickable=" + forwardNode.isClickable());
-        recordMockup("seek controls flank Play/Pause on one horizontal line",
-                rewind.right < playPause.left && playPause.right < forward.left
-                        && Math.abs(rewind.centerY() - playPause.centerY()) <= dpPixels(2)
-                        && Math.abs(playPause.centerY() - forward.centerY()) <= dpPixels(2),
-                "rewind=" + rewind.toShortString() + " play=" + playPause.toShortString()
-                        + " forward=" + forward.toShortString());
         if (television) {
-            // The base CSS gap is 18px, but the focused center button grows by 1.13x.
-            // Its visible edge expands toward each side by half that growth, so compare
-            // the focused screenshot against the reduced visible gap.
-            float focusedExpansionDp = 65f * (1.13f - 1f) / 2f;
-            int expectedGap = dpPixels(18f - focusedExpansionDp);
-            int rewindToPlayGap = playPause.left - rewind.right;
-            int playToForwardGap = forward.left - playPause.right;
-            recordMockup("TV seek controls match the mockup spacing with the focused center scale",
-                    Math.abs(rewindToPlayGap - expectedGap) <= dpPixels(1)
-                            && Math.abs(playToForwardGap - expectedGap) <= dpPixels(1),
-                    "rewindToPlayGapPx=" + rewindToPlayGap
-                            + " playToForwardGapPx=" + playToForwardGap
-                            + " expectedGapPx=" + expectedGap);
+            AccessibilityNodeInfo playPauseNode = awaitExact("Pause playback", UI_WAIT_MS);
+            assertEquals("TV removes the visible center rewind control", null,
+                    findExact("Rewind 10 seconds"));
+            assertEquals("TV removes the visible center forward control", null,
+                    findExact("Forward 10 seconds"));
+            assertTrue("TV timeline Play/Pause remains actionable and focusable",
+                    playPauseNode.isClickable() && playPauseNode.isFocusable());
+            float controlDensity = target.getResources().getDisplayMetrics().density;
+            float playPauseWidthDp = playPause.width() / controlDensity;
+            float playPauseHeightDp = playPause.height() / controlDensity;
+            recordMockup("TV timeline Play/Pause remains a compact 32dp control",
+                    playPauseWidthDp >= 30f && playPauseWidthDp <= 34f
+                            && playPauseHeightDp >= 32f && playPauseHeightDp <= 36f,
+                    "widthDp=" + playPauseWidthDp + " heightDp=" + playPauseHeightDp
+                            + " bounds=" + playPause.toShortString());
+            Rect elapsedTime = visibleBoundsStartingWith("0:");
+            recordMockup("TV Play/Pause and elapsed time sit before the timeline on one row",
+                    playPause.right < elapsedTime.left && elapsedTime.right < timeline.left
+                            && Math.abs(playPause.centerY() - timeline.centerY()) <= dpPixels(3)
+                            && Math.abs(elapsedTime.centerY() - timeline.centerY()) <= dpPixels(3),
+                    "playPause=" + playPause.toShortString()
+                            + " elapsed=" + elapsedTime.toShortString()
+                            + " timeline=" + timeline.toShortString());
+        } else {
+            Rect rewind = visibleBounds("↶\n10");
+            Rect forward = visibleBounds("↷\n10");
+            AccessibilityNodeInfo rewindNode = awaitExact("Rewind 10 seconds", UI_WAIT_MS);
+            AccessibilityNodeInfo forwardNode = awaitExact("Forward 10 seconds", UI_WAIT_MS);
+            int sideTransport = dpPixels(76);
+            int mainTransport = dpPixels(104);
+            System.out.println("JELLYFIN_PLAYER_CENTER_BOUNDS device=phone rewind="
+                    + rewind.toShortString() + " playPause=" + playPause.toShortString()
+                    + " forward=" + forward.toShortString());
+            recordControlSize("rewind", rewind, sideTransport);
+            recordControlSize("play/pause", playPause, mainTransport);
+            recordControlSize("forward", forward, sideTransport);
+            int expectedCenterOffset = dpPixels(16f);
+            int observedCenterOffset = playPause.centerX() - screen.centerX();
+            recordMockup("phone center transport group keeps its established offset",
+                    Math.abs(observedCenterOffset - expectedCenterOffset) <= dpPixels(2),
+                    "playPauseCenterX=" + playPause.centerX()
+                            + " screenCenterX=" + screen.centerX()
+                            + " observedOffsetPx=" + observedCenterOffset
+                            + " expectedOffsetPx=" + expectedCenterOffset);
+            assertEquals("Phone Rewind retains its visible 10-second label", "↶\n10",
+                    rewindNode.getText().toString());
+            assertEquals("Phone Forward retains its visible 10-second label", "↷\n10",
+                    forwardNode.getText().toString());
+            assertTrue("Phone Rewind remains clickable and focusable",
+                    rewindNode.isClickable() && rewindNode.isFocusable());
+            assertTrue("Phone Forward remains clickable and focusable",
+                    forwardNode.isClickable() && forwardNode.isFocusable());
+            recordMockup("phone seek controls flank Play/Pause on one horizontal line",
+                    rewind.right < playPause.left && playPause.right < forward.left
+                            && Math.abs(rewind.centerY() - playPause.centerY()) <= dpPixels(2)
+                            && Math.abs(playPause.centerY() - forward.centerY()) <= dpPixels(2),
+                    "rewind=" + rewind.toShortString() + " play=" + playPause.toShortString()
+                            + " forward=" + forward.toShortString());
         }
 
         Rect title = visibleBounds("Amber Sky");
         Rect sources = visibleBounds("≋  Sources · 1");
         Rect tracks = visibleBounds("♫  Tracks");
-        Rect timeline = visibleBounds("Playback timeline");
         Rect options = visibleBounds(television ? "Options" : "Player settings");
         int actionHeight = dpPixels(television ? 33 : 54);
         recordMockup("Source and Tracks action heights match the scaled mockup",
@@ -1132,11 +1200,12 @@ public final class JellyfinUiPlayerInstrumentationTest {
             Rect timeBounds = visibleBoundsStartingWith("0:");
             float density = target.getResources().getDisplayMetrics().density;
             float titleHeightDp = title.height() / density;
-            float timeHeightDp = timeBounds.height() / density;
             recordMockup("TV title typography follows the scaled 13sp target",
                     titleHeightDp <= 22f, "heightDp=" + titleHeightDp);
-            recordMockup("TV timeline typography follows the scaled 8sp target",
-                    timeHeightDp <= 15f, "time=" + timeBounds.toShortString() + " heightDp=" + timeHeightDp);
+            float elapsedTextSizeSp = playerTextSizeSp(playerActivity, "currentTimeView");
+            recordMockup("TV elapsed-time text retains the established 8sp target",
+                    Math.abs(elapsedTextSizeSp - 8f) <= 0.1f,
+                    "textSizeSp=" + elapsedTextSizeSp + " slot=" + timeBounds.toShortString());
         } else {
             Rect rightActionGroup = new Rect(sources);
             rightActionGroup.union(tracks);
@@ -1218,7 +1287,9 @@ public final class JellyfinUiPlayerInstrumentationTest {
         Rect bounds = new Rect();
         control.getBoundsInScreen(bounds);
         int expectedSurface = focused ? Color.WHITE : 0xFFF2F3F0;
-        int actualSurface = sampleTransportSurfaceColor(bounds, dpPixels(24), 0);
+        int inset = dpPixels(4);
+        int sampleOffset = Math.min(dpPixels(24), Math.max(0, bounds.width() / 2 - inset));
+        int actualSurface = sampleTransportSurfaceColor(bounds, sampleOffset, 0);
         recordMockup("primary transport uses the mockup " + (focused ? "focused" : "base")
                         + " light surface while " + playbackState,
                 isNearColor(actualSurface, expectedSurface, focused ? 1 : 18),
@@ -1241,70 +1312,91 @@ public final class JellyfinUiPlayerInstrumentationTest {
         assertTrue("TV player opens with the main transport focused", mainControl.isFocused());
         Rect mainBounds = new Rect();
         mainControl.getBoundsInScreen(mainBounds);
-        int expectedMain = Math.round(dpPixels(65) * 1.13f);
-        Rect mainSurface = focusedTransportSurfaceBounds(mainBounds, Color.WHITE, 1);
-        recordMockup("TV focused main transport scales to the 1.13x mockup size",
-                Math.abs(mainSurface.width() - expectedMain) <= dpPixels(3)
-                        && Math.abs(mainSurface.height() - expectedMain) <= dpPixels(3)
-                        && Math.abs(mainSurface.centerX() - mainBounds.centerX()) <= dpPixels(2)
-                        && Math.abs(mainSurface.centerY() - mainBounds.centerY()) <= dpPixels(2),
-                "focusedPixels=" + mainSurface.toShortString() + " node=" + mainBounds.toShortString()
-                        + " expectedSizePx=" + expectedMain);
-        assertPrimaryTransportVisualState(true, "playing");
-        System.out.println("JELLYFIN_TV_MAIN_TRANSPORT_FOCUS bounds=" + mainBounds.toShortString()
-                + " renderedPixels=" + mainSurface.toShortString()
-                + " expectedSizePx=" + expectedMain);
-        capture("player-main-focused");
-
-        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
         SystemClock.sleep(150L);
-        AccessibilityNodeInfo sideControl = awaitExact("Rewind 10 seconds", UI_WAIT_MS);
-        String focusAfterLeft = describeTransportFocus();
-        System.out.println("JELLYFIN_TV_DPAD_LEFT current=" + focusAfterLeft
-                + " rewindFocused=" + sideControl.isFocused());
-        assertTrue("TV D-pad left moves focus to the rewind transport; current=" + focusAfterLeft,
-                sideControl.isFocused());
-        Rect sideBounds = new Rect();
-        sideControl.getBoundsInScreen(sideBounds);
-        int expectedSide = Math.round(dpPixels(48) * 1.13f);
-        Rect sideSurface = focusedTransportSurfaceBounds(sideBounds, 0xFF343B40, 12);
-        recordMockup("TV focused side transport scales to the 1.13x mockup size",
-                Math.abs(sideSurface.width() - expectedSide) <= dpPixels(3)
-                        && Math.abs(sideSurface.height() - expectedSide) <= dpPixels(3)
-                        && Math.abs(sideSurface.centerX() - sideBounds.centerX()) <= dpPixels(2)
-                        && Math.abs(sideSurface.centerY() - sideBounds.centerY()) <= dpPixels(2),
-                "focusedPixels=" + sideSurface.toShortString() + " node=" + sideBounds.toShortString()
-                        + " expectedSizePx=" + expectedSide);
-        int sideColor = sampleTransportSurfaceColor(sideBounds, dpPixels(20), 0);
-        recordMockup("TV focused side transport uses the dark-gray surface and white glyph",
-                isNearColor(sideColor, 0xFF343B40, 18),
-                "sampleRgb=" + colorHex(sideColor) + " bounds=" + sideSurface.toShortString());
-        System.out.println("JELLYFIN_TV_SIDE_TRANSPORT_FOCUS bounds=" + sideBounds.toShortString()
-                + " renderedPixels=" + sideSurface.toShortString()
-                + " expectedSizePx=" + expectedSide + " sampleRgb=" + colorHex(sideColor));
-        capture("player-side-focused");
+        AccessibilityNodeInfo timeline = awaitExact("Playback timeline", UI_WAIT_MS);
+        assertTrue("TV D-pad right moves from Play/Pause to the timeline", timeline.isFocused());
 
-        AccessibilityNodeInfo unfocusedMain = awaitExact("Pause playback", UI_WAIT_MS);
-        assertFalse("TV main transport loses focus when D-pad left focuses Rewind",
-                unfocusedMain.isFocused());
-        assertPrimaryTransportVisualState(false, "playing");
-        capture("player-main-unfocused");
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+        SystemClock.sleep(150L);
+        AccessibilityNodeInfo sources = awaitExact("≋  Sources · 1", UI_WAIT_MS);
+        assertTrue("TV D-pad down moves from the timeline to the lower action row",
+                sources.isFocused());
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
         SystemClock.sleep(150L);
+        AccessibilityNodeInfo captions = awaitExact("Captions off", UI_WAIT_MS);
+        assertTrue("TV D-pad right moves from Sources to Captions", captions.isFocused());
+
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+        SystemClock.sleep(150L);
+        AccessibilityNodeInfo tracks = awaitExact("♫  Tracks", UI_WAIT_MS);
+        assertTrue("TV D-pad right moves from Captions to Tracks", tracks.isFocused());
+
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+        SystemClock.sleep(150L);
+        AccessibilityNodeInfo options = awaitExact("Options", UI_WAIT_MS);
+        assertTrue("TV D-pad right moves from Tracks to Options", options.isFocused());
+
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+        SystemClock.sleep(150L);
+        tracks = awaitExact("♫  Tracks", UI_WAIT_MS);
+        assertTrue("TV D-pad left returns from Options to Tracks", tracks.isFocused());
+
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+        SystemClock.sleep(150L);
+        captions = awaitExact("Captions off", UI_WAIT_MS);
+        assertTrue("TV D-pad left returns from Tracks to Captions", captions.isFocused());
+
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+        SystemClock.sleep(150L);
+        sources = awaitExact("≋  Sources · 1", UI_WAIT_MS);
+        assertTrue("TV D-pad left returns from Captions to Sources", sources.isFocused());
+
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+        SystemClock.sleep(150L);
+        timeline = awaitExact("Playback timeline", UI_WAIT_MS);
+        assertTrue("TV D-pad up returns from lower actions to the timeline", timeline.isFocused());
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+        SystemClock.sleep(150L);
         AccessibilityNodeInfo returnedMainControl = awaitExact("Pause playback", UI_WAIT_MS);
-        assertTrue("TV D-pad right returns focus to the playing transport",
+        assertTrue("TV D-pad up returns from the timeline to Play/Pause",
                 returnedMainControl.isFocused());
+        assertPlaybackAccessibilityState(true);
+
+        System.out.println("JELLYFIN_TV_TIMELINE_DPAD_ACCEPTED playPause="
+                + mainBounds.toShortString() + " timeline=" + bounds(timeline)
+                + " sourcesFocused=" + sources.isFocused()
+                + " captionsFocused=" + captions.isFocused()
+                + " tracksFocused=" + tracks.isFocused()
+                + " optionsFocused=" + options.isFocused()
+                + " playbackRunning=true");
+    }
+
+    private float playerTextSizeSp(OrbitPlayerActivity playerActivity, String fieldName)
+            throws Exception {
+        java.lang.reflect.Field field = OrbitPlayerActivity.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        Object value = field.get(playerActivity);
+        assertTrue("player " + fieldName + " is a TextView", value instanceof android.widget.TextView);
+        float scaledDensity = target.getResources().getDisplayMetrics().scaledDensity;
+        return ((android.widget.TextView) value).getTextSize() / scaledDensity;
     }
 
     private String describeTransportFocus() {
         String[] labels = {"Stop playback and return to title details", "Replay from beginning",
-                "Rewind 10 seconds", "Pause playback", "Forward 10 seconds", "Playback timeline", "Options"};
+                "Pause playback", "Resume playback", "Playback timeline", "≋  Sources · 1", "Options"};
         for (String label : labels) {
             AccessibilityNodeInfo node = findExact(label);
             if (node != null && node.isFocused()) return label;
         }
         return "none";
+    }
+
+    private static Rect bounds(AccessibilityNodeInfo node) {
+        Rect bounds = new Rect();
+        if (node != null) node.getBoundsInScreen(bounds);
+        return bounds;
     }
 
     private int sampleTransportSurfaceColor(Rect bounds, int horizontalOffset, int verticalOffset) {

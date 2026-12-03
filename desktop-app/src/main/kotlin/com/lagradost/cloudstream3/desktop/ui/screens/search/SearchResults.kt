@@ -232,6 +232,7 @@ fun SearchResults(
                                             onPlayClick = {
                                                 onItemClick(provider, item, heroMeta?.backdropUrl, true)
                                             },
+                                            keyboardRowIndex = itemIdx,
                                         )
                                     }
                                 }

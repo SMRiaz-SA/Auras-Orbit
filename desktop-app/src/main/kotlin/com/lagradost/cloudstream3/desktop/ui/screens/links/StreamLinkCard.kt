@@ -24,7 +24,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream3.desktop.ui.components.DesktopUi
 import com.lagradost.cloudstream3.utils.ExtractorLink
-import com.lagradost.cloudstream3.utils.ExtractorLinkType
 
 private val SERVER_BRACKET_REGEX = Regex("\\[(.*?)\\]")
 private val SIZE_BRACKET_REGEX = Regex("\\[([0-9.]+\\s*(?:MB|GB|KB))\\]", RegexOption.IGNORE_CASE)
@@ -64,42 +63,9 @@ fun StreamLinkCard(
         label = "cardScale",
     )
 
-    val effectiveQuality = remember(link) { com.lagradost.cloudstream3.desktop.player.QualityDataHelper.extractEffectiveQuality(link) }
-    val formattedQuality = com.lagradost.cloudstream3.desktop.player.QualityDataHelper.formatQuality(effectiveQuality)
-    val is4k = effectiveQuality >= 2160
-    val is1080 = effectiveQuality in 1080..2159
-    val is720 = effectiveQuality in 720..1079
-
-    val qualityContainerColor = when {
-        is4k -> Color(0xFFE5A00D).copy(alpha = 0.2f)
-        is1080 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
-        is720 -> Color(0xFF00B4D8).copy(alpha = 0.2f)
-        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-    }
-
-    val qualityTextColor = when {
-        is4k -> Color(0xFFFFC107)
-        is1080 -> MaterialTheme.colorScheme.primary
-        is720 -> Color(0xFF00D2FF)
-        else -> DesktopUi.TextMuted
-    }
-
-    val formatTag = when {
-        link.isM3u8 || link.name.contains("HLS", ignoreCase = true) || link.url.contains(".m3u8") -> "HLS"
-        link.isDash || link.name.contains("DASH", ignoreCase = true) || link.url.contains(".mpd") -> "DASH"
-        link.type == ExtractorLinkType.TORRENT ||
-            link.type == ExtractorLinkType.MAGNET ||
-            link.url.startsWith("magnet:") -> "TORRENT"
-        else -> "MP4"
-    }
-
-    val isAdaptive = formatTag == "HLS" || formatTag == "DASH" || link.isM3u8 || link.isDash ||
-        link.url.contains(".m3u8", ignoreCase = true) || link.url.contains(".mpd", ignoreCase = true)
-
-    val cleanSize = remember(link.name) { extractCleanSize(link.name) }
-    val hostSource = remember(link.name, link.source) {
-        if (link.source.isNotBlank() && link.source != link.name) link.source else extractCleanServer(link.name, "")
-    }
+    val label = remember(link, isP2pEnabled) { StreamLinkLabelFormatter.format(link, isP2pEnabled) }
+    val isAdaptive = remember(link) { StreamLinkLabelFormatter.isAdaptive(link) }
+    val isP2pOff = remember(link, isP2pEnabled) { StreamLinkLabelFormatter.isTorrent(link) && !isP2pEnabled }
 
     Surface(
         modifier = Modifier
@@ -120,98 +86,20 @@ fun StreamLinkCard(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Row 1: Badges on Left, File Size on Right
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f, fill = false),
-                ) {
-                    // Quality Badge
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = qualityContainerColor,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, qualityTextColor.copy(alpha = 0.3f)),
-                    ) {
-                        Text(
-                            text = formattedQuality,
-                            color = qualityTextColor,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                        )
-                    }
-
-                    // Format Badge
-                    val isTorrentBadge = formatTag == "TORRENT"
-                    val isP2pOff = isTorrentBadge && !isP2pEnabled
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = if (isP2pOff) Color(0xFFF59E0B).copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, if (isP2pOff) Color(0xFFF59E0B).copy(alpha = 0.4f) else DesktopUi.Divider.copy(alpha = 0.3f)),
-                    ) {
-                        Text(
-                            text = if (isP2pOff) "TORRENT • P2P OFF" else formatTag,
-                            color = if (isP2pOff) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (isP2pOff) FontWeight.Bold else FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-
-                    // Host / Source Tag
-                    if (hostSource.isNotBlank()) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
-                        ) {
-                            Text(
-                                text = hostSource,
-                                color = DesktopUi.TextMuted,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
-                        }
-                    }
-                }
-
-                // Extracted File Size Badge
-                if (cleanSize != null) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
-                    ) {
-                        Text(
-                            text = cleanSize,
-                            color = MaterialTheme.colorScheme.primary,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                        )
-                    }
-                }
-            }
-
-            // Row 2: Full Raw Release Title (100% visible and unclipped)
+            // Keep link metadata in one shared, single-line label across desktop surfaces.
             Text(
-                text = link.name,
+                text = label,
                 fontWeight = FontWeight.Medium,
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
-                color = DesktopUi.TextPrimary,
-                softWrap = true,
+                color = if (isP2pOff) Color(0xFFF59E0B) else DesktopUi.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                softWrap = false,
                 lineHeight = 19.sp,
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            // Row 3: Action Buttons (Copy, Download, Play)
+            // Action Buttons (Copy, Download, Play)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,

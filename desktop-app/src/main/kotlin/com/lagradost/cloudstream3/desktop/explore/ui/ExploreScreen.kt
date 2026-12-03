@@ -29,7 +29,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
@@ -51,6 +53,7 @@ import com.lagradost.cloudstream3.desktop.ui.badges.CardMetadataConfig
 import com.lagradost.cloudstream3.desktop.ui.badges.CardTitleSanitizer
 import com.lagradost.cloudstream3.desktop.ui.badges.DesktopBadgeComponents
 import com.lagradost.cloudstream3.desktop.ui.components.LocalDesktopTheme
+import com.lagradost.cloudstream3.desktop.ui.components.desktopKeyboardAction
 import com.lagradost.cloudstream3.desktop.ui.components.posterHoverEffect
 import com.lagradost.cloudstream3.desktop.ui.navigation.Config
 import com.lagradost.cloudstream3.desktop.ui.theme.AppearanceConfig
@@ -828,13 +831,20 @@ private fun ExplorePosterCard(
 ) {
     val theme = LocalDesktopTheme.current
     val sanitized = remember(item.name, autoCleanTitles) { CardTitleSanitizer.sanitize(item.name, autoClean = autoCleanTitles) }
-    val shape = RoundedCornerShape(8.dp)
+    val shape = RectangleShape
+    val keyboardFocusRequester = remember { FocusRequester() }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
             .posterHoverEffect(shape)
+            .desktopKeyboardAction(
+                onActivate = onClick,
+                shape = shape,
+                focusRequester = keyboardFocusRequester,
+                addFocusTarget = false,
+            )
             .clickable(onClick = onClick),
     ) {
         Box(

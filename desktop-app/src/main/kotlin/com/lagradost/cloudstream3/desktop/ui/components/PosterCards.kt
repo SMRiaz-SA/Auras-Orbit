@@ -8,7 +8,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
@@ -18,10 +17,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -96,11 +97,12 @@ fun PosterCard(
     isHoverEnabled: Boolean = true,
     onClick: () -> Unit,
     onPlayClick: (() -> Unit)? = null,
+    keyboardRowIndex: Int? = null,
 ) {
     val style = LocalPosterCardStyle.current
     val currentGridScale by AppearanceConfig.gridScale.collectAsState()
     val effectiveGridScale = gridScale ?: currentGridScale
-    val shape = remember(style.roundingDp) { RoundedCornerShape(style.roundingDp.dp) }
+    val shape = RectangleShape
     val rawImgUrl = provider?.fixUrlNull(item.posterUrl) ?: item.posterUrl
     val imgUrl = remember(rawImgUrl) { com.lagradost.cloudstream3.desktop.utils.ImageUtils.enhancePosterUrl(rawImgUrl) }
 
@@ -118,6 +120,7 @@ fun PosterCard(
     }
 
     val interactionSource = remember { MutableInteractionSource() }
+    val keyboardFocusRequester = remember { FocusRequester() }
     val isHoveredRaw by interactionSource.collectIsHoveredAsState()
     val isHovered = isHoveredRaw && isHoverEnabled
 
@@ -160,6 +163,13 @@ fun PosterCard(
                     .fillMaxWidth()
                     .then(if (isHoverEnabled) Modifier.posterHoverEffect(shape) else Modifier)
                     .clip(shape)
+                    .desktopKeyboardAction(
+                        onActivate = { currentOnClick() },
+                        shape = shape,
+                        focusRequester = keyboardFocusRequester,
+                        rowIndex = keyboardRowIndex,
+                        interactionSource = interactionSource,
+                    )
                     .hoverable(interactionSource)
                     .onGloballyPositioned { coordinates ->
                         val newBounds = Rect(
@@ -184,6 +194,7 @@ fun PosterCard(
                                             onPlayClick = currentOnPlayClick,
                                         )
                                     } else if (event.button == PointerButton.Primary) {
+                                        keyboardFocusRequester.requestFocus()
                                         currentOnClick()
                                     }
                                 }

@@ -1047,10 +1047,12 @@ internal class Cs3MediaProviderAdapter(
         // Orbit's media model stores seconds, so normalize at this boundary.
         val runtimeSeconds = episode.runTime?.takeIf { it > 0 }?.toLong()
             ?.times(60L)?.takeIf { it <= 172_800L }?.toInt() ?: 0
+        val resolvedPosterUrl = MainAPIKt.fixUrlNull(api, episode.posterUrl).orEmpty()
         return MediaItem.EpisodeItem(
             stableEpisodeId(parentId, episode, variant, fallbackOrder),
             episode.name.orEmpty(), season, number,
-            episode.posterUrl.orEmpty(), episode.description.orEmpty(), runtimeSeconds,
+            resolvedPosterUrl,
+            episode.description.orEmpty(), runtimeSeconds,
             episode.score?.toString().orEmpty(), episode.date ?: 0L, variant, data,
         )
     }

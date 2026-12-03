@@ -39,7 +39,10 @@ import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.desktop.data.hero.heroPrefetchIndices
 import com.lagradost.cloudstream3.desktop.ui.DesktopDimens
+import com.lagradost.cloudstream3.desktop.ui.components.LocalDesktopKeyboardRowNavigation
 import com.lagradost.cloudstream3.desktop.ui.components.LocalDesktopTheme
+import com.lagradost.cloudstream3.desktop.ui.components.desktopKeyboardAction
+import com.lagradost.cloudstream3.desktop.ui.components.rememberDesktopKeyboardRowNavigation
 import com.lagradost.cloudstream3.desktop.ui.theme.AppearanceConfig
 import com.lagradost.cloudstream3.fixUrlNull
 import com.lagradost.common.storage.DesktopBookmark
@@ -603,25 +606,40 @@ private fun BoxScope.HeroFilmstrip(
             .padding(bottom = safeBottom + 32.dp),
         contentAlignment = Alignment.BottomEnd,
     ) {
+        val filmstripItems = remember(displayItems, provider?.mainUrl, heroMetaMap) {
+            displayItems.mapIndexedNotNull { index, item ->
+                val posterUrl = provider?.fixUrlNull(item.posterUrl)?.takeIf(String::isNotBlank)
+                val thumbUrl = posterUrl ?: heroMetaMap[item.url]?.backdropUrl?.takeIf(String::isNotBlank)
+                thumbUrl?.let { Triple(index, item, it) }
+            }
+        }
         val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-        LaunchedEffect(currentIndex) {
-            listState.animateScrollToItem(maxOf(0, currentIndex - 1))
+        val keyboardRowNavigation = rememberDesktopKeyboardRowNavigation(
+            listState = listState,
+            itemCount = filmstripItems.size,
+            registerWithHomeFocusEntry = true,
+        )
+        LaunchedEffect(currentIndex, filmstripItems) {
+            val targetIndex = filmstripItems.indexOfFirst { it.first >= currentIndex }
+                .takeIf { it >= 0 }
+                ?: filmstripItems.lastIndex
+            if (targetIndex >= 0) {
+                listState.animateScrollToItem(maxOf(0, targetIndex - 1))
+            }
         }
 
-        LazyRow(
-            state = listState,
-            modifier = Modifier.widthIn(max = thumbnailsMaxWidth + paddingEnd).graphicsLayer { clip = false },
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.Bottom,
-            contentPadding = PaddingValues(end = paddingEnd),
-        ) {
-            items(displayItems.size, key = { displayItems[it].url }) { index ->
-                val item = displayItems.getOrNull(index) ?: return@items
-                val posterUrl = provider?.fixUrlNull(item.posterUrl)
-                val thumbUrl = posterUrl ?: heroMetaMap[item.url]?.backdropUrl
-                val isSelected = index == currentIndex
+        CompositionLocalProvider(LocalDesktopKeyboardRowNavigation provides keyboardRowNavigation) {
+            LazyRow(
+                state = listState,
+                modifier = Modifier.widthIn(max = thumbnailsMaxWidth + paddingEnd).graphicsLayer { clip = false },
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Bottom,
+                contentPadding = PaddingValues(end = paddingEnd),
+            ) {
+                items(filmstripItems.size, key = { filmstripItems[it].second.url }) { rowIndex ->
+                    val (index, item, thumbUrl) = filmstripItems[rowIndex]
+                    val isSelected = index == currentIndex
 
-                if (thumbUrl != null) {
                     val posterHeight by androidx.compose.animation.core.animateDpAsState(
                         targetValue = if (isSelected) thumbnailHeight else thumbnailHeight * 0.72f,
                         animationSpec = tween(350),
@@ -669,6 +687,12 @@ private fun BoxScope.HeroFilmstrip(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .clip(RoundedCornerShape(8.dp))
+                                    .desktopKeyboardAction(
+                                        onActivate = { onSelectThumb(index) },
+                                        shape = RoundedCornerShape(8.dp),
+                                        rowIndex = rowIndex,
+                                        addFocusTarget = false,
+                                    )
                                     .then(
                                         if (isSelected) {
                                             Modifier.border(

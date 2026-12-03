@@ -159,6 +159,7 @@ fun HomeCategorySection(
                                 modifier = Modifier.fillMaxWidth(),
                                 title = titleStr,
                                 itemCount = section.list.size,
+                                isHomeNavigationRow = true,
                                 onViewAll = { onViewAll(provider, pageData, section.name, section.list, hp?.hasNext == true) },
                                 rowContentPadding = androidx.compose.foundation.layout.PaddingValues(
                                     horizontal = if (isCompact) 4.dp else 10.dp,
@@ -186,6 +187,7 @@ fun HomeCategorySection(
                                         aspectRatio = categoryAspectRatio,
                                         onClick = { onItemClick(provider, posterItem, null, false) },
                                         onPlayClick = { onItemClick(provider, posterItem, null, true) },
+                                        keyboardRowIndex = index,
                                     )
                                 }
                             }

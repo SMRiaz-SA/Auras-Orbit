@@ -7,6 +7,9 @@ import android.graphics.Bitmap
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -162,6 +165,100 @@ class Cs3AudioTracksInstrumentationTest {
     }
 
     @Test
+    fun videoAndAudioChoicesAreIndependentStagedAndAutomaticRestoresVideo() {
+        val video = copyAsset("jellyfin-fixture.mp4", "tracks-video.mp4")
+        val externalAudio = writeWave("tracks-audio.wav", 440.0)
+        val audioTrack = PlaybackRequest.AudioTrack("tracks-audio-track",
+            externalAudio.toURI().toASCIIString(), emptyMap())
+        val source = PlaybackRequest.Source("tracks-source", "Tracks fixture",
+            video.toURI().toASCIIString(), "video/mp4", emptyMap(), emptyList(), listOf(audioTrack))
+        val request = PlaybackRequest("fixture-profile",
+            PlaybackRequest.MediaMetadata("tracks-media", "fixture", "Tracks fixture", "Movie", "", "", ""),
+            PlaybackRequest.EpisodeMetadata("", "", -1, -1), listOf(source), source.id,
+            emptyList(), emptyList())
+        val launched = instrumentation.startActivitySync(
+            request.intent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        assertTrue("fixture playback opens Orbit Player", launched is OrbitPlayerActivity)
+        playerActivity = launched as OrbitPlayerActivity
+        val activity = playerActivity!!
+        awaitPlayerState(Player.STATE_READY, 20_000L)
+
+        val videoChoices = onMain {
+            invokePrivate(activity, "getTrackChoices",
+                arrayOf(Int::class.javaPrimitiveType!!), C.TRACK_TYPE_VIDEO) as List<*>
+        }
+        val audioChoices = onMain {
+            invokePrivate(activity, "getTrackChoices",
+                arrayOf(Int::class.javaPrimitiveType!!), C.TRACK_TYPE_AUDIO) as List<*>
+        }
+        assertTrue("the fixture exposes at least one supported video rendition", videoChoices.isNotEmpty())
+        val initialPosition = playerPosition(activity)
+        assertNull("video starts in Automatic mode", videoOverride(activity))
+
+        val firstDialog = openTracksDialog(activity)
+        val firstVideoGroup = findRadioGroup(firstDialog, "tracks-video")
+        val firstAudioGroup = findRadioGroup(firstDialog, "tracks-audio")
+        assertNotNull("Tracks exposes a separate Video choice group", firstVideoGroup)
+        assertNotNull("Tracks exposes a separate Audio choice group", firstAudioGroup)
+        assertTrue("Video and Audio choices use independent radio groups",
+            firstVideoGroup !== firstAudioGroup)
+        assertTrue("Video lists Automatic and supported renditions",
+            firstVideoGroup!!.childCount > videoChoices.size)
+        val externalAudioRow = 1 + audioChoices.size
+        assertTrue("Audio lists the external audio track independently",
+            externalAudioRow < firstAudioGroup!!.childCount
+                    && (firstAudioGroup.getChildAt(externalAudioRow) as RadioButton).text
+                        .toString() == "External audio track 1")
+        if (television) {
+            val lastAudioChoice = firstAudioGroup.getChildAt(firstAudioGroup.childCount - 1)
+            val applyButton = onMain { firstDialog.getButton(AlertDialog.BUTTON_POSITIVE) }
+            assertEquals("TV D-pad can move from the last track choice to Apply",
+                applyButton.id, onMain { lastAudioChoice.nextFocusDownId })
+        }
+        selectRadio(firstVideoGroup, 1)
+        selectRadio(firstAudioGroup, externalAudioRow)
+        assertNull("staging a rendition does not change active video selection", videoOverride(activity))
+        assertEquals("staging audio does not load an external track before Apply", "",
+            readActivityField(activity, "selectedExternalAudioTrackId"))
+        assertTrue("staging leaves playback position moving",
+            playerPosition(activity) + 500L >= initialPosition)
+        onMain { firstDialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick() }
+        assertNull("Close discards the staged video rendition", videoOverride(activity))
+        assertEquals("Close discards the staged external audio track", "",
+            readActivityField(activity, "selectedExternalAudioTrackId"))
+
+        val applyDialog = openTracksDialog(activity)
+        val videoGroup = findRadioGroup(applyDialog, "tracks-video")!!
+        val audioGroup = findRadioGroup(applyDialog, "tracks-audio")!!
+        selectRadio(videoGroup, 1)
+        selectRadio(audioGroup, externalAudioRow)
+        onMain { applyDialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick() }
+        awaitExternalAudioSelection(audioTrack.id, 20_000L)
+        assertNotNull("Apply preserves the independently staged video rendition", videoOverride(activity))
+        assertTrue("applying rendition and audio choices preserves video position",
+            playerPosition(activity) + 2_000L >= initialPosition)
+
+        val automaticDialog = openTracksDialog(activity)
+        val automaticVideoGroup = findRadioGroup(automaticDialog, "tracks-video")!!
+        val automaticAudioGroup = findRadioGroup(automaticDialog, "tracks-audio")!!
+        val selectedAudioRadio = onMain {
+            (0 until automaticAudioGroup.childCount)
+                .map { automaticAudioGroup.getChildAt(it) as RadioButton }
+                .firstOrNull { it.id == automaticAudioGroup.checkedRadioButtonId }
+        }
+        assertNotNull("Tracks retains one independently selected Audio choice", selectedAudioRadio)
+        assertEquals("the selected external audio choice remains staged while Video changes",
+            "tracks-audio:external:${audioTrack.id}",
+            selectedAudioRadio!!.tag)
+        selectRadio(automaticVideoGroup, 0)
+        onMain { automaticDialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick() }
+        assertNull("Automatic clears the explicit video rendition override", videoOverride(activity))
+        assertEquals("Automatic video selection leaves external audio selected", audioTrack.id,
+            readActivityField(activity, "selectedExternalAudioTrackId"))
+        assertTrue("Automatic keeps video playback active", playerIsPlaying(activity))
+    }
+
+    @Test
     fun existingAudioDialogSelectsExternalTracksAndFailedTrackFallsBackToVideo() {
         val video = copyAsset("jellyfin-fixture.mp4", "fixture-video.mp4")
         val firstAudio = writeWave("external-audio-one.wav", 440.0)
@@ -279,67 +376,141 @@ class Cs3AudioTracksInstrumentationTest {
         assertTrue("the queued video continues playing", playerIsPlaying(activity))
     }
 
+    @Test
+    fun nextPromptDoesNotSkipWhenThePreviousItemEndCallbackArrivesLate() {
+        val firstVideo = copyAsset("jellyfin-fixture.mp4", "prompt-first-video.mp4")
+        val secondVideo = copyAsset("jellyfin-fixture.mp4", "prompt-second-video.mp4")
+        val thirdVideo = copyAsset("jellyfin-fixture.mp4", "prompt-third-video.mp4")
+        val firstSource = PlaybackRequest.Source("prompt-first-source", "First item",
+            firstVideo.toURI().toASCIIString(), "video/mp4", emptyMap(), emptyList())
+        val secondSource = PlaybackRequest.Source("prompt-second-source", "Second item",
+            secondVideo.toURI().toASCIIString(), "video/mp4", emptyMap(), emptyList())
+        val thirdSource = PlaybackRequest.Source("prompt-third-source", "Third item",
+            thirdVideo.toURI().toASCIIString(), "video/mp4", emptyMap(), emptyList())
+        val secondItem = PlaybackRequest.QueueItem("prompt-second-item",
+            PlaybackRequest.MediaMetadata("prompt-second-media", "fixture-media",
+                "Second title", "Series", "", "", ""),
+            PlaybackRequest.EpisodeMetadata("prompt-second-episode", "Episode nine", 1, 9),
+            listOf(secondSource), secondSource.id, emptyList())
+        val thirdItem = PlaybackRequest.QueueItem("prompt-third-item",
+            PlaybackRequest.MediaMetadata("prompt-third-media", "fixture-media",
+                "Third title", "Series", "", "", ""),
+            PlaybackRequest.EpisodeMetadata("prompt-third-episode", "Episode ten", 1, 10),
+            listOf(thirdSource), thirdSource.id, emptyList())
+        val request = PlaybackRequest("fixture-profile",
+            PlaybackRequest.MediaMetadata("prompt-first-media", "fixture-media",
+                "First title", "Series", "", "", ""),
+            PlaybackRequest.EpisodeMetadata("prompt-first-episode", "Episode eight", 1, 8),
+            listOf(firstSource), firstSource.id, emptyList(), listOf(secondItem, thirdItem))
+
+        val launched = instrumentation.startActivitySync(
+            request.intent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        assertTrue("fixture playback opens Orbit Player", launched is OrbitPlayerActivity)
+        playerActivity = launched as OrbitPlayerActivity
+        val activity = playerActivity!!
+        awaitPlayerState(Player.STATE_READY, 20_000L)
+        onMain {
+            OrbitPlayerActivity::class.java.getDeclaredField("activePromptId").apply {
+                isAccessible = true
+                set(activity, "next")
+            }
+            invokePrivate(activity, "activatePrompt")
+            // Media3 can deliver the old item's natural-end callback after the viewer's
+            // final-minute Next prompt has already committed the new episode.
+            invokePrivate(activity, "onCurrentItemEnded")
+            val currentRequest = readField(activity, "request") as PlaybackRequest
+            assertEquals("a stale E8 end event must not consume E9 and move straight to E10",
+                "prompt-second-media", currentRequest.media.stableId)
+        }
+        awaitQueuedItemReady("prompt-second-media", secondSource.id, 20_000L)
+        assertTrue("the selected next episode starts playing", playerIsPlaying(activity))
+        onMain {
+            // A delayed STATE_ENDED notification can be delivered after the queued item starts.
+            // The natural-end handler must check the player's current state before advancing.
+            invokePrivate(activity, "handlePlayerEndedStateChanged")
+            val currentRequest = readField(activity, "request") as PlaybackRequest
+            assertEquals("a stale ended callback after E9 starts must leave E9 active",
+                "prompt-second-media", currentRequest.media.stableId)
+            assertEquals("E10 remains the next queued item after E9 starts",
+                "prompt-third-media", currentRequest.queue.single().media.stableId)
+        }
+        assertTrue("the delayed end notification does not stop E9 playback", playerIsPlaying(activity))
+    }
+
     private fun chooseAudioOption(externalAudioIndex: Int) {
         val activity = playerActivity ?: error("Player has not started")
-        instrumentation.runOnMainSync {
-            OrbitPlayerActivity::class.java.getDeclaredMethod("openAudioTracksDialog").apply {
-                isAccessible = true
-                invoke(activity)
-            }
-        }
-        val dialog = readActivityField(activity, "audioTracksDialog") as AlertDialog
+        val dialog = openTracksDialog(activity)
         val choiceCount = onMain {
             (invokePrivate(activity, "getTrackChoices",
                 arrayOf(Int::class.javaPrimitiveType!!), C.TRACK_TYPE_AUDIO) as List<*>).size
         }
         val row = 1 + choiceCount + externalAudioIndex
+        val audioGroup = findRadioGroup(dialog, "tracks-audio")
+        assertNotNull("Tracks · Audio group is available", audioGroup)
         onMain {
-            val list = dialog.listView
-            assertTrue("existing Tracks · Audio dialog lists this external track",
-                row < list.count && list.adapter.getItem(row).toString() ==
+            assertTrue("Tracks · Audio group lists this external track",
+                row < audioGroup!!.childCount && (audioGroup.getChildAt(row) as RadioButton).text.toString() ==
                     "External audio track ${externalAudioIndex + 1}")
         }
-        chooseRow(dialog, row)
+        selectRadio(audioGroup!!, row)
+        onMain { dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick() }
     }
 
-    private fun chooseAutomatic() {
-        val activity = playerActivity ?: error("Player has not started")
+    private fun openTracksDialog(activity: OrbitPlayerActivity): AlertDialog {
         instrumentation.runOnMainSync {
             OrbitPlayerActivity::class.java.getDeclaredMethod("openAudioTracksDialog").apply {
                 isAccessible = true
                 invoke(activity)
             }
         }
-        chooseRow(readActivityField(activity, "audioTracksDialog") as AlertDialog, 0)
+        return readActivityField(activity, "audioTracksDialog") as AlertDialog
     }
 
-    private fun chooseRow(dialog: AlertDialog, row: Int) {
-        val list = onMain { dialog.listView }
-        if (television) {
-            instrumentation.runOnMainSync {
-                list.requestFocus()
-                list.setSelection(0)
+    private fun findRadioGroup(dialog: AlertDialog, tag: String): RadioGroup? = onMain {
+        fun find(view: View): RadioGroup? {
+            if (view is RadioGroup && view.tag == tag) return view
+            if (view is ViewGroup) {
+                for (index in 0 until view.childCount) {
+                    val match = find(view.getChildAt(index))
+                    if (match != null) return match
+                }
             }
-            var selected = onMain { list.selectedItemPosition }
-            var guard = 0
-            val count = onMain { list.count }
-            while (selected < row && guard++ < count + 1) {
-                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
-                selected = onMain { list.selectedItemPosition }
-            }
-            assertEquals("TV D-pad reaches the external audio row", row, selected)
-            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
-            instrumentation.runOnMainSync {
-                assertEquals("TV remote selects the requested audio row", row, list.checkedItemPosition)
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
-            }
-        } else {
-            instrumentation.runOnMainSync {
-                list.performItemClick(list.getChildAt(row - list.firstVisiblePosition), row,
-                    list.getItemIdAtPosition(row))
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
-            }
+            return null
         }
+        dialog.window?.decorView?.let(::find)
+    }
+
+    private fun selectRadio(group: RadioGroup, index: Int) {
+        val button = onMain {
+            assertTrue("radio choice index is in range", index in 0 until group.childCount)
+            group.getChildAt(index) as RadioButton
+        }
+        if (television) {
+            onMain { button.requestFocus() }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        } else {
+            onMain { button.performClick() }
+        }
+        assertEquals("radio choice is checked", index,
+            onMain { group.indexOfChild(group.findViewById(group.checkedRadioButtonId)) })
+    }
+
+    private fun videoOverride(activity: Activity): Any? = onMain {
+        val player = readField(activity, "player") as ExoPlayer
+        val parameters = player.trackSelectionParameters
+        val overrides = parameters.javaClass.getField("overrides").get(parameters) as Map<*, *>
+        overrides.values.firstOrNull { override ->
+            override != null && override.javaClass.getMethod("getType").invoke(override) == C.TRACK_TYPE_VIDEO
+        }
+    }
+
+    private fun chooseAutomatic() {
+        val activity = playerActivity ?: error("Player has not started")
+        val dialog = openTracksDialog(activity)
+        val audioGroup = findRadioGroup(dialog, "tracks-audio")
+        assertNotNull("Tracks · Audio group is available", audioGroup)
+        selectRadio(audioGroup!!, 0)
+        onMain { dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick() }
     }
 
     private fun awaitExternalAudioSelection(id: String, timeoutMs: Long) {
@@ -460,12 +631,18 @@ class Cs3AudioTracksInstrumentationTest {
         }
         println("CS3_AUDIO_FIXTURE_SCREENSHOT=${file.absolutePath}")
         val dialog = readActivityField(playerActivity!!, "audioTracksDialog") as AlertDialog
+        val videoGroup = findRadioGroup(dialog, "tracks-video")
+        val audioGroup = findRadioGroup(dialog, "tracks-audio")
         onMain {
-            assertTrue("existing player audio dialog keeps its title",
-                dialog.window?.decorView?.let { containsText(it, "Tracks · Audio") } == true)
-            val list = dialog.listView
+            assertTrue("Tracks dialog keeps its title",
+                dialog.window?.decorView?.let { containsText(it, "Tracks") } == true)
+            assertNotNull("Tracks dialog exposes Video choices", videoGroup)
+            assertNotNull("Tracks dialog exposes Audio choices", audioGroup)
             if (television) {
-                assertTrue("TV audio selector retains DPAD focus", list.isFocusable && list.isFocusableInTouchMode)
+                assertTrue("TV Video choices retain DPAD focus",
+                    (0 until videoGroup!!.childCount).any { videoGroup.getChildAt(it).isFocusable })
+                assertTrue("TV Audio choices retain DPAD focus",
+                    (0 until audioGroup!!.childCount).any { audioGroup.getChildAt(it).isFocusable })
             }
         }
     }

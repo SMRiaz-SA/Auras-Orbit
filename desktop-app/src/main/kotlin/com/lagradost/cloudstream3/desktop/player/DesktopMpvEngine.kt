@@ -206,17 +206,11 @@ class DesktopMpvEngine(
                     }
                 }
 
-                // Disambiguate duplicates
-                val subNameCounts = subTracks.groupingBy { it.name }.eachCount()
-                val subDupTracker = mutableMapOf<String, Int>()
-                val disambiguatedSubTracks = subTracks.map { track ->
-                    if ((subNameCounts[track.name] ?: 0) > 1) {
-                        val idx = (subDupTracker[track.name] ?: 0) + 1
-                        subDupTracker[track.name] = idx
-                        track.copy(name = "${track.name} #$idx")
-                    } else {
-                        track
-                    }
+                // Keep a canonical display name separately from the unique track identity label.
+                // The WebView combines these with lazy subtitle options before numbering duplicates.
+                val subLabels = SubtitleDisplayNameFormatter.disambiguate(subTracks.map { it.name })
+                val disambiguatedSubTracks = subTracks.mapIndexed { index, track ->
+                    track.copy(name = subLabels[index], displayName = track.name)
                 }
 
                 val audioNameCounts = audioTracks.groupingBy { it.name }.eachCount()

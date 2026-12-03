@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -60,6 +61,7 @@ fun WatchHistoryCardWide(
     onClick: () -> Unit,
     onPlayClick: (() -> Unit)? = null,
     onPrimaryClick: (() -> Unit)? = null,
+    keyboardRowIndex: Int? = null,
 ) {
     val style = LocalPosterCardStyle.current
     val posterHoverGlowEnabled = style.hoverGlowEnabled
@@ -67,6 +69,7 @@ fun WatchHistoryCardWide(
     val cardShape = remember(style.roundingDp) { RoundedCornerShape(style.roundingDp.dp + 4.dp) }
 
     val interactionSource = remember { MutableInteractionSource() }
+    val keyboardFocusRequester = remember { FocusRequester() }
     val isHovered by interactionSource.collectIsHoveredAsState()
     val currentOnPrimaryClick by rememberUpdatedState(onPrimaryClick)
     val scale by animateFloatAsState(
@@ -164,6 +167,13 @@ fun WatchHistoryCardWide(
                 .fillMaxSize()
                 .then(if (isHovered) Modifier.border(1.5.dp, primary, cardShape) else Modifier.border(0.5.dp, Color.White.copy(alpha = 0.08f), cardShape))
                 .clip(cardShape)
+                .desktopKeyboardAction(
+                    onActivate = { (currentOnPrimaryClick ?: onClick).invoke() },
+                    shape = cardShape,
+                    focusRequester = keyboardFocusRequester,
+                    rowIndex = keyboardRowIndex,
+                    interactionSource = interactionSource,
+                )
                 .background(backgroundColor)
                 .hoverable(interactionSource)
                 .onGloballyPositioned { coordinates ->
@@ -187,6 +197,7 @@ fun WatchHistoryCardWide(
                                         onPlayClick = onPlayClick,
                                     )
                                 } else if (event.button == PointerButton.Primary) {
+                                    keyboardFocusRequester.requestFocus()
                                     (currentOnPrimaryClick ?: onClick).invoke()
                                 }
                             }

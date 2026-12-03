@@ -51,6 +51,7 @@ class PlayerState {
         val id: Int,
         val name: String,
         val isSelected: Boolean,
+        val displayName: String = name,
     )
 
     data class Chapter(

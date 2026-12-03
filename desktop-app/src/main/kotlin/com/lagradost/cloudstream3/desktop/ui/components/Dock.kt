@@ -20,6 +20,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -28,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream3.desktop.ui.PremiumIcons
 import com.lagradost.cloudstream3.desktop.ui.theme.AppearanceConfig
+import kotlinx.coroutines.launch
 
 @Composable
 fun DockItemsList(
@@ -37,9 +40,23 @@ fun DockItemsList(
     onNavigate: (com.lagradost.cloudstream3.desktop.ui.navigation.Config) -> Unit,
     onSearchClick: () -> Unit,
     expanded: Boolean = false,
+    homeEntryDirection: FocusDirection? = null,
 ) {
     val dockOrder by AppearanceConfig.dockItemOrder.collectAsState()
     val dockDisabled by AppearanceConfig.dockDisabledItems.collectAsState()
+    val homeFocusRequester = LocalHomeDockFocusRequester.current.takeIf { currentTitle == "Home" }
+    val requestInitialHomeFocus = LocalRequestInitialHomeDockFocus.current && currentTitle == "Home"
+    val onInitialHomeFocusConsumed = LocalOnInitialHomeDockFocusConsumed.current
+    val homeFocusEntryCoordinator = LocalHomeFocusEntryCoordinator.current
+    val homeFocusScope = rememberCoroutineScope()
+    val onHomeArrow: (FocusDirection) -> Boolean = { direction ->
+        if (currentTitle == "Home" && direction == homeEntryDirection && homeFocusEntryCoordinator != null) {
+            homeFocusScope.launch { homeFocusEntryCoordinator.focusFirstRow() }
+            true
+        } else {
+            false
+        }
+    }
 
     dockOrder.filter { it !in dockDisabled }.forEach { itemKey ->
         when (itemKey) {
@@ -51,6 +68,10 @@ fun DockItemsList(
                     isHorizontal = isHorizontal,
                     expanded = expanded,
                     indicatorAtTop = indicatorAtTop,
+                    initialFocusRequester = homeFocusRequester,
+                    requestInitialFocus = requestInitialHomeFocus,
+                    onInitialFocusConsumed = onInitialHomeFocusConsumed,
+                    onArrow = onHomeArrow,
                     onClick = { onNavigate(com.lagradost.cloudstream3.desktop.ui.navigation.Config.Home) },
                 )
             }
@@ -158,10 +179,23 @@ fun DockItem(
     isHorizontal: Boolean = false,
     indicatorAtTop: Boolean = false,
     expanded: Boolean = false,
+    initialFocusRequester: FocusRequester? = null,
+    requestInitialFocus: Boolean = false,
+    onInitialFocusConsumed: (() -> Unit)? = null,
+    onArrow: ((FocusDirection) -> Boolean)? = null,
     onClick: () -> Unit,
 ) {
     val itemInteraction = remember { MutableInteractionSource() }
     val isHovered by itemInteraction.collectIsHoveredAsState()
+    val currentOnInitialFocusConsumed by rememberUpdatedState(onInitialFocusConsumed)
+
+    LaunchedEffect(initialFocusRequester, requestInitialFocus) {
+        if (!requestInitialFocus) return@LaunchedEffect
+        val requester = initialFocusRequester ?: return@LaunchedEffect
+        withFrameNanos { }
+        requester.requestFocus()
+        currentOnInitialFocusConsumed?.invoke()
+    }
 
     val theme = LocalDesktopTheme.current
     val iconTint = when {
@@ -191,6 +225,14 @@ fun DockItem(
                 },
             )
             .clip(RoundedCornerShape(12.dp))
+            .desktopKeyboardAction(
+                onActivate = onClick,
+                shape = RoundedCornerShape(12.dp),
+                focusRequester = initialFocusRequester,
+                interactionSource = itemInteraction,
+                addFocusTarget = false,
+                onArrow = onArrow,
+            )
             .hoverable(itemInteraction)
             .selectable(
                 selected = selected,
