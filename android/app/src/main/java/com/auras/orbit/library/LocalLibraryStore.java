@@ -253,14 +253,22 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             db.insertWithOnConflict(TABLE_TITLES, null, initial, SQLiteDatabase.CONFLICT_IGNORE);
 
             ContentValues metadata = new ContentValues();
-            metadata.put("source_id", clean(title.sourceId));
+            String sourceId = clean(title.sourceId);
+            if (!sourceId.isEmpty()) metadata.put("source_id", sourceId);
             metadata.put("title", cleanTitle);
             if (!creator.isEmpty()) metadata.put("creator", creator);
-            metadata.put("media_type", clean(title.mediaType).isEmpty() ? "UNKNOWN" : clean(title.mediaType));
-            metadata.put("detail_url", clean(title.detailUrl));
-            metadata.put("poster_url", clean(title.posterUrl));
-            metadata.put("year", clean(title.year));
-            metadata.put("synopsis", clean(title.synopsis));
+            String mediaType = clean(title.mediaType);
+            if (!mediaType.isEmpty() && !"UNKNOWN".equalsIgnoreCase(mediaType)) {
+                metadata.put("media_type", mediaType);
+            }
+            String detailUrl = clean(title.detailUrl);
+            if (!detailUrl.isEmpty()) metadata.put("detail_url", detailUrl);
+            String poster = clean(title.posterUrl);
+            if (!poster.isEmpty()) metadata.put("poster_url", poster);
+            String year = clean(title.year);
+            if (!year.isEmpty()) metadata.put("year", year);
+            String synopsis = clean(title.synopsis);
+            if (!synopsis.isEmpty()) metadata.put("synopsis", synopsis);
             if (!score.isEmpty()) metadata.put("score", score);
             db.update(TABLE_TITLES, metadata, "profile_id=? AND stable_id=?",
                     new String[]{profileId, title.stableId});
@@ -700,6 +708,53 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         boolean titleUpdated = db.update(TABLE_TITLES, values,
                 "profile_id=? AND stable_id=?", new String[]{profileId, stableId}) > 0;
         return playbackUpdated || titleUpdated;
+    }
+
+    /** Updates resume artwork only while its profile/title/episode snapshot is still current. */
+    public synchronized boolean compareAndSetResumeArtworkRef(String profileId, String stableId,
+            long expectedUpdatedAt, String expectedEpisodeId, String expectedEpisodeTitle,
+            int expectedSeason, int expectedEpisodeNumber, String expectedResumeArtworkRef,
+            String resumeArtworkRef) {
+        if (isBlank(profileId) || isBlank(stableId) || expectedUpdatedAt < 0L) return false;
+        ContentValues values = new ContentValues();
+        values.put("resume_artwork_ref", safeResumeArtworkReference(resumeArtworkRef));
+
+        String selection = "profile_id=? AND stable_id=? AND updated_at=?"
+                + " AND resume_episode_id=? AND resume_episode_title=?"
+                + " AND resume_season=? AND resume_episode_number=? AND resume_artwork_ref=?";
+        String[] args = {profileId, stableId, Long.toString(expectedUpdatedAt),
+                clean(expectedEpisodeId), clean(expectedEpisodeTitle),
+                Integer.toString(expectedSeason), Integer.toString(expectedEpisodeNumber),
+                safeResumeArtworkReference(expectedResumeArtworkRef)};
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            ContentValues savedTitle = findRow(db, TABLE_TITLES,
+                    "profile_id=? AND stable_id=?", new String[]{profileId, stableId});
+            if (savedTitle != null
+                    && (valueLong(savedTitle, "updated_at") != expectedUpdatedAt
+                    || !clean(expectedEpisodeId).equals(
+                            clean(savedTitle.getAsString("resume_episode_id")))
+                    || !clean(expectedEpisodeTitle).equals(
+                            clean(savedTitle.getAsString("resume_episode_title")))
+                    || valueInt(savedTitle, "resume_season") != expectedSeason
+                    || valueInt(savedTitle, "resume_episode_number") != expectedEpisodeNumber
+                    || !safeResumeArtworkReference(expectedResumeArtworkRef).equals(
+                            safeResumeArtworkReference(
+                                    savedTitle.getAsString("resume_artwork_ref"))))) {
+                return false;
+            }
+            int playbackUpdated = db.update(TABLE_PLAYBACK, values, selection, args);
+            if (playbackUpdated != 1) return false;
+
+            // Saved titles mirror progress. Update that projection only if it still describes
+            // this exact snapshot; an unrelated or newer saved-title row must not be touched.
+            db.update(TABLE_TITLES, values, selection, args);
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
     }
 
     private static String existingResumeArtworkRef(SQLiteDatabase db, String profileId,

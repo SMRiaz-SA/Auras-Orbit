@@ -100,6 +100,7 @@ import androidx.media3.ui.PlayerView;
 
 import com.auras.orbit.OrbitApplication;
 import com.auras.orbit.R;
+import com.auras.orbit.artwork.ArtworkRepository;
 import com.auras.orbit.library.LocalLibraryStore;
 import com.auras.orbit.library.LocalLibraryStore.SavedTitle;
 import com.auras.orbit.providers.Cs3PlaybackHooks;
@@ -175,7 +176,6 @@ public final class OrbitPlayerActivity extends Activity {
     private static final int MAX_LOGO_BYTES = 2 * 1024 * 1024;
     private static final int MAX_LOGO_REDIRECTS = 5;
     private static final int MAX_EPISODE_STILL_BYTES = 6 * 1024 * 1024;
-    private static final int MAX_EPISODE_STILL_REDIRECTS = 4;
     private static final long MAX_EPISODE_STILL_LOAD_MS = 6_000L;
     private static final int MAX_EPISODE_ARTWORK_RETRIES = 3;
     private static final long EPISODE_ARTWORK_RETRY_DELAY_MS = 350L;
@@ -226,6 +226,7 @@ public final class OrbitPlayerActivity extends Activity {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Object episodeArtworkLoadsLock = new Object();
+    private final Set<String> resumeEpisodeArtworkAttempts = ConcurrentHashMap.newKeySet();
     private final Map<ImageView, EpisodeArtworkLoad> episodeArtworkLoads =
             new IdentityHashMap<>();
     private final Runnable hideControlsTask = () -> setControlsVisible(false);
@@ -307,6 +308,7 @@ public final class OrbitPlayerActivity extends Activity {
     private int episodeDrawerSeason = Integer.MIN_VALUE;
     private boolean episodeDrawerPlayWhenReady;
     private int episodeArtworkGeneration;
+    private volatile RetainedEpisodeArtwork retainedResumeEpisodeArtwork;
     private final Map<Long, String> episodeDrawerTmdbArtwork = new HashMap<>();
     private final Set<Integer> episodeDrawerTmdbArtworkCheckedSeasons = new HashSet<>();
     private LinearLayout topActions;
@@ -5118,6 +5120,179 @@ public final class OrbitPlayerActivity extends Activity {
         return "";
     }
 
+    private void retainCurrentEpisodeArtwork(PlaybackRequest expectedRequest,
+            PlaybackRequest.EpisodeMetadata episode, ArtworkRepository.Candidate candidate,
+            byte[] imageBytes) {
+        if (expectedRequest == null || episode == null || candidate == null
+                || request != expectedRequest || libraryStore == null
+                || !sameEpisode(expectedRequest.episode, episode)) return;
+        String profileId = expectedRequest.profileId;
+        String stableId = expectedRequest.media.stableId;
+        Set<String> pinned = retainedArtworkPins(profileId);
+        String retainedReference = ArtworkRepository.retainDownloadedBytes(
+                getApplicationContext(), profileId, candidate, imageBytes, pinned);
+        if (TextUtils.isEmpty(retainedReference) || request != expectedRequest) return;
+        RetainedEpisodeArtwork retained = new RetainedEpisodeArtwork(profileId, stableId,
+                episode, retainedReference);
+        retainedResumeEpisodeArtwork = retained;
+        applyRetainedEpisodeArtworkIfCurrent(expectedRequest, retained);
+    }
+
+    private Set<String> retainedArtworkPins(String profileId) {
+        LinkedHashSet<String> pinned = new LinkedHashSet<>();
+        LocalLibraryStore store = libraryStore;
+        if (store == null || TextUtils.isEmpty(profileId)) return pinned;
+        for (SavedTitle title : store.getSavedTitles(profileId)) {
+            addArtworkPin(pinned, profileId, title.posterUrl);
+            addArtworkPin(pinned, profileId, title.resumeArtworkRef);
+        }
+        for (SavedTitle progress : store.getContinueWatching(profileId, Integer.MAX_VALUE)) {
+            addArtworkPin(pinned, profileId, progress.posterUrl);
+            addArtworkPin(pinned, profileId, progress.resumeArtworkRef);
+        }
+        return pinned;
+    }
+
+    private void addArtworkPin(Set<String> pinned, String profileId, String reference) {
+        if (pinned != null && ArtworkRepository.isLibraryReferenceForProfile(profileId, reference)) {
+            pinned.add(reference);
+        }
+    }
+
+    private void applyRetainedEpisodeArtworkIfCurrent(PlaybackRequest expectedRequest,
+            RetainedEpisodeArtwork retained) {
+        if (expectedRequest == null || retained == null || request != expectedRequest
+                || libraryStore == null
+                || !TextUtils.equals(expectedRequest.profileId, retained.profileId)
+                || !TextUtils.equals(expectedRequest.media.stableId, retained.stableId)
+                || !sameEpisode(expectedRequest.episode, retained.episode)
+                || !ArtworkRepository.isRetainedFileAvailable(getApplicationContext(),
+                        retained.reference)) return;
+        SavedTitle current = libraryStore.getPlaybackProgress(retained.profileId,
+                retained.stableId);
+        if (!progressMatchesEpisode(current, retained.episode)) return;
+        if (TextUtils.equals(current.resumeArtworkRef, retained.reference)) return;
+        libraryStore.compareAndSetResumeArtworkRef(retained.profileId, retained.stableId,
+                current.updatedAt, current.resumeEpisodeId, current.resumeEpisodeTitle,
+                current.resumeSeason, current.resumeEpisodeNumber, current.resumeArtworkRef,
+                retained.reference);
+    }
+
+    private boolean progressMatchesEpisode(SavedTitle progress,
+            PlaybackRequest.EpisodeMetadata episode) {
+        return progress != null && episode != null
+                && TextUtils.equals(progress.resumeEpisodeId, episode.id)
+                && TextUtils.equals(progress.resumeEpisodeTitle, episode.title)
+                && progress.resumeSeason == episode.season
+                && progress.resumeEpisodeNumber == episode.number;
+    }
+
+    private static boolean sameEpisode(PlaybackRequest.EpisodeMetadata left,
+            PlaybackRequest.EpisodeMetadata right) {
+        return left != null && right != null
+                && TextUtils.equals(left.id, right.id)
+                && TextUtils.equals(left.title, right.title)
+                && left.season == right.season && left.number == right.number;
+    }
+
+    private boolean isPendingEpisodeArtworkFor(PlaybackRequest currentRequest) {
+        RetainedEpisodeArtwork retained = retainedResumeEpisodeArtwork;
+        return retained != null && currentRequest != null
+                && TextUtils.equals(retained.profileId, currentRequest.profileId)
+                && TextUtils.equals(retained.stableId, currentRequest.media.stableId)
+                && sameEpisode(retained.episode, currentRequest.episode)
+                && ArtworkRepository.isRetainedFileAvailable(getApplicationContext(),
+                        retained.reference);
+    }
+
+    private void queueResumeEpisodeArtworkFetch(PlaybackRequest expectedRequest) {
+        if (expectedRequest == null || request != expectedRequest || expectedRequest.ephemeral
+                || libraryStore == null || expectedRequest.episode == null
+                || expectedRequest.episode.season < 0 || expectedRequest.episode.number < 1
+                || !TextUtils.equals("SERIES", expectedRequest.media.mediaType.toUpperCase(Locale.ROOT))) {
+            return;
+        }
+        PlaybackRequest.EpisodeMetadata episode = expectedRequest.episode;
+        String profileId = expectedRequest.profileId;
+        String stableId = expectedRequest.media.stableId;
+        if (PlaybackRequest.isSafeLibraryArtworkReference(episode.artworkRef)
+                && ArtworkRepository.isRetainedFileAvailable(getApplicationContext(),
+                        episode.artworkRef)) return;
+        if (isPendingEpisodeArtworkFor(expectedRequest)) return;
+        ArrayList<ArtworkRepository.Candidate> candidates = new ArrayList<>(2);
+        ArtworkRepository.Candidate tmdb = episodeArtworkCandidate(expectedRequest,
+                episode, ArtworkRepository.Role.EPISODE_STILL, episode.tmdbStillUrl, true);
+        ArtworkRepository.Candidate provider = episodeArtworkCandidate(expectedRequest,
+                episode, ArtworkRepository.Role.EPISODE_STILL, episode.providerArtworkUrl, false);
+        if (tmdb != null) candidates.add(tmdb);
+        if (provider != null) candidates.add(provider);
+        if (candidates.isEmpty()) return;
+
+        for (ArtworkRepository.Candidate candidate : candidates) {
+            String cached = ArtworkRepository.libraryReference(profileId, candidate);
+            if (!TextUtils.isEmpty(cached)
+                    && ArtworkRepository.isRetainedFileAvailable(getApplicationContext(), cached)) {
+                RetainedEpisodeArtwork retained = new RetainedEpisodeArtwork(profileId, stableId,
+                        episode, cached);
+                retainedResumeEpisodeArtwork = retained;
+                applyRetainedEpisodeArtworkIfCurrent(expectedRequest, retained);
+                return;
+            }
+        }
+
+        String attemptKey = episodeArtworkAttemptKey(expectedRequest, candidates);
+        if (!resumeEpisodeArtworkAttempts.add(attemptKey)) return;
+        try {
+            LOGO_EXECUTOR.submit(() -> {
+                try {
+                    for (ArtworkRepository.Candidate candidate : candidates) {
+                        if (request != expectedRequest) return;
+                        Bitmap bitmap = downloadEpisodeArtwork(candidate,
+                                new EpisodeArtworkLoad(), expectedRequest, episode);
+                        if (bitmap != null) {
+                            if (isPendingEpisodeArtworkFor(expectedRequest)) {
+                                EPISODE_STILL_CACHE.put(candidate.url(), bitmap);
+                                return;
+                            }
+                            bitmap.recycle();
+                        }
+                    }
+                } finally {
+                    // A single bounded attempt is made per episode per player session.
+                }
+            });
+        } catch (RuntimeException rejected) {
+            resumeEpisodeArtworkAttempts.remove(attemptKey);
+        }
+    }
+
+    private String episodeArtworkAttemptKey(PlaybackRequest expectedRequest,
+            List<ArtworkRepository.Candidate> candidates) {
+        StringBuilder key = new StringBuilder(expectedRequest.profileId).append('|')
+                .append(expectedRequest.media.stableId).append('|')
+                .append(expectedRequest.episode.id).append('|')
+                .append(expectedRequest.episode.season).append('|')
+                .append(expectedRequest.episode.number);
+        for (ArtworkRepository.Candidate candidate : candidates) {
+            key.append('|').append(candidate.url());
+        }
+        return key.toString();
+    }
+
+    private static final class RetainedEpisodeArtwork {
+        final String profileId;
+        final String stableId;
+        final PlaybackRequest.EpisodeMetadata episode;
+        final String reference;
+        RetainedEpisodeArtwork(String profileId, String stableId,
+                PlaybackRequest.EpisodeMetadata episode, String reference) {
+            this.profileId = profileId;
+            this.stableId = stableId;
+            this.episode = episode;
+            this.reference = reference;
+        }
+    }
+
     private static final class EpisodeArtworkLoad {
         private volatile boolean cancelled;
         private Future<?> future;
@@ -5206,6 +5381,13 @@ public final class OrbitPlayerActivity extends Activity {
         String providerArtworkUrl = episode != null
                 && PlaybackRequest.isSafeProviderEpisodeArtworkUrl(episode.providerArtworkUrl)
                 ? episode.providerArtworkUrl : "";
+        final PlaybackRequest expectedRequest = request;
+        final ArtworkRepository.Candidate tmdbCandidate = episodeArtworkCandidate(
+                expectedRequest, episode, ArtworkRepository.Role.EPISODE_STILL,
+                tmdbStillUrl, true);
+        final ArtworkRepository.Candidate providerCandidate = episodeArtworkCandidate(
+                expectedRequest, episode, ArtworkRepository.Role.EPISODE_STILL,
+                providerArtworkUrl, false);
         String episodeReference = episodeArtworkReference(episode);
         String imageKey = (episode == null ? "" : episode.id) + "|" + tmdbStillUrl
                 + "|" + providerArtworkUrl + "|" + episodeReference;
@@ -5227,8 +5409,9 @@ public final class OrbitPlayerActivity extends Activity {
                     Bitmap bitmap = TextUtils.isEmpty(tmdbStillUrl)
                             ? null : EPISODE_STILL_CACHE.get(tmdbStillUrl);
                     if (bitmap == null && retainedArtworkRetry == 0
-                            && !TextUtils.isEmpty(tmdbStillUrl)) {
-                        bitmap = downloadEpisodeArtwork(tmdbStillUrl, true, "", load);
+                            && tmdbCandidate != null) {
+                        bitmap = downloadEpisodeArtwork(tmdbCandidate, load,
+                                expectedRequest, episode);
                         if (bitmap != null && !load.isCancelled()) {
                             EPISODE_STILL_CACHE.put(tmdbStillUrl, bitmap);
                         }
@@ -5237,11 +5420,11 @@ public final class OrbitPlayerActivity extends Activity {
                         bitmap = loadRetainedEpisodeArtwork(episodeReference);
                     }
                     if (bitmap == null && !load.isCancelled()
-                            && !TextUtils.isEmpty(providerArtworkUrl)) {
+                            && providerCandidate != null) {
                         bitmap = EPISODE_STILL_CACHE.get(providerArtworkUrl);
                         if (bitmap == null && !load.isCancelled()) {
-                            bitmap = downloadEpisodeArtwork(providerArtworkUrl, false,
-                                    episode.providerArtworkHeaderOrigin, load);
+                            bitmap = downloadEpisodeArtwork(providerCandidate, load,
+                                    expectedRequest, episode);
                             if (bitmap != null && !load.isCancelled()) {
                                 EPISODE_STILL_CACHE.put(providerArtworkUrl, bitmap);
                             }
@@ -5283,100 +5466,50 @@ public final class OrbitPlayerActivity extends Activity {
         }
     }
 
-    private Bitmap downloadEpisodeArtwork(String rawUrl, boolean tmdbOnly,
-            String providerArtworkHeaderOrigin, EpisodeArtworkLoad load) {
+    private ArtworkRepository.Candidate episodeArtworkCandidate(PlaybackRequest expectedRequest,
+            PlaybackRequest.EpisodeMetadata artworkEpisode, ArtworkRepository.Role role,
+            String rawUrl, boolean tmdbOnly) {
+        if (expectedRequest == null || TextUtils.isEmpty(rawUrl)) return null;
+        try {
+            return tmdbOnly
+                    ? ArtworkRepository.Candidate.tmdb(role, expectedRequest.media.providerId,
+                            rawUrl)
+                    : ArtworkRepository.Candidate.provider(role,
+                            expectedRequest.media.providerId, rawUrl,
+                            artworkEpisode == null ? ""
+                                    : artworkEpisode.providerArtworkHeaderOrigin,
+                            expectedRequest.media.posterHeaders);
+        } catch (IllegalArgumentException invalidArtwork) {
+            return null;
+        }
+    }
+
+    private Bitmap downloadEpisodeArtwork(ArtworkRepository.Candidate candidate,
+            EpisodeArtworkLoad load, PlaybackRequest expectedRequest,
+            PlaybackRequest.EpisodeMetadata episode) {
+        if (candidate == null || load == null) return null;
+        String rawUrl = candidate.url();
+        boolean tmdbOnly = !candidate.isProviderSource();
         boolean safeInitialUrl = tmdbOnly
                 ? PlaybackRequest.isSafeTmdbEpisodeArtworkUrl(rawUrl)
                 : PlaybackRequest.isSafeProviderEpisodeArtworkUrl(rawUrl);
         if (!safeInitialUrl || load.isCancelled()) return null;
-        long deadline = SystemClock.elapsedRealtime() + MAX_EPISODE_STILL_LOAD_MS;
-        String target = rawUrl;
-        for (int redirect = 0; redirect <= MAX_EPISODE_STILL_REDIRECTS; redirect++) {
-            HttpURLConnection connection = null;
-            try {
-                if (load.isCancelled() || SystemClock.elapsedRealtime() >= deadline) return null;
-                connection = (HttpURLConnection) new URL(target).openConnection();
-                load.attachConnection(connection);
-                if (load.isCancelled()) return null;
-                connection.setInstanceFollowRedirects(false);
-                connection.setUseCaches(false);
-                connection.setConnectTimeout(episodeStillTimeoutMs(deadline));
-                connection.setReadTimeout(episodeStillTimeoutMs(deadline));
-                connection.setRequestMethod("GET");
-                connection.setRequestProperty("Accept", "image/*");
-                if (!tmdbOnly && request != null
-                        && PlaybackRequest.isSameHttpsArtworkOrigin(target,
-                                providerArtworkHeaderOrigin)) {
-                    for (Map.Entry<String, String> header : request.media.posterHeaders.entrySet()) {
-                        String name = header.getKey();
-                        if (TextUtils.isEmpty(name) || "accept".equalsIgnoreCase(name)
-                                || "host".equalsIgnoreCase(name)) continue;
-                        connection.setRequestProperty(name, header.getValue());
+        byte[] imageBytes = ArtworkRepository.fetch(candidate, MAX_EPISODE_STILL_LOAD_MS,
+                new ArtworkRepository.FetchObserver() {
+                    @Override public boolean isCancelled() { return load.isCancelled(); }
+                    @Override public void onConnectionOpened(HttpURLConnection connection) {
+                        load.attachConnection(connection);
                     }
-                }
-                int status = connection.getResponseCode();
-                if (load.isCancelled() || SystemClock.elapsedRealtime() >= deadline) return null;
-                if (isEpisodeStillRedirect(status)) {
-                    if (redirect == MAX_EPISODE_STILL_REDIRECTS) return null;
-                    String location = connection.getHeaderField("Location");
-                    if (TextUtils.isEmpty(location) || location.length() > 8_192) return null;
-                    URI next = new URI(target).resolve(location);
-                    String nextTarget = next.toString();
-                    boolean safeRedirect = tmdbOnly
-                            ? PlaybackRequest.isSafeTmdbEpisodeArtworkUrl(nextTarget)
-                            : PlaybackRequest.isSafeProviderEpisodeArtworkUrl(nextTarget)
-                                    && PlaybackRequest.isSameArtworkOrigin(rawUrl, nextTarget);
-                    if (!safeRedirect) return null;
-                    target = nextTarget;
-                    continue;
-                }
-                if (status < HttpURLConnection.HTTP_OK
-                        || status >= HttpURLConnection.HTTP_MULT_CHOICE) return null;
-                String contentType = connection.getContentType();
-                if (contentType != null
-                        && !contentType.toLowerCase(Locale.ROOT).startsWith("image/")) return null;
-                int declaredLength = connection.getContentLength();
-                if (declaredLength > MAX_EPISODE_STILL_BYTES) return null;
-                try (InputStream input = connection.getInputStream();
-                     ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-                    byte[] buffer = new byte[8 * 1024];
-                    int total = 0;
-                    int count;
-                    while (true) {
-                        if (load.isCancelled() || SystemClock.elapsedRealtime() >= deadline) return null;
-                        connection.setReadTimeout(episodeStillTimeoutMs(deadline));
-                        count = input.read(buffer);
-                        if (count == -1) break;
-                        if (load.isCancelled() || SystemClock.elapsedRealtime() >= deadline
-                                || count > MAX_EPISODE_STILL_BYTES - total) return null;
-                        output.write(buffer, 0, count);
-                        total += count;
+                    @Override public void onConnectionClosed(HttpURLConnection connection) {
+                        load.clearConnection(connection);
                     }
-                    if (load.isCancelled() || SystemClock.elapsedRealtime() >= deadline) return null;
-                    return decodeEpisodeDrawerArtwork(output.toByteArray());
-                }
-            } catch (Exception unavailableArtwork) {
-                return null;
-            } finally {
-                if (connection != null) {
-                    load.clearConnection(connection);
-                    connection.disconnect();
-                }
-            }
+                });
+        if (imageBytes == null || load.isCancelled()) return null;
+        Bitmap bitmap = decodeEpisodeDrawerArtwork(imageBytes);
+        if (bitmap != null && !load.isCancelled()) {
+            retainCurrentEpisodeArtwork(expectedRequest, episode, candidate, imageBytes);
         }
-        return null;
-    }
-
-    private static boolean isEpisodeStillRedirect(int status) {
-        return status == HttpURLConnection.HTTP_MOVED_PERM
-                || status == HttpURLConnection.HTTP_MOVED_TEMP
-                || status == HttpURLConnection.HTTP_SEE_OTHER
-                || status == 307 || status == 308;
-    }
-
-    private int episodeStillTimeoutMs(long deadline) {
-        long remaining = deadline - SystemClock.elapsedRealtime();
-        return remaining <= 0L ? 1 : (int) Math.min(2_500L, remaining);
+        return bitmap;
     }
 
     private Bitmap decodeEpisodeDrawerArtwork(byte[] bytes) {
@@ -6129,6 +6262,9 @@ public final class OrbitPlayerActivity extends Activity {
                     request.media.posterUri,
                     request.media.year, request.media.summary, request.media.creator);
             String resumeArtworkRef = request.episode.artworkRef;
+            if (TextUtils.isEmpty(resumeArtworkRef) && isPendingEpisodeArtworkFor(request)) {
+                resumeArtworkRef = retainedResumeEpisodeArtwork.reference;
+            }
             if (TextUtils.isEmpty(resumeArtworkRef)
                     && PlaybackRequest.isSafeLibraryArtworkReference(
                             request.media.resumeArtworkRef)) {
@@ -6141,6 +6277,7 @@ public final class OrbitPlayerActivity extends Activity {
             boolean recorded = libraryStore.recordPlaybackProgress(request.profileId, title, position, duration,
                     request.episode.id, request.episode.title, request.episode.season,
                     request.episode.number, resumeArtworkRef);
+            if (recorded) queueResumeEpisodeArtworkFetch(request);
             if (recorded && "orbit-torrent".equals(request.media.providerId)
                     && duration > 0L && position >= duration
                     && libraryStore.getSavedTitle(request.profileId, request.media.stableId) == null) {

@@ -81,6 +81,7 @@ import androidx.core.widget.NestedScrollView;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 
 import com.auras.orbit.OrbitApplication;
+import com.auras.orbit.artwork.ArtworkRepository;
 import com.auras.orbit.R;
 import com.auras.orbit.backup.OrbitLibraryArchiveCodec;
 import com.auras.orbit.backup.OrbitLibraryArchiveService;
@@ -217,7 +218,6 @@ public final class OrbitShellActivity extends Activity implements
     private static final long MAX_PROVIDER_ARTWORK_CACHE_BYTES = 48L * 1024L * 1024L;
     private static final long MAX_SAVED_PROVIDER_ARTWORK_BYTES = 24L * 1024L * 1024L;
     private static final long MAX_PROVIDER_ARTWORK_FETCH_MS = 15_000L;
-    private static final int MAX_PROVIDER_ARTWORK_REDIRECTS = 4;
     private static final int MAX_PROVIDER_SEASON_LINK_OPERATIONS = 3;
     private static final int PROVIDER_SOURCE_PAGE_SIZE = 40;
     private static final int PROVIDER_RAIL_PAGE_SIZE = 40;
@@ -236,7 +236,7 @@ public final class OrbitShellActivity extends Activity implements
     // top-level scroll recovery; ordinary data refreshes do not reset the viewport.
     private ShellRoute pendingTopLevelScrollRestore;
     private static final int MAX_HOME_FEATURED_ITEMS = 6;
-    private static final Object PROVIDER_ARTWORK_CACHE_LOCK = new Object();
+    private static final Object PROVIDER_ARTWORK_CACHE_LOCK = ArtworkRepository.retentionLock();
     private static final Set<String> PROVIDER_ARTWORK_MAINTENANCE_PENDING =
             Collections.synchronizedSet(new HashSet<>());
     private static final Set<String> PROVIDER_ARTWORK_MAINTENANCE_DIRTY =
@@ -13043,63 +13043,42 @@ public final class OrbitShellActivity extends Activity implements
                 String status = selected == null ? LocalLibraryStore.STATUS_NONE
                         : String.valueOf(selected.getTag());
                 boolean favoriteValue = favorite.isChecked();
-                String posterUrl = item.posterUrl;
-                Map<String, String> posterHeaders = item.posterHeaders;
-                String headerOriginUrl = item.posterUrl;
-                if (TextUtils.isEmpty(posterUrl) && fallbackArtworkItem != null) {
-                    posterUrl = fallbackArtworkItem.posterUrl;
-                    posterHeaders = Collections.emptyMap();
-                    headerOriginUrl = "";
-                }
-                final String artworkUrl = posterUrl;
-                final Map<String, String> artworkHeaders = posterHeaders;
-                final String artworkHeaderOriginUrl = headerOriginUrl;
-                String artworkProviderId = provider.descriptor().id;
-                if (hasHttpArtworkUrl(artworkUrl)) {
-                    save.setEnabled(false);
-                    artworkStatus.setText("Saving title and available artwork…");
-                    boolean accepted = PROVIDER_ARTWORK_SAVE_EXECUTOR.submit(() -> {
-                        String artworkReference = "";
-                        try {
-                            String sourceReference = cacheProviderArtworkFromUrl(profileId,
-                                    artworkProviderId, artworkUrl, artworkHeaderOriginUrl, artworkHeaders);
-                            artworkReference = TextUtils.isEmpty(sourceReference) ? ""
-                                    : providerLibraryArtworkReference(profileId, sourceReference);
-                            if (!TextUtils.isEmpty(artworkReference)
-                                    && !retainProviderArtworkFile(profileId, sourceReference, artworkReference)) {
-                                artworkReference = "";
+                ArrayList<ArtworkRepository.Candidate> candidates = providerPosterCandidates(
+                        profileId, provider, item, fallbackArtworkItem, detailsContext);
+                java.util.function.Consumer<String> finishSave = artworkReference ->
+                        POSTER_MAIN_HANDLER.post(() -> {
+                            if (!dialog.isShowing()
+                                    || !isCurrentProviderMyListContext(detailsContext,
+                                            detailsGeneration, uiGeneration, provider, profileId, route)) {
+                                scheduleProviderLibraryArtworkMaintenance(profileId, true);
+                                return;
                             }
-                        } catch (RuntimeException artworkFailure) {
-                            // Saving the title remains possible even if artwork decoding/networking fails.
-                            artworkReference = "";
-                        } finally {
-                            final String retainedArtworkReference = artworkReference;
-                            POSTER_MAIN_HANDLER.post(() -> {
-                                if (!dialog.isShowing()
-                                        || !isCurrentProviderMyListContext(detailsContext,
-                                                detailsGeneration, uiGeneration, provider, profileId, route)) {
-                                    scheduleProviderLibraryArtworkMaintenance(profileId, true);
-                                    return;
-                                }
-                                completeProviderMyListSave(profileId, provider, item, status,
-                                        favoriteValue, retainedArtworkReference);
-                                dialog.dismiss();
-                            });
+                            completeProviderMyListSave(profileId, provider, item, status,
+                                    favoriteValue, artworkReference);
+                            dialog.dismiss();
+                        });
+                save.setEnabled(false);
+                artworkStatus.setText("Saving title and available artwork…");
+                if (candidates.isEmpty()) {
+                    requestProviderMyListDetailsArtwork(provider, item, profileId,
+                            detailsContext, detailsGeneration, uiGeneration, route,
+                            finishSave);
+                } else {
+                    boolean accepted = PROVIDER_ARTWORK_SAVE_EXECUTOR.submit(() -> {
+                        String retained = retainProviderArtworkCandidates(profileId, candidates);
+                        if (!TextUtils.isEmpty(retained)) {
+                            finishSave.accept(retained);
+                        } else {
+                            POSTER_MAIN_HANDLER.post(() -> requestProviderMyListDetailsArtwork(
+                                    provider, item, profileId, detailsContext, detailsGeneration,
+                                    uiGeneration, route, finishSave));
                         }
                     });
                     if (!accepted) {
-                        // A saturated artwork worker must not strand the Save dialog or lose the title.
-                        if (isCurrentProviderMyListContext(detailsContext, detailsGeneration,
-                                uiGeneration, provider, profileId, route)) {
-                            completeProviderMyListSave(profileId, provider, item, status,
-                                    favoriteValue, "");
-                        }
-                        dialog.dismiss();
+                        requestProviderMyListDetailsArtwork(provider, item, profileId,
+                                detailsContext, detailsGeneration, uiGeneration, route,
+                                finishSave);
                     }
-                } else {
-                    completeProviderMyListSave(profileId, provider, item, status,
-                            favoriteValue, "");
-                    dialog.dismiss();
                 }
             });
         });
@@ -13111,6 +13090,234 @@ public final class OrbitShellActivity extends Activity implements
             }
         });
         dialog.show();
+    }
+
+    private ArrayList<ArtworkRepository.Candidate> providerPosterCandidates(String profileId,
+            MediaProvider provider, com.auras.orbit.providers.MediaItem item,
+            com.auras.orbit.providers.MediaItem fallbackArtworkItem, boolean detailsContext) {
+        ArrayList<ArtworkRepository.Candidate> candidates = new ArrayList<>();
+        if (provider == null || provider.descriptor() == null) return candidates;
+        addProviderPosterCandidate(candidates, provider, item);
+        addProviderPosterCandidate(candidates, provider, fallbackArtworkItem);
+        if (detailsContext && provider == providerDetailsProvider
+                && item == providerDetailsItem && providerDetailsDisplaySnapshot != null
+                && providerDetailsDisplaySnapshot.tmdbDecisionReadSucceeded
+                && providerDetailsCatalog != null) {
+            com.auras.orbit.metadata.store.OrbitMetadataUserDecisions.TmdbLink link =
+                    providerDetailsDisplaySnapshot.tmdbLink;
+            com.auras.orbit.providers.MediaItem seed = providerDetailsSeedItem;
+            if (link != null && !link.rejected && link.id > 0
+                    && seed != null && seed.kind == item.kind
+                    && TextUtils.equals(seed.stableId, item.stableId)
+                    && TextUtils.equals(seed.detailUrl, item.detailUrl)
+                    && item.kind.name().equals(link.kind)
+                    && providerDetailsCatalog.catalogId == link.id
+                    && link.kind.equals(providerDetailsCatalog.kind)
+                    && hasHttpArtworkUrl(providerDetailsCatalog.posterUrl)) {
+                try {
+                    addArtworkCandidate(candidates, ArtworkRepository.Candidate.tmdb(
+                            ArtworkRepository.Role.POSTER, provider.descriptor().id,
+                            providerDetailsCatalog.posterUrl));
+                } catch (IllegalArgumentException ignored) {
+                    // A catalog poster is display-only and remains optional.
+                }
+            }
+        }
+        return candidates;
+    }
+
+    private void addProviderPosterCandidate(List<ArtworkRepository.Candidate> candidates,
+            MediaProvider provider, com.auras.orbit.providers.MediaItem candidateItem) {
+        if (provider == null || provider.descriptor() == null || candidateItem == null
+                || !hasHttpArtworkUrl(candidateItem.posterUrl)) return;
+        try {
+            addArtworkCandidate(candidates, ArtworkRepository.Candidate.provider(
+                    ArtworkRepository.Role.POSTER, provider.descriptor().id,
+                    candidateItem.posterUrl, candidateItem.posterUrl,
+                    candidateItem.posterHeaders));
+        } catch (IllegalArgumentException ignored) {
+            // Invalid provider artwork does not block saving title or watch status.
+        }
+    }
+
+    private void addArtworkCandidate(List<ArtworkRepository.Candidate> candidates,
+            ArtworkRepository.Candidate candidate) {
+        if (candidate == null || candidates == null) return;
+        for (ArtworkRepository.Candidate existing : candidates) {
+            if (TextUtils.equals(existing.url(), candidate.url())) return;
+        }
+        candidates.add(candidate);
+    }
+
+    private String retainProviderArtworkCandidates(String profileId,
+            List<ArtworkRepository.Candidate> candidates) {
+        if (candidates == null) return "";
+        for (ArtworkRepository.Candidate candidate : candidates) {
+            if (candidate == null || candidate.role() != ArtworkRepository.Role.POSTER) continue;
+            try {
+                String sourceReference = cacheProviderArtworkFromUrl(profileId,
+                        candidate.sourceId(), candidate.url(), candidate.headerOrigin(),
+                        candidate.headersFor(candidate.url()));
+                String retainedReference = TextUtils.isEmpty(sourceReference) ? ""
+                        : providerLibraryArtworkReference(profileId, sourceReference);
+                if (!TextUtils.isEmpty(retainedReference)
+                        && retainProviderArtworkFile(profileId, sourceReference,
+                                retainedReference)
+                        && isProviderLibraryArtworkFileAvailable(retainedReference)) {
+                    return retainedReference;
+                }
+            } catch (RuntimeException ignored) {
+                // A failed candidate falls through to the next source.
+            }
+        }
+        return "";
+    }
+
+    private void requestProviderMyListDetailsArtwork(MediaProvider provider,
+            com.auras.orbit.providers.MediaItem seed, String profileId, boolean detailsContext,
+            int detailsGeneration, int uiGeneration, ShellRoute route,
+            java.util.function.Consumer<String> completion) {
+        if (completion == null) return;
+        if (!isCurrentProviderMyListContext(detailsContext, detailsGeneration,
+                uiGeneration, provider, profileId, route)) {
+            completion.accept("");
+            return;
+        }
+        if (detailsContext || provider == null || provider.descriptor() == null
+                || !provider.descriptor().details || seed == null
+                || TextUtils.isEmpty(seed.detailUrl) || providerOperationCoordinator == null) {
+            requestProviderMyListCatalogArtwork(provider, seed, profileId, detailsContext,
+                    detailsGeneration, uiGeneration, route, completion);
+            return;
+        }
+        try {
+            providerOperationCoordinator.loadDetails(provider, seed.detailUrl, 30_000L,
+                    outcomes -> POSTER_MAIN_HANDLER.post(() -> {
+                        if (!isCurrentProviderMyListContext(detailsContext, detailsGeneration,
+                                uiGeneration, provider, profileId, route)) {
+                            completion.accept("");
+                            return;
+                        }
+                        com.auras.orbit.providers.ProviderOutcome<com.auras.orbit.providers.MediaItem>
+                                outcome = outcomes == null || outcomes.isEmpty()
+                                ? null : outcomes.get(0);
+                        if (outcome != null && outcome.status ==
+                                com.auras.orbit.providers.ProviderOutcome.Status.LOADING) return;
+                        com.auras.orbit.providers.MediaItem details = outcome != null
+                                && outcome.status == com.auras.orbit.providers.ProviderOutcome.Status.SUCCESS
+                                ? outcome.value : null;
+                        if (!homeFeaturedDetailsIdentityMatches(seed, details)) {
+                            requestProviderMyListCatalogArtwork(provider, seed, profileId,
+                                    detailsContext, detailsGeneration, uiGeneration, route,
+                                    completion);
+                            return;
+                        }
+                        ArrayList<ArtworkRepository.Candidate> candidates =
+                                new ArrayList<>(1);
+                        addProviderPosterCandidate(candidates, provider, details);
+                        if (candidates.isEmpty()) {
+                            requestProviderMyListCatalogArtwork(provider, seed, profileId,
+                                    detailsContext, detailsGeneration, uiGeneration, route,
+                                    completion);
+                            return;
+                        }
+                        boolean accepted = PROVIDER_ARTWORK_SAVE_EXECUTOR.submit(() -> {
+                            String retained = retainProviderArtworkCandidates(profileId, candidates);
+                            if (!TextUtils.isEmpty(retained)) {
+                                completion.accept(retained);
+                            } else {
+                                POSTER_MAIN_HANDLER.post(() ->
+                                        requestProviderMyListCatalogArtwork(provider, seed,
+                                                profileId, detailsContext, detailsGeneration,
+                                                uiGeneration, route, completion));
+                            }
+                        });
+                        if (!accepted) requestProviderMyListCatalogArtwork(provider, seed,
+                                profileId, detailsContext, detailsGeneration, uiGeneration,
+                                route, completion);
+                    }));
+        } catch (RuntimeException unavailableDetails) {
+            requestProviderMyListCatalogArtwork(provider, seed, profileId, detailsContext,
+                    detailsGeneration, uiGeneration, route, completion);
+        }
+    }
+
+    private void requestProviderMyListCatalogArtwork(MediaProvider provider,
+            com.auras.orbit.providers.MediaItem seed, String profileId, boolean detailsContext,
+            int detailsGeneration, int uiGeneration, ShellRoute route,
+            java.util.function.Consumer<String> completion) {
+        if (completion == null) return;
+        if (orbitApplication == null || provider == null || provider.descriptor() == null
+                || seed == null || (seed.kind != MediaKind.MOVIE && seed.kind != MediaKind.SERIES)
+                || !isCurrentProviderMyListContext(detailsContext, detailsGeneration,
+                        uiGeneration, provider, profileId, route)) {
+            completion.accept("");
+            return;
+        }
+        final String providerId = provider.descriptor().id;
+        orbitApplication.readSafeMetadataDisplay(profileId, providerId, seed, snapshot -> {
+            if (!isCurrentProviderMyListContext(detailsContext, detailsGeneration,
+                    uiGeneration, provider, profileId, route)
+                    || snapshot == null || !snapshot.tmdbDecisionReadSucceeded) {
+                completion.accept("");
+                return;
+            }
+            com.auras.orbit.metadata.store.OrbitMetadataUserDecisions.TmdbLink acceptedLink =
+                    snapshot.tmdbLink;
+            if (!isEligibleMyListTmdbLink(seed, acceptedLink)) {
+                completion.accept("");
+                return;
+            }
+            orbitApplication.loadVerifiedTmdbTitle(acceptedLink, catalog -> {
+                if (!isCurrentProviderMyListContext(detailsContext, detailsGeneration,
+                        uiGeneration, provider, profileId, route)
+                        || catalog == null || catalog.catalogId != acceptedLink.id
+                        || !TextUtils.equals(catalog.kind, acceptedLink.kind)
+                        || !hasHttpArtworkUrl(catalog.posterUrl)) {
+                    completion.accept("");
+                    return;
+                }
+                orbitApplication.readSafeMetadataDisplay(profileId, providerId, seed, current -> {
+                    if (!isCurrentProviderMyListContext(detailsContext, detailsGeneration,
+                            uiGeneration, provider, profileId, route)
+                            || current == null || !current.tmdbDecisionReadSucceeded
+                            || !sameMyListTmdbLink(acceptedLink, current.tmdbLink)) {
+                        completion.accept("");
+                        return;
+                    }
+                    ArtworkRepository.Candidate candidate;
+                    try {
+                        candidate = ArtworkRepository.Candidate.tmdb(
+                                ArtworkRepository.Role.POSTER, providerId, catalog.posterUrl);
+                    } catch (IllegalArgumentException invalidCatalogPoster) {
+                        completion.accept("");
+                        return;
+                    }
+                    ArrayList<ArtworkRepository.Candidate> candidates = new ArrayList<>(1);
+                    candidates.add(candidate);
+                    boolean accepted = PROVIDER_ARTWORK_SAVE_EXECUTOR.submit(() ->
+                            completion.accept(retainProviderArtworkCandidates(profileId,
+                                    candidates)));
+                    if (!accepted) completion.accept("");
+                });
+            });
+        });
+    }
+
+    private boolean isEligibleMyListTmdbLink(com.auras.orbit.providers.MediaItem seed,
+            com.auras.orbit.metadata.store.OrbitMetadataUserDecisions.TmdbLink link) {
+        return seed != null && link != null && !link.rejected && link.id > 0
+                && (seed.kind == MediaKind.MOVIE || seed.kind == MediaKind.SERIES)
+                && TextUtils.equals(seed.kind.name(), link.kind);
+    }
+
+    private boolean sameMyListTmdbLink(
+            com.auras.orbit.metadata.store.OrbitMetadataUserDecisions.TmdbLink expected,
+            com.auras.orbit.metadata.store.OrbitMetadataUserDecisions.TmdbLink actual) {
+        if (expected == null || actual == null) return expected == actual;
+        return expected.id == actual.id && expected.revision == actual.revision
+                && expected.rejected == actual.rejected
+                && TextUtils.equals(expected.kind, actual.kind);
     }
 
     private void completeProviderMyListSave(String profileId, MediaProvider provider,
@@ -17605,19 +17812,7 @@ public final class OrbitShellActivity extends Activity implements
     private String providerArtworkReference(String profileId, String providerId, String artworkUrl) {
         if (TextUtils.isEmpty(profileId) || TextUtils.isEmpty(providerId)
                 || !hasHttpArtworkUrl(artworkUrl)) return "";
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            updateLengthPrefixedDigest(digest, profileId);
-            updateLengthPrefixedDigest(digest, providerId);
-            updateLengthPrefixedDigest(digest, artworkUrl.trim());
-            StringBuilder hex = new StringBuilder(64);
-            for (byte value : digest.digest()) {
-                hex.append(String.format(Locale.ROOT, "%02x", value & 0xff));
-            }
-            return PROVIDER_ARTWORK_REFERENCE_PREFIX + sha256Hex(profileId) + ":" + hex;
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException("Orbit could not identify provider artwork.");
-        }
+        return ArtworkRepository.sourceReference(profileId, providerId, artworkUrl);
     }
 
     private String sha256Hex(String value) throws NoSuchAlgorithmException {
@@ -17631,31 +17826,22 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private String providerArtworkDigest(String reference) {
-        if (!isAnyProviderArtworkReference(reference)) return "";
-        String prefix = isProviderLibraryArtworkReference(reference)
-                ? PROVIDER_LIBRARY_ARTWORK_REFERENCE_PREFIX : PROVIDER_ARTWORK_REFERENCE_PREFIX;
-        String value = reference.substring(prefix.length());
-        int separator = value.indexOf(':');
-        return separator < 0 ? value : value.substring(separator + 1);
+        if (isProviderLibraryArtworkReference(reference)) {
+            return ArtworkRepository.digest(reference, true);
+        }
+        return ArtworkRepository.digest(reference, false);
     }
 
     private String providerArtworkProfileHash(String reference) {
-        if (!isAnyProviderArtworkReference(reference)) return "";
-        String prefix = isProviderLibraryArtworkReference(reference)
-                ? PROVIDER_LIBRARY_ARTWORK_REFERENCE_PREFIX : PROVIDER_ARTWORK_REFERENCE_PREFIX;
-        String value = reference.substring(prefix.length());
-        int separator = value.indexOf(':');
-        return separator == 64 ? value.substring(0, separator) : "";
+        if (isProviderLibraryArtworkReference(reference)) {
+            return ArtworkRepository.profileHash(reference, true);
+        }
+        return ArtworkRepository.profileHash(reference, false);
     }
 
     private String providerLibraryArtworkReference(String profileId, String sourceReference) {
         if (TextUtils.isEmpty(profileId) || !isAnyProviderArtworkReference(sourceReference)) return "";
-        try {
-            return PROVIDER_LIBRARY_ARTWORK_REFERENCE_PREFIX + sha256Hex(profileId) + ":"
-                    + providerArtworkDigest(sourceReference);
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException("Orbit could not identify saved provider artwork.");
-        }
+        return ArtworkRepository.libraryReference(profileId, sourceReference);
     }
 
     private String providerResumeArtworkReference(String profileId,
@@ -17676,7 +17862,7 @@ public final class OrbitShellActivity extends Activity implements
             });
             if (!accepted) return "";
         }
-        return retainedReference;
+        return isProviderLibraryArtworkFileAvailable(retainedReference) ? retainedReference : "";
     }
 
     private String providerTitleResumeArtworkReference(String profileId,
@@ -17697,25 +17883,16 @@ public final class OrbitShellActivity extends Activity implements
 
     private File providerArtworkCacheFile(String reference) {
         if (!isProviderArtworkReference(reference)) return null;
-        File directory = new File(getApplicationContext().getCacheDir(), "provider-artwork");
-        if (!directory.isDirectory() && !directory.mkdirs()) return null;
-        return new File(directory, providerArtworkDigest(reference) + ".img");
+        return ArtworkRepository.sourceCacheFile(getApplicationContext(), reference);
     }
 
     private File providerLibraryArtworkDirectory(String profileHash) {
-        if (!isSha256Hex(profileHash)) return null;
-        File directory = new File(getApplicationContext().getFilesDir(),
-                "provider-library-artwork/" + profileHash);
-        if (!directory.isDirectory() && !directory.mkdirs()) return null;
-        return directory;
+        return ArtworkRepository.retainedDirectory(getApplicationContext(), profileHash);
     }
 
     private File providerLibraryArtworkCacheFile(String reference) {
         if (!isProviderLibraryArtworkReference(reference)) return null;
-        String profileHash = providerArtworkProfileHash(reference);
-        if (TextUtils.isEmpty(profileHash)) return null;
-        File directory = providerLibraryArtworkDirectory(profileHash);
-        return directory == null ? null : new File(directory, providerArtworkDigest(reference) + ".img");
+        return ArtworkRepository.retainedFile(getApplicationContext(), reference);
     }
 
     private boolean isSha256Hex(String value) {
@@ -17728,22 +17905,11 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private boolean isProviderArtworkReference(String value) {
-        if (TextUtils.isEmpty(value)
-                || !value.startsWith(PROVIDER_ARTWORK_REFERENCE_PREFIX)) return false;
-        String encoded = value.substring(PROVIDER_ARTWORK_REFERENCE_PREFIX.length());
-        if (encoded.length() == 64) return isSha256Hex(encoded);
-        if (encoded.length() != 129 || encoded.charAt(64) != ':') return false;
-        return isSha256Hex(encoded.substring(0, 64))
-                && isSha256Hex(encoded.substring(65));
+        return ArtworkRepository.isSourceReference(value);
     }
 
     private boolean isProviderLibraryArtworkReference(String value) {
-        if (TextUtils.isEmpty(value)
-                || !value.startsWith(PROVIDER_LIBRARY_ARTWORK_REFERENCE_PREFIX)) return false;
-        String encoded = value.substring(PROVIDER_LIBRARY_ARTWORK_REFERENCE_PREFIX.length());
-        return encoded.length() == 129 && encoded.charAt(64) == ':'
-                && isSha256Hex(encoded.substring(0, 64))
-                && isSha256Hex(encoded.substring(65));
+        return ArtworkRepository.isLibraryReference(value);
     }
 
     private boolean isAnyProviderArtworkReference(String value) {
@@ -17757,8 +17923,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private boolean isProviderLibraryArtworkFileAvailable(String reference) {
-        File file = providerLibraryArtworkCacheFile(reference);
-        return isValidCachedArtworkFileAvailable(file, false);
+        return ArtworkRepository.isRetainedFileAvailable(getApplicationContext(), reference);
     }
 
     private boolean isArtworkFileAvailable(File file, boolean applyTransientTtl) {
@@ -17804,13 +17969,20 @@ public final class OrbitShellActivity extends Activity implements
             String headerOriginUrl, Map<String, String> headers) {
         String reference = providerArtworkReference(profileId, providerId, artworkUrl);
         if (TextUtils.isEmpty(reference)) return "";
+        ArtworkRepository.Candidate candidate;
+        try {
+            candidate = ArtworkRepository.Candidate.provider(ArtworkRepository.Role.POSTER,
+                    providerId, artworkUrl, headerOriginUrl, headers);
+        } catch (IllegalArgumentException invalidCandidate) {
+            return "";
+        }
         String retainedReference = providerLibraryArtworkReference(profileId, reference);
         File retained = providerLibraryArtworkCacheFile(retainedReference);
         if (isValidCachedArtworkFileAvailable(retained, false)) return retainedReference;
         File target = providerArtworkCacheFile(reference);
         if (target == null) return "";
         if (isValidCachedArtworkFileAvailable(target, true)) return reference;
-        byte[] bytes = downloadProviderArtworkBytes(artworkUrl, headerOriginUrl, headers);
+        byte[] bytes = downloadProviderArtworkBytes(candidate);
         if (bytes == null || !hasValidArtworkBytes(bytes)) return "";
         File temporary = null;
         try {
@@ -17844,140 +18016,11 @@ public final class OrbitShellActivity extends Activity implements
         return bytes != null && hasValidArtworkBytes(bytes);
     }
 
-    private byte[] downloadProviderArtworkBytes(String artworkUrl, String headerOriginUrl,
-            Map<String, String> suppliedHeaders) {
-        URI initial = parseArtworkUri(artworkUrl);
-        URI headerOrigin = parseArtworkUri(headerOriginUrl);
+    private byte[] downloadProviderArtworkBytes(ArtworkRepository.Candidate candidate) {
+        if (candidate == null || !candidate.isProviderSource()) return null;
+        URI initial = parseArtworkUri(candidate.url());
         if (initial == null || isCleartextArtworkWithQuery(initial)) return null;
-        Map<String, String> headers = "https".equalsIgnoreCase(initial.getScheme())
-                && sameArtworkOrigin(initial, headerOrigin)
-                ? safeProviderArtworkHeaders(suppliedHeaders) : Collections.emptyMap();
-        long deadline = System.currentTimeMillis() + MAX_PROVIDER_ARTWORK_FETCH_MS;
-        URI current = initial;
-        for (int redirect = 0; redirect <= MAX_PROVIDER_ARTWORK_REDIRECTS; redirect++) {
-            if (System.currentTimeMillis() >= deadline || !sameArtworkOrigin(initial, current)) return null;
-            HttpURLConnection connection = null;
-            try {
-                URL url = current.toURL();
-                connection = (HttpURLConnection) url.openConnection();
-                int remaining = (int) Math.max(1L, deadline - System.currentTimeMillis());
-                int connectTimeout = Math.min(5000, Math.max(1, remaining / 2));
-                connection.setConnectTimeout(connectTimeout);
-                connection.setReadTimeout(Math.min(7000,
-                        Math.max(1, remaining - connectTimeout)));
-                connection.setInstanceFollowRedirects(false);
-                connection.setUseCaches(false);
-                connection.setRequestMethod("GET");
-                for (Map.Entry<String, String> header : headers.entrySet()) {
-                    connection.setRequestProperty(header.getKey(), header.getValue());
-                }
-                int status = connection.getResponseCode();
-                if (status == HttpURLConnection.HTTP_MOVED_PERM
-                        || status == HttpURLConnection.HTTP_MOVED_TEMP
-                        || status == HttpURLConnection.HTTP_SEE_OTHER
-                        || status == 307 || status == 308) {
-                    String location = connection.getHeaderField("Location");
-                    if (TextUtils.isEmpty(location) || redirect == MAX_PROVIDER_ARTWORK_REDIRECTS) return null;
-                    URI next = current.resolve(location.trim()).normalize();
-                    if (!isSafeArtworkUri(next) || isCleartextArtworkWithQuery(next)
-                            || !sameArtworkOrigin(initial, next)) return null;
-                    current = next;
-                    continue;
-                }
-                if (status < 200 || status >= 300) return null;
-                remaining = (int) (deadline - System.currentTimeMillis());
-                if (remaining <= 0) return null;
-                connection.setReadTimeout(Math.min(7000, remaining));
-                int contentLength = connection.getContentLength();
-                if (contentLength > MAX_POSTER_DOWNLOAD_BYTES) return null;
-                ByteArrayOutputStream output = new ByteArrayOutputStream(
-                        contentLength > 0 ? contentLength : 16 * 1024);
-                try (InputStream input = connection.getInputStream()) {
-                    byte[] buffer = new byte[8192];
-                    int total = 0;
-                    int read;
-                    while (true) {
-                        remaining = (int) (deadline - System.currentTimeMillis());
-                        if (remaining <= 0) return null;
-                        connection.setReadTimeout(Math.min(7000, remaining));
-                        read = input.read(buffer);
-                        if (read == -1) break;
-                        if (System.currentTimeMillis() >= deadline) return null;
-                        total += read;
-                        if (total > MAX_POSTER_DOWNLOAD_BYTES) return null;
-                        output.write(buffer, 0, read);
-                    }
-                }
-                return output.size() == 0 ? null : output.toByteArray();
-            } catch (Exception ignored) {
-                return null;
-            } finally {
-                if (connection != null) connection.disconnect();
-            }
-        }
-        return null;
-    }
-
-    private Map<String, String> safeProviderArtworkHeaders(Map<String, String> supplied) {
-        if (supplied == null || supplied.isEmpty()) return Collections.emptyMap();
-        LinkedHashMap<String, String> safe = new LinkedHashMap<>();
-        int totalChars = 0;
-        for (Map.Entry<String, String> entry : supplied.entrySet()) {
-            String name = entry.getKey();
-            String value = entry.getValue();
-            if (TextUtils.isEmpty(name) || value == null || name.length() > 256 || value.length() > 2048
-                    || !isArtworkHeaderName(name) || hasArtworkHeaderControl(value)) continue;
-            String lower = name.toLowerCase(Locale.ROOT);
-            if ("host".equals(lower) || "connection".equals(lower)
-                    || "proxy-authorization".equals(lower) || "proxy-connection".equals(lower)
-                    || "content-length".equals(lower)
-                    || "transfer-encoding".equals(lower) || "upgrade".equals(lower)) continue;
-            totalChars += name.length() + value.length();
-            if (totalChars > 16 * 1024) break;
-            safe.put(name, value);
-            if (safe.size() >= 64) break;
-        }
-        return safe.isEmpty() ? Collections.emptyMap() : safe;
-    }
-
-    private boolean isArtworkHeaderName(String name) {
-        for (int index = 0; index < name.length(); index++) {
-            char ch = name.charAt(index);
-            boolean token = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
-                    || (ch >= '0' && ch <= '9') || "!#$%&'*+-.^_`|~".indexOf(ch) >= 0;
-            if (!token) return false;
-        }
-        return true;
-    }
-
-    private boolean hasArtworkHeaderControl(String value) {
-        for (int index = 0; index < value.length(); index++) {
-            char ch = value.charAt(index);
-            if (ch == '\r' || ch == '\n' || ch == '\u0000'
-                    || (Character.isISOControl(ch) && ch != '\t')) return true;
-        }
-        return false;
-    }
-
-    private boolean isSafeArtworkUri(URI uri) {
-        if (uri == null || uri.getHost() == null || uri.getHost().isEmpty()
-                || uri.getRawUserInfo() != null || uri.getPort() == 0 || uri.getPort() > 65535) return false;
-        String scheme = uri.getScheme();
-        return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
-    }
-
-    private boolean sameArtworkOrigin(URI left, URI right) {
-        if (left == null || right == null || !isSafeArtworkUri(left) || !isSafeArtworkUri(right)) return false;
-        String leftScheme = left.getScheme().toLowerCase(Locale.ROOT);
-        String rightScheme = right.getScheme().toLowerCase(Locale.ROOT);
-        return leftScheme.equals(rightScheme)
-                && left.getHost().equalsIgnoreCase(right.getHost())
-                && effectiveArtworkPort(left) == effectiveArtworkPort(right);
-    }
-
-    private int effectiveArtworkPort(URI uri) {
-        if (uri.getPort() >= 0) return uri.getPort();
-        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
+        return ArtworkRepository.fetch(candidate, MAX_PROVIDER_ARTWORK_FETCH_MS, null);
     }
 
     private byte[] readBoundedArtworkFile(File file) {
@@ -18198,27 +18241,8 @@ public final class OrbitShellActivity extends Activity implements
             }
             long needed = target.isFile() ? 0L : bytes.length;
             if (!evictProviderLibraryArtwork(profileId, retainedReference, needed)) return false;
-            File temporary = null;
-            try {
-                temporary = File.createTempFile(target.getName() + ".", ".tmp",
-                        target.getParentFile());
-            } catch (Exception ignored) {
-                return false;
-            }
-            try (FileOutputStream output = new FileOutputStream(temporary)) {
-                output.write(bytes);
-                output.flush();
-                output.getFD().sync();
-                temporary.setLastModified(System.currentTimeMillis());
-                if (target.exists() && !target.delete()) return false;
-                if (!temporary.renameTo(target)) return false;
-                target.setLastModified(System.currentTimeMillis());
-                return isArtworkFileAvailable(target, false) && isValidProviderArtworkFile(target);
-            } catch (Exception ignored) {
-                return false;
-            } finally {
-                if (temporary.exists()) temporary.delete();
-            }
+            return ArtworkRepository.retainReferenceBytes(getApplicationContext(), profileId,
+                    sourceReference, retainedReference, bytes);
         }
     }
 
@@ -25435,7 +25459,10 @@ public final class OrbitShellActivity extends Activity implements
                     boolean accepted = PROVIDER_ARTWORK_SAVE_EXECUTOR.submit(() -> {
                         if (retainProviderArtworkFile(profileId, sourceReference,
                                 retainedReference)) {
-                            libraryStore.updateResumeArtworkRef(profileId, title.stableId,
+                            libraryStore.compareAndSetResumeArtworkRef(profileId, title.stableId,
+                                    title.updatedAt, title.resumeEpisodeId,
+                                    title.resumeEpisodeTitle, title.resumeSeason,
+                                    title.resumeEpisodeNumber, title.resumeArtworkRef,
                                     retainedReference);
                         }
                     });
@@ -26077,8 +26104,10 @@ public final class OrbitShellActivity extends Activity implements
             String artworkRef = providerTitleResumeArtworkReference(providerDetailsProfileId,
                     provider, item);
             if (!TextUtils.isEmpty(artworkRef)) {
-                libraryStore.updateResumeArtworkRef(providerDetailsProfileId, progress.stableId,
-                        artworkRef);
+                libraryStore.compareAndSetResumeArtworkRef(providerDetailsProfileId,
+                        progress.stableId, progress.updatedAt, progress.resumeEpisodeId,
+                        progress.resumeEpisodeTitle, progress.resumeSeason,
+                        progress.resumeEpisodeNumber, progress.resumeArtworkRef, artworkRef);
             }
             providerDetailsStatus = "Resolving the saved movie position and available sources…";
             return true;
@@ -26107,8 +26136,10 @@ public final class OrbitShellActivity extends Activity implements
         String artworkRef = !TextUtils.isEmpty(episodeArtworkRef)
                 ? episodeArtworkRef : seriesArtworkRef;
         if (!TextUtils.isEmpty(artworkRef)) {
-            libraryStore.updateResumeArtworkRef(providerDetailsProfileId, progress.stableId,
-                    artworkRef);
+            libraryStore.compareAndSetResumeArtworkRef(providerDetailsProfileId,
+                    progress.stableId, progress.updatedAt, progress.resumeEpisodeId,
+                    progress.resumeEpisodeTitle, progress.resumeSeason,
+                    progress.resumeEpisodeNumber, progress.resumeArtworkRef, artworkRef);
         }
         providerDetailsLinksLoaded = false;
         providerDetailsLinksLoading = false;

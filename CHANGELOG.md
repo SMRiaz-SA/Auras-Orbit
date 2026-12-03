@@ -4,10 +4,10 @@ These notes cover published releases and local builds. Published versions are av
 
 ## [Unreleased]
 
-- Android no longer remembers provider source choices. A chosen source applies only to the current playback or download; future title and episode source lists follow provider quality and callback order.
-
 ## 1.0.0.16 — Local build (2026-12-03)
 
+- Android no longer remembers provider source choices. A chosen source applies only to the current playback or download; future title and episode source lists follow provider quality and callback order.
+- Android keeps saved posters and title details when provider responses are incomplete, and uses available title or episode artwork more consistently in My List and Continue Watching.
 - Windows provider link lookup now honors each plugin's timeout setting within the supported 5-second to 8-minute range. A malformed or oversized link callback no longer stops later callbacks; oversized optional metadata is omitted while stream URLs, headers, playlist data, and DRM fields are preserved.
 - Android title and episode pages show provider links as callbacks arrive, apply provider-specific timeouts to link lookup and season downloads, and retain unconfirmed discoveries as unavailable if lookup ends early.
 - Android marks DRM-protected provider links unavailable with a clear explanation instead of treating them as ordinary streams.

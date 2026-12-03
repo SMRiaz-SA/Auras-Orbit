@@ -4,10 +4,11 @@ These notes cover published Android releases and local builds. Published version
 
 ## [Unreleased]
 
-- Android no longer remembers provider source choices. A chosen source applies only to the current playback or download; future title and episode source lists follow provider quality and callback order.
-
 ## 1.0.0.16 — Local build (2026-12-03)
 
+- Android no longer remembers provider source choices. A chosen source applies only to the current playback or download; future title and episode source lists follow provider quality and callback order.
+- My List preserves an existing poster and title details when provider refresh results are partial; quick-save can fall back to title details or already-linked catalog artwork.
+- Continue Watching can fill a missing episode image from available episode artwork and keeps that image attached to the episode whose progress is current.
 - Provider sources appear as link callbacks arrive on title and episode pages. Details and season downloads use the provider's bounded link-resolution timeout, and partial results remain visible but unavailable if resolution ends early.
 - DRM-protected provider links remain visible with a clear unavailable explanation; Orbit Android does not offer them as ordinary playable streams.
 
