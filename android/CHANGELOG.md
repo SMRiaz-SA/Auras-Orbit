@@ -1,125 +1,63 @@
-# Changelog
+# Android release history
 
-## 1.0.0.15 — local Android release candidate (updated 2026-12-03, unpublished)
+These notes cover published Android releases. Download Orbit from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases).
 
-Target version code: `100000015`. The latest published Android release remains `1.0.0.14`; this candidate has no version tag or published release. It carries forward the Android work first recorded against the existing .14 build on 2026-12-01:
+## [1.0.0.15](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.15)
 
-- Provider playback choices use the universal one-line label `[quality] name - format (size)` in pre-play and in-player lists. Missing fields are omitted, duplicate metadata is removed from the visible name, long labels ellipsize, and URLs remain hidden. CloudStream's `Unknown` quality sentinel (`400`) is not shown as a resolution; the formatter can still infer quality from link text. Size is conservatively read from the provider link name because the Android provider model has no size field.
-- The phone and TV player **Tracks** control separates the selected source's video renditions and audio choices from provider links. Video choices show available resolution and dimensions; changes are staged until **Apply**. Automatic video selection and external-audio behavior remain available.
-- TV and phone subtitle choices use language-first labels, readable language names, concise `Forced`, `CC`, and `SDH` variants, and numbered duplicates. Recognized language filenames are cleaned; other unknown subtitles use `Subtitle N`.
-- Continue Watching retains and validates provider identity and progress; episode queues advance numerically and ignore stale completion callbacks.
-- Android TV player navigation, paused metadata with a gold rating star, and bottom-row Speed/Fit/Subs controls; phone Playback settings cycle Speed and Fit in place.
-- Library, collections, Recently saved, and Home My Lists use consistent Home-sized posters, captions, ratings, progress, shared Details navigation, and card actions.
-- Saved provider ratings persist in the local saved-title data and archive format. Real-provider live interruption recovery remains unverified.
-- **Edit display details** can refresh episode artwork from the exact saved, non-rejected TMDB series link. TMDB stills overlay matching provider episodes; missing episode art falls back to the series backdrop, then poster. The disposable metadata cache stores only display URLs. Orbit remains `1.0.0.15` / version code `100000015`.
-- Android now resolves relative provider episode poster URLs against the provider base URL, matching Desktop's details loader, so valid plugin images can load on episode cards.
-- The CloudStream extensions overview removes its redundant subtitle and healthy-state API panel; the missing-host warning remains. This local source-only UI change is built into the refreshed local .15 APK; screen-specific runtime review remains open.
-- Search presents recent queries as compact rows and keeps title results grouped by provider in horizontal poster rails, without generic result captions. This shared TV/phone source change is built into the refreshed local .15 APK; screen-specific runtime review remains open.
-- Home quick search and the Search page dismiss Android's soft keyboard on Search/Enter submission. Phone and TV emulator checks returned `Iron Man` results with the IME hidden; TV D-pad navigation continued into the page.
-- The TV Sources dialog keeps its two-pane layout and pinned **Apply & play** action, removes redundant copy and technical subtitle hints, and lets the D-pad move directly from subtitle choices to Apply & play. The phone dialog is unchanged; this TV-only source change is built into the refreshed local .15 APK; screen-specific runtime review remains open.
-- TV Continue Watching long press now uses a compact Orbit-styled dialog with episode/progress context and clearly focused actions. Both the explicit **Cancel** button and remote Back dismiss it; the phone bottom sheet is unchanged. This TV-only source change is built into the refreshed local .15 APK; screen-specific runtime review remains open.
-- TV Orbit Player adds a season-filtered episode drawer over the visible player, separate from the existing capped **Next** queue. It highlights the current episode, supports D-pad navigation and Back-to-focus restoration, preserves play state when opened or closed, resolves selected episodes through their provider, and keeps current progress. Compact episode cards use fixed 170×96 dp landscape stills with a clearly spaced `S1 · E1`, title, and short overview over a dark gradient; focus is shown by a teal underline without scaling or clipping the overlay. Artwork loads lazily for bound rows in this order: exact TMDB still, cached provider episode art, provider episode `posterUrl`, then a neutral dark tile. A series poster is never used as an episode still. From the exact saved, non-rejected TMDB series link, the drawer checks the safe metadata cache and requests only the selected season's missing provider episode coordinates, once per season per drawer session. Results merge by exact season/episode coordinate and preserve cached stills from other seasons. The 200 dp panel leaves minimal unused space beside the fixed-size cards. Season tabs use compact `S00`, `S01`… labels; four equal 42 dp slots fit the rail, and additional tabs scroll in whole slots so the focused season remains fully visible. Provider image URLs, same-origin HTTPS headers, redirects, response size, and load time are bounded. Artwork requests are canceled when rows recycle or the drawer closes; the optional catalogue is omitted above safe count or data-size limits. TV remote acceptance corrected two focus regressions: Back now closes only the episode drawer instead of also exiting the player, and the selected season tab receives focus when no episode row can take it. The rebuilt .15 APK was installed in place on TV emulator `emulator-5554` with existing data preserved. Runtime review confirmed the episode-2 TMDB still, centered coordinate separator, compact drawer, and S1E2 playback. All four current tabs (`S00`–`S03`) fit without clipping; D-pad focus moved to S03 with the complete tab visible.
-- Movie and series title pages place all provider genre/classification chips in their own horizontally scrollable row below Play and the other actions on both TV and phone. The bullet separator after **My List** is removed. This source change is built into the refreshed local .15 APK; screen-specific runtime review remains open.
+- Playback options now separate provider links (**Sources**), video and audio choices (**Tracks**), and subtitles (**Subtitles/CC**), with shorter, clearer labels.
+- Android TV adds a season and episode drawer in the player, with remote navigation and episode artwork. Playback controls make speed, screen fit, and subtitle delay easier to reach.
+- Search results are grouped by provider, search submissions close the on-screen keyboard, and saved-title screens show clearer progress and actions.
 
-The current .15 Android instrumentation and unit-test results, emulator inspection, plugin test setup, APK identity, and final local artifact hashes are recorded in the [2026-12-03 project status report](../PROJECT_STATUS_REPORT_2026-12-03.md). This does not replace the prior package/build evidence in the [2026-12-02 report](../PROJECT_STATUS_REPORT_2026-12-02.md).
+## [1.0.0.14](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.14)
 
-The local .15 Release APK was installed in place on TV emulator `emulator-5554`, preserving existing app data. The phone's existing app used the emulator debug signature, so a temporary copy of the same .15 build was re-signed with that existing debug key and installed in place on `emulator-5556`; both devices report version `1.0.0.15` / code `100000015`. Search and Home quick search returned `Iron Man` results on both devices and closed the keyboard after submission. TV D-pad navigation continued through the underlying page. Library and Favorites empty states, provider title details, and player entry were checked on both. The sampled StreamPlay player source failed and the player continued seeking another source at 0:00, so successful playback was not confirmed in this smoke pass. The TV app was left on Home in `Settings_QA`; the phone app was returned to the original `PlaybackCheck` profile. Test-created `Iron Man` Continue Watching entries were removed. The earlier E35–E37 series-art fallback observation remains historical evidence from a prior .15 APK build. APK size and SHA-256 are in the [2026-12-02 project status report](../PROJECT_STATUS_REPORT_2026-12-02.md).
+- Android TV Home provider shelves now use consistent widths for their six visible posters.
 
-The detailed 2026-12-01 emulator and build records below describe the .14 acceptance builds, not the refreshed .15 package. Earlier .15 artifact hashes and release checks are preserved in the [2026-12-02 project status report](../PROJECT_STATUS_REPORT_2026-12-02.md); the current package is tracked in the [2026-12-03 report](../PROJECT_STATUS_REPORT_2026-12-03.md). Jellyfin, casting, and Zoom remain deferred.
+## [1.0.0.13](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.13)
 
-## Local Android follow-up — existing 1.0.0.14 build number (2026-12-01, unpublished)
+- Home cards and title pages use provider logos when available, with title text as a fallback. Home cards show available type, year, rating, and featured-title details more clearly.
+- Home list categories and captions are easier to scan on phones and TV.
 
-- Continue Watching now carries the provider Details locator with profile-scoped playback progress. Recovery checks the saved provider, profile, media kind, year, and stable ID; legacy or stale locators use unique exact-search recovery, and changed identities do not inherit old progress.
-- The in-player **Next episode** queue now orders provider episodes numerically and keeps watched episodes in sequence. Natural end notifications are also rechecked against Media3's current state, so a stale prior-episode notification cannot skip the next item after playback has started.
-- On Android TV, Skip intro/recap hands remote focus back to Play/Pause, and Play/Pause sits beside the timeline while the prominent 10-second buttons are removed; D-pad seeking remains available.
-- Live streams recover behind-live-window errors by seeking to the live default position and retry transient network failures with bounded retries on the same source. Policy tests passed; interruption recovery with a real provider stream remains unverified.
-- When paused with controls visible on Android TV, the player metadata overlay shows an available episode air date or title release date/year, episode/title rating with a gold star, episode identity, and synopsis. The provider title logo loads when available with the text title as fallback.
-- Android TV playback settings now sit on the player’s bottom action row: **Speed** cycles through four rates, **Fit** cycles Fit/Fill/Zoom, and **Subs** opens an in-player subtitle-delay panel with ±0.25-second adjustment and Reset. D-pad focus returns to Subs after closing the panel.
-- On phones, the rounded Playback settings sheet cycles **Speed** (1× → 1.25× → 1.5× → 0.75× → 1×) and **Fit** (Fit → Fill → Zoom → Fit) in place without nested choice dialogs. Subtitle-delay adjustment and Reset remain inline in that sheet.
-- Library list, collection, Recently saved, and Home My Lists posters now share Home rail sizing and 2:3 artwork. Captions sit below the poster with type, year, gold-star provider ratings when available, and a progress-only status; raw source IDs and redundant list names are omitted. Saved provider ratings persist with saved titles and archives through an additive v7→v8 migration, and Home backfills only a missing score from an exact provider/stable-ID match. Saved-title clicks open the same provider Details screen as Home and Search, returning to the originating page. Saved-title Details lookup requires exact title/kind and rejects conflicting years when both provide one; it accepts a stable-ID match or otherwise only a unique result. A Home saved-details fallback stays on Home and clears on route change. Card menus remove an item from its list or collection, or remove the saved title from Recently saved.
-- The local APK remains `1.0.0.14` / version code `100000014`. These changes were not published, do not change desktop, and do not include Jellyfin, casting, or Zoom, which remain deferred.
+## [1.0.0.12](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.12)
 
-See the [2026-12-01 local progress report](../PROJECT_STATUS_REPORT_2026-12-01.md) for current disposition and the [Android feature gap register](../ANDROID_FEATURE_GAP_REGISTER.md) for detailed acceptance evidence and open follow-ups. Published artifact hashes remain in the [2026-11-29 release report](../PROJECT_STATUS_REPORT_2026-11-29.md).
+- Home shelves load more titles as you scroll, and featured cards use provider background artwork when available.
 
-## 1.0.0.14 — stable Android release (2026-11-29)
+## [1.0.0.11](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.11)
 
-- **TV only:** fixed inconsistent poster widths across Home provider rails. Six visible cards now share a consistent width, including Home rails without pagination state. This is the only functional fix in the release; phone and desktop functionality are unchanged.
+- Home loads nearby shelf artwork ahead of time. Choosing **View all** opens a title's details directly.
 
-Published under tag [`v1.0.0.14`](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.14). The signed local APK passed package/version, signer, and 16 KB native-library alignment checks. The complete Android unit suite passed; the TV emulator confirmed equal widths on two Home provider rails and working horizontal D-pad focus/scroll. CI run [97](https://github.com/SMRiaz-SA/Auras-Orbit/actions/runs/46310391457) and Build and Release run [25](https://github.com/SMRiaz-SA/Auras-Orbit/actions/runs/46310776355) passed. See the [2026-11-29 published release report](../PROJECT_STATUS_REPORT_2026-11-29.md) for artifact hashes.
+## [1.0.0.10](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.10)
 
-## 1.0.0.13 — stable Android release (2026-11-29)
+- Episode menus show artwork and a synopsis. Playback handles provider links, subtitles, and media details more reliably.
+- The launcher and splash logos fit device icon shapes more cleanly.
 
-- On Android phone and TV Home, featured cards use the title logo when available with the title text as fallback, followed by media type/year, rating, runtime, and synopsis. Rating stars are gold on featured cards and poster captions. Orbit preloads missing metadata for up to two upcoming featured cards across the combined provider list, using a compact profile/provider-scoped memory cache and retaining the asynchronous details fallback.
-- Home poster captions on phone and TV place the media type at left, the year at center, and the rating at the right; rating stars are gold and visible provider attribution is removed. Year appears when the provider's Home feed item supplies it.
-- On phone and TV full title pages, use a matching title logo in the hero title slot for movies, series, and other title types, with the title text as fallback. Phone no longer repeats the logo below its metadata strip. Home caption separators use small, vertically centered teal dots.
-- On phone Home, remove the “My Lists” label, rename “Plan to Watch” to “Planned,” and center the six category items across the available row so Completed remains visible. TV keeps its label and layout.
-- Move the Home hero logo and its text-title fallback upward together on TV and phone. Hide provider and media-kind labels on movie title pages; show only an available series status. Remove provider attribution from Home View All headings and spoken card labels while retaining the existing type/year/rating captions.
-- Keep Home rail pagination silent while more titles load; retry messaging remains available after a failed request.
+## [1.0.0.06](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.06)
 
-Published under tag [`v1.0.0.13`](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.13). Android `:app:testDebugUnitTest` passed 223 tests with zero failures, errors, or skips. The exact local APK passed signer, package/version, and 16 KB native-library alignment verification and was installed on the phone and TV AVDs for a launch/Home smoke check. GitHub Actions rebuilt and verified the hosted release APKs; local and published APK hashes are recorded separately in the [release status report](../PROJECT_STATUS_REPORT_2026-11-29.md). Coordinated desktop changes are in the repository-root [changelog](../CHANGELOG.md).
+- Android TV improves remote focus and scrolling in Explore and Catalog, makes watchlists easier to navigate, and keeps portrait posters in their proper shape.
+- TV detail pages retry while providers load, and slow provider links no longer hold up other results.
 
-Earlier local build (2026-11-29; silent Home rail pagination): `:app:assembleRelease` succeeded at unchanged `1.0.0.13` / code `100000013`. APK SHA-256 was `20382D7351AC42E3C072B1B200BA5245E47310E3BBA4B129690BB69E231E5E52` (71,470,941 bytes). Replaced the app in place on the connected Huawei phone, Pixel phone AVD, and TV AVD; app data was preserved. No unit tests were run. No desktop changes, version bump, commit, tag, GitHub publication, or release.
+## [1.0.0.05](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.05)
 
-Previous local build (2026-11-29; title-page and View All attribution update): `:app:assembleRelease` succeeded at unchanged `1.0.0.13` / code `100000013`. APK SHA-256 was `A458AC120F8E88B94787EE10F7F14E7A95EA2CA762E8CCB6B289831165400312`. Replaced the app in place on the connected Huawei phone, Pixel phone AVD, and TV AVD; app data was preserved. No unit tests were run. No desktop changes, version bump, commit, tag, GitHub publication, or release.
+- Android TV adds Orbit resume items and a provider discovery row to the device launcher.
+- Android Explore puts the latest resume item first and adds status-based watchlists to Catalog.
 
-Previous local build (2026-11-28): `:app:assembleRelease` succeeded at the unchanged `1.0.0.13` / code `100000013`. APK SHA-256 is `876F10F7442DD49E71BFE8A0C8DB566B209F8B2C27A962CFB5C15DDAEFE6D7DD` (71,470,929 bytes), installed on the Pixel phone AVD and connected Huawei nova 9 SE; the TV AVD retains its prior local build because this change is phone-only. The phone AVD screenshot verifies all six list categories are centered, including Planned and Completed. The 216-test unit suite passed before the latest Home and title-page UI changes and was not rerun. No desktop changes, version bump, commit, tag, GitHub publication, or release.
+## [1.0.0.04](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.04)
 
-Earlier acceptance evidence (2026-11-28): `:app:testDebugUnitTest` passed 216 tests and `:app:assembleRelease` succeeded. APK SHA-256: `C55540E1A99FD2CF610B76285F8645A4BC17FA3C25B8C88E59CDAFD326A3473E` (71,454,554 bytes). Installed on the TV and Pixel phone AVDs at `1.0.0.13` / code `100000013`, with no version bump. Pixel AVD checks passed direct-MP4 preview display/cleanup, hidden-control double-tap rewind/advance, PiP seek/play/pause and exit, blocked-transfer cancellation cleanup, and the Jellyfin fixture playback UI. TV S1E10 recap was declined by leaving the skip unselected; playback continued naturally. TalkBack exposed Continue Watching sheet actions with matching labels. The TV file picker resolves only to Android's `DocumentsStub`; runtime live recovery still needs an appropriate provider stream. **These two checks remain unverified, non-blocking follow-ups; neither blocks release.** The connected USB phone was not tested or modified. See `ANDROID_FEATURE_GAP_REGISTER.md` for details. No desktop changes; desktop remains `1.0.0.12`. Jellyfin, casting, and Zoom remain deferred. No commit, tag, GitHub publication, or release was made.
+- Explore puts the latest resume item first. Catalog adds six status-based watchlists while keeping provider browsing available.
+- Provider details and episodes appear sooner while optional details continue loading.
 
-Final local Android build and device evidence (2026-11-27): `:app:assembleRelease` and `:app:testDebugUnitTest` succeeded; 187 unit tests passed with zero failures, errors, or skips. The unchanged `1.0.0.13` APK was installed on the TV emulator and the USB phone. Its SHA-256 is `7461B00A8A01FB777DB1BBE771CC3F47FC7DDA69221CCBC4BD2D3177B6A2BE3A`. A distinct phone provider check returned MobLand from StreamPlay and started a `Vidlink · video/mp4` stream in Orbit Player. PiP entry and dismissal were observed. The PiP action controls did not yield a confirmed play/pause or seek change in this pass. Scrubbing an HLS stream showed the target-time readout without a frame, matching the unsupported-source fallback; direct MP4 thumbnail preview remains unverified. Remaining runtime checks are listed in `ANDROID_FEATURE_GAP_REGISTER.md`. No desktop code changed; this candidate remains unpublished.
+## [1.0.0.03](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.03)
 
-Latest grouped local rebuild later on 2026-11-27 supersedes that APK: 190 unit tests passed, `:app:assembleRelease` succeeded, and SHA-256 is `8FFF7B70D1C0BD8D087D5C3D6CC0EF817CB926644A6C31220F77A3D1ACCC72E8`. The same `1.0.0.13` version was installed on the TV emulator, Pixel 6 phone AVD, and USB-connected JLN-LX1. Phone Home and title-page bottom fades now match TV's subtle 8%-edge fade; left-side text scrims are unchanged. The AVD has zero enabled providers, so provider-art appearance was not verified there. Profile-scope and saved source-preference helper tests passed, while runtime acceptance remains open. StreamplayForAuras v719 replacement is blocked pending a reachable HTTP(S) repository. No desktop code changed; this candidate remains unpublished.
+- Android TV Explore adds provider selection, searchable provider lists, resume progress, and discovery shelves. Downloads adds a remote-accessible action to open a local video.
 
-Added an app-native local `.cs3` update path to replace a previously installed plugin when its repository endpoint cannot serve the package. The flow requires the original registered repository and exact installed plugin identity, accepts only a matching plugin class/name at a higher manifest version, stages and validates the archive, and uses the same rollback-aware package transaction. Profile enablement is preserved; active plugin cleanup/reload follows the existing update lifecycle. Device acceptance was pending when this local-build entry was written; the change is included in the coordinated release.
+## [1.0.0.02](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.02)
 
-- Normalize typography across non-Home TV pages, including Downloads and Settings, with fluid page-title, heading, body, supporting, metadata, and action sizes. Home and phone sizing stay unchanged.
-- Add profile-scoped **Resume/Play** actions to movie and series title pages. Resume the saved episode, advance to the next playable episode at 90% completion, and offer **Start Over** from a long press without jumping to S1E1.
-- Keep the episode card caption on the current Play/Resume target. Watched, unwatched, and watched-through actions update the target while preserving a manually selected playable episode.
-- Match the TV episode preview columns in height, use square-corner artwork, and show available rating/runtime/air-date metadata between the episode title and synopsis with more spacious type and a gold rating star while keeping actions remote-accessible.
-- Show six Home posters across on TV with larger readable captions, simplify the Home header, and improve remote focus visibility for Home controls and list/category selectors.
-- Normalize TV navigation-rail sizing across destinations so items such as Downloads keep consistent sizing and remain readable.
-- Use Home's separate artwork and caption layout for TV Similar Titles. Use teal focus underlines on episode artwork and Similar Titles, red below cast captions and on actor-filmography artwork; keep the selected episode cue separate from D-pad focus.
-- Refine the TV Home hero carousel with aligned controls and 30-second auto-advance that pauses while focused or while the app window is unfocused; update the hero in place and wrap to the first item.
-- Improve TV hero and title-page artwork presentation. Size title-page artwork responsively, replace repeated movie/series title text with the provider logo when it loads successfully, retain the text fallback, and add space below the provider line to lower the logo-through-actions group.
-- Add breathing room below Home poster captions on phone and TV; phone Home captions were checked for inset and first-letter clipping.
-- Remove the duplicate movie runtime/“Feature presentation” line and the pre-play source-check prompt from title pages. Phone artwork transitions were checked; remaining layout, typography, and accessibility checks are tracked in the feature todo.
-- Keep TV Similar Titles on one line and use responsive text roles for title-page sections, subtitles, and cast. Phone typography remains a separate follow-up in the feature todo.
-- Close the TV title-page hero-to-supporting-section gap to 8dp when no body content intervenes; retain a 12dp gap after episode content.
-- Keep the TV hero image's left text scrim and replace the full-width dark bottom fade with a subtle narrow edge fade on Home and title pages. Phone fade review is tracked in the feature todo.
+- Library errors give clearer guidance, catalog requests can be retried, and subtitle searches show useful empty or error results.
 
-This file records Android-specific changes. Coordinated desktop changes are recorded in the repository-root changelog. Historical local-build notes below describe the state at the time each build was recorded; the latest published Android release is `1.0.0.14`.
+## [1.0.0.01](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.01)
 
-## 1.0.0.12 — 2026-11-23
+- Search separates **Titles** and **People** so results are easier to browse.
+- Orbit checks for published Android updates when it starts.
 
-### Stable release
+## [1.0.0.00](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.00)
 
-- Make Home shelf pagination scroll-driven: mounting a rail no longer triggers adjacent-poster prefetch or an automatic next-page request. Horizontal scrolling into the final seven adapter items requests the next page, including in RTL layouts.
-- Use provider background artwork on Home hero cards when the selected title's details supply it; load details only for the active hero and keep the poster visible underneath as a fallback.
-- No desktop code changes are included in this release.
-
-## 1.0.0.11 — 2026-11-23
-
-- Prefetch up to two adjacent posters on visible Home provider shelves, using the shared artwork cache and a bounded request queue.
-- Open a selected title's details immediately from a Home shelf's **View all** page by dismissing the expanded shelf first.
-
-## 1.0.0.10 — 2026-11-23
-
-- Add episode artwork and synopsis to the long-press sheet while retaining its title and actions. Separate the sheet sections with teal dividers and use nested scrolling to keep touch gestures distinct.
-- Add safe-area padding to the phone launcher icon and Android 12 splash mark to prevent logo cropping.
-- Preserve provider and add-on stream results without an arbitrary item-count limit. Handle malformed Stremio entries individually, map declared media types, and retain valid playback and subtitle request metadata.
-- Keep the existing profile subtitle controls and selection behavior while improving subtitle data handling at provider boundaries.
-- Replace misleading Appearance and language placeholders with accurate status. Wire the Settings download-folder, storage usage, and active-profile actions to their existing Android screens.
-- Keep automatic Android backup off by design and direct users to the encrypted `.orbitlib` archive.
-
-## 1.0.0.09 — TMDB API key controls
-
-- Added About settings to view the app-default public TMDB v3 key, enter a personal 32-character key after validating it against TMDB, and restore the app default. The personal key is stored locally and is not required for users who keep the default.
-
-## 1.0.0.08 — local phone acceptance passed; unpublished
-
-- Added profile-scoped subtitle defaults: automatic selection follows the device language, `None` disables automatic selection, and explicit language tags are supported. Profile-scoped appearance settings cover text size, color, background, and outline.
-- Added link-specific selection of embedded and provider-reported subtitles, local document loading for VTT/SRT/TTML/XML/SSA/ASS, and online search/resource loading through OpenSubtitles, Addic7ed, SubDL, and SubSource. The CC control toggles the selected track.
-- Added session-only subtitle timing adjustment in 250 ms steps, bounded to ±10 seconds. Source reloads preserve playback position and use the configured video/provider and subtitle-specific headers.
-- Detect and parse provider-reported SubRip content even when the link labels it `text/vtt`; operator-observed StreamPlay phone acceptance confirmed visible captions and the in-player CC On/Off control on one title/link. No screenshot or raw device log is retained. The historical acceptance record remains in workspace-only evidence and is not included in the source archive.
-- The 1.0.0.08 Release APK was assembled, signed with the established update-compatible certificate, aligned for 16 KB pages, and installed in place on the Huawei phone without clearing app data. Its local SHA-256 is `CCD195504974654BE3982B75240F8008887DBED7B2597F867B94EA67F09FC8E9`. This device check covers one StreamPlay title/link and is not a provider-wide playback campaign. The APK remains unpublished.
-- Android app sources compile, and 14 focused helper JUnit tests passed when invoked directly. Gradle `:app:testDebugUnitTest` remains blocked by an existing unrelated Kotlin test type mismatch. Published `.06` to `.08` updater/data migration acceptance remains open.
+- First public release of Auras Orbit for Android.
