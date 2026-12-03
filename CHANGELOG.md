@@ -1,6 +1,15 @@
 # Release history
 
-These notes cover published releases. Download the latest version from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases).
+These notes cover published releases and local builds. Published versions are available from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases). Version 1.0.0.16 below is a local build and has not been published.
+
+## [Unreleased]
+
+## 1.0.0.16 — Local build (2026-12-03)
+
+- Windows provider link lookup now honors each plugin's timeout setting within the supported 5-second to 8-minute range. A malformed or oversized link callback no longer stops later callbacks; oversized optional metadata is omitted while stream URLs, headers, playlist data, and DRM fields are preserved.
+- Android title and episode pages show provider links as callbacks arrive, apply provider-specific timeouts to link lookup and season downloads, and retain unconfirmed discoveries as unavailable if lookup ends early.
+- Android marks DRM-protected provider links unavailable with a clear explanation instead of treating them as ordinary streams.
+- Local release packaging can run offline without test tasks and compile the Windows JNI bridge with installed Visual Studio C++ Build Tools when the pinned compiler is absent.
 
 ## [1.0.0.15](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.15)
 

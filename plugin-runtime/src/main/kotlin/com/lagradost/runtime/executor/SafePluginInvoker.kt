@@ -33,10 +33,16 @@ object SafePluginInvoker {
     const val TIMEOUT_SEARCH_MS: Long = 25_000L
     const val TIMEOUT_LOAD_MS: Long = 90_000L
 
-    // Scraping uses callbacks that stream results incrementally — the timeout is a safety cap
-    // on the TOTAL call, not an indicator of failure. Links may have already been delivered.
-    const val TIMEOUT_SCRAPE_MS: Long = 60_000L
+    // Scraping streams results through callbacks. Keep the outer call aligned with the
+    // provider's loadLinksTimeoutMs hint so a desktop wrapper does not cut it short.
+    const val TIMEOUT_SCRAPE_MS: Long = 180_000L
+    const val MIN_TIMEOUT_SCRAPE_MS: Long = 5_000L
+    const val MAX_TIMEOUT_SCRAPE_MS: Long = 8 * 60_000L
     const val TIMEOUT_DEFAULT_MS: Long = 30_000L
+
+    /** Resolve a provider's loadLinks timeout using the supported 5s–8min bounds. */
+    fun resolveScrapeTimeoutMs(requestedMs: Long?): Long =
+        (requestedMs ?: TIMEOUT_SCRAPE_MS).coerceIn(MIN_TIMEOUT_SCRAPE_MS, MAX_TIMEOUT_SCRAPE_MS)
 
     /**
      * Executes a plugin operation with full typed diagnostic results.

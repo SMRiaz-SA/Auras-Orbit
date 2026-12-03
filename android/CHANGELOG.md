@@ -1,6 +1,13 @@
 # Android release history
 
-These notes cover published Android releases. Download Orbit from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases).
+These notes cover published Android releases and local builds. Published versions are available from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases). Version 1.0.0.16 below is a local build and has not been published.
+
+## [Unreleased]
+
+## 1.0.0.16 — Local build (2026-12-03)
+
+- Provider sources appear as link callbacks arrive on title and episode pages. Details and season downloads use the provider's bounded link-resolution timeout, and partial results remain visible but unavailable if resolution ends early.
+- DRM-protected provider links remain visible with a clear unavailable explanation; Orbit Android does not offer them as ordinary playable streams.
 
 ## [1.0.0.15](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.15)
 

@@ -24,7 +24,8 @@ import kotlinx.coroutines.launch
 class PlayerStreamScraper(
     private val scope: CoroutineScope,
     private val isEpisodeStillNext: (String) -> Boolean = { true },
-    private val preScrapeTimeoutMs: Long = SafePluginInvoker.TIMEOUT_SCRAPE_MS,
+    /** Optional timeout override kept as a seam for controlled pre-scrape callers. */
+    private val preScrapeTimeoutMs: Long? = null,
 ) {
     private val preScrapeLock = Any()
     private var preScrapeGeneration = 0L
@@ -123,7 +124,7 @@ class PlayerStreamScraper(
             val result = SafePluginInvoker.invoke(
                 tag = "PlayerStreamScraper:${provider.name}:PreScrape",
                 providerName = provider.name,
-                timeoutMs = preScrapeTimeoutMs,
+                timeoutMs = preScrapeTimeoutMs ?: SafePluginInvoker.resolveScrapeTimeoutMs(provider.loadLinksTimeoutMs),
                 penalizeOnTimeout = false,
             ) {
                 provider.loadLinks(
@@ -280,7 +281,7 @@ class PlayerStreamScraper(
         return SafePluginInvoker.invoke(
             tag = "PlayerStreamScraper:${provider.name}",
             providerName = provider.name,
-            timeoutMs = SafePluginInvoker.TIMEOUT_SCRAPE_MS,
+            timeoutMs = SafePluginInvoker.resolveScrapeTimeoutMs(provider.loadLinksTimeoutMs),
             penalizeOnTimeout = false,
         ) {
             AppLogger.i("Plugin:${provider.name}", "Scraping streams for episode: $targetEpisodeId (autoPlay=$autoPlay)")

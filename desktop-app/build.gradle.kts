@@ -242,6 +242,7 @@ val compileNativeBridge by tasks.registering(Exec::class) {
     inputs.file(rootProject.file(".github/scripts/fetch-native-toolchain.ps1"))
     inputs.dir("src/main/cpp")
     outputs.dir(layout.buildDirectory.dir("native/jni"))
+    outputs.dir(layout.buildDirectory.dir("native/obj"))
     commandLine("pwsh", "-NoProfile", "-File", rootProject.file("compile_jni.ps1").absolutePath)
 }
 

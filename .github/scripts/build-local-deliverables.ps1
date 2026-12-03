@@ -1,19 +1,25 @@
 param(
     [switch] $ForceArchives,
     [switch] $SourceArchiveOnly,
-    [switch] $SkipPublishedReleaseCheck
+    [switch] $SkipPublishedReleaseCheck,
+    [switch] $SkipTests,
+    [switch] $Offline
 )
 
 $ErrorActionPreference = 'Stop'
 
 # Local delivery plan:
 # 1. Snapshot the complete tracked and non-ignored working-tree source.
-# 2. Run formatting, compilation, JVM/native tests, and build the release portable distribution.
+# 2. Run formatting and main-source compilation, run tests unless -SkipTests is set, and build the release portable distribution.
 # 3. Compile and verify the versioned Windows installer.
 # 4. Build the Android APK, create versioned archives, then verify all deliverables.
 # 5. Print exact paths, sizes, and SHA-256 hashes without publishing a release.
 # -SourceArchiveOnly skips release checks, signing setup, builds, and tests; -ForceArchives is required to replace an existing ZIP.
 # -SkipPublishedReleaseCheck skips only the GitHub release comparison; local version checks still run.
+# -SkipTests omits test tasks and test-source compilation while retaining formatting, main compilation, and packaging.
+# -Offline uses installed Gradle distributions and cached dependencies only. It requires local JDK 21, JDK 17, Android SDK,
+# the existing Android release signer, pinned MPV files, a local w64devkit or Visual Studio C++ toolchain, Inno Setup 6, and Git. Use -SkipPublishedReleaseCheck
+# with -Offline to keep the release-version gate local. The source ZIP inventory uses Git metadata but makes no network calls.
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 
@@ -23,6 +29,62 @@ $versionLine = Get-Content -LiteralPath (Join-Path $repoRoot 'android/gradle.pro
 if ($null -eq $versionLine) { throw 'ORBIT_RELEASE_VERSION_NAME was not found in android/gradle.properties.' }
 $version = ($versionLine -split '=', 2)[1].Trim()
 if ($version -notmatch '^\d+(?:\.\d+){2,3}$') { throw "Invalid ORBIT_RELEASE_VERSION_NAME: $version" }
+
+function Get-InstalledGradle([string] $ProjectDirectory) {
+    $wrapperPropertiesPath = Join-Path $ProjectDirectory 'gradle/wrapper/gradle-wrapper.properties'
+    if (-not (Test-Path -LiteralPath $wrapperPropertiesPath -PathType Leaf)) {
+        throw "Gradle wrapper properties were not found: $wrapperPropertiesPath"
+    }
+    $distributionUrlLine = Get-Content -LiteralPath $wrapperPropertiesPath |
+        Where-Object { $_ -match '^distributionUrl=' } |
+        Select-Object -First 1
+    if ($null -eq $distributionUrlLine -or $distributionUrlLine -notmatch 'gradle-([0-9]+(?:\.[0-9]+){1,2})-bin\.zip') {
+        throw "Could not read the pinned Gradle distribution version from $wrapperPropertiesPath."
+    }
+    $gradleVersion = $Matches[1]
+    $gradleUserHome = if (-not [string]::IsNullOrWhiteSpace($env:GRADLE_USER_HOME)) {
+        $env:GRADLE_USER_HOME
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        Join-Path $env:USERPROFILE '.gradle'
+    } else {
+        throw 'GRADLE_USER_HOME or USERPROFILE is required to locate the installed Gradle distribution.'
+    }
+    $distributionCache = Join-Path $gradleUserHome "wrapper/dists/gradle-$gradleVersion-bin"
+    $gradleExecutable = Get-ChildItem -LiteralPath $distributionCache -Filter 'gradle.bat' -File -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match "\\gradle-$([regex]::Escape($gradleVersion))\\bin\\gradle\.bat$" } |
+        Select-Object -First 1
+    if ($null -eq $gradleExecutable) {
+        throw "Offline mode requires the installed Gradle $gradleVersion distribution under '$distributionCache'; no wrapper download was attempted."
+    }
+    return $gradleExecutable.FullName
+}
+
+function Get-LocalMsvcVcVars64 {
+    $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { return $null }
+    $installationPath = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace([string] $installationPath)) { return $null }
+    $vcVars = Join-Path ([string] $installationPath) 'VC/Auxiliary/Build/vcvars64.bat'
+    if (Test-Path -LiteralPath $vcVars -PathType Leaf) { return $vcVars }
+    return $null
+}
+
+if ($Offline -and -not $SourceArchiveOnly) {
+    if (-not $SkipPublishedReleaseCheck) {
+        throw 'Offline mode also requires -SkipPublishedReleaseCheck because the published-release comparison calls GitHub.'
+    }
+    $desktopGradle = Get-InstalledGradle -ProjectDirectory $repoRoot
+    $androidGradle = Get-InstalledGradle -ProjectDirectory (Join-Path $repoRoot 'android')
+    $nativeCompiler = Join-Path $repoRoot 'build/native-toolchain/w64devkit/bin/g++.exe'
+    $offlineNativeCompilerMode = if (Test-Path -LiteralPath $nativeCompiler -PathType Leaf) {
+        'mingw'
+    } elseif (Get-LocalMsvcVcVars64) {
+        'msvc'
+    } else {
+        throw "Offline mode requires local w64devkit g++ or Visual Studio C++ build tools; no toolchain download was attempted."
+    }
+}
+
 if (-not $SourceArchiveOnly) {
     & (Join-Path $PSScriptRoot 'verify-android-release-version.ps1') `
         -ExpectedVersion $version `
@@ -400,17 +462,23 @@ $mpvProvenance = Join-Path $repoRoot 'desktop-app/appResources/legal/MPV-PROVENA
 $mpvReady = (Test-Path -LiteralPath $mpvDll -PathType Leaf) -and
     (Test-Path -LiteralPath $mpvLicense -PathType Leaf) -and
     (Test-Path -LiteralPath $mpvProvenance -PathType Leaf)
-if (-not $mpvReady -or (Get-FileHash -LiteralPath $mpvDll -Algorithm SHA256).Hash -ne $mpvHashExpected) {
+$mpvHashMatches = $mpvReady -and (Get-FileHash -LiteralPath $mpvDll -Algorithm SHA256).Hash -eq $mpvHashExpected
+if (-not $mpvReady -or -not $mpvHashMatches) {
+    if ($Offline) {
+        throw 'Offline mode requires the existing pinned MPV DLL, license, and provenance files; no MPV/GitHub download was attempted.'
+    }
     & (Join-Path $PSScriptRoot 'fetch-mpv.ps1')
     if ($LASTEXITCODE -ne 0) { throw 'Pinned MPV runtime retrieval/verification failed.' }
 }
 
 Push-Location $repoRoot
 try {
-    $testDataDirectory = Join-Path $repoRoot 'build/local-deliverable-test-data'
-    $testDataDirectoryForGradle = $testDataDirectory.Replace('\', '/')
-    $testDataInitScript = Join-Path $repoRoot 'build/local-deliverables-test-data.init.gradle'
-    @"
+    $desktopGradleArguments = [System.Collections.Generic.List[string]]::new()
+    if (-not $SkipTests) {
+        $testDataDirectory = Join-Path $repoRoot 'build/local-deliverable-test-data'
+        $testDataDirectoryForGradle = $testDataDirectory.Replace('\', '/')
+        $testDataInitScript = Join-Path $repoRoot 'build/local-deliverables-test-data.init.gradle'
+        @"
 allprojects {
     tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
         systemProperty 'auras.data.dir', '$testDataDirectoryForGradle'
@@ -418,9 +486,37 @@ allprojects {
 }
 "@ | Set-Content -LiteralPath $testDataInitScript -Encoding utf8
 
-    # Keep persistence and plugin-worker tests away from the developer's real app data.
-    & (Join-Path $repoRoot 'gradlew.bat') '--init-script' $testDataInitScript 'spotlessCheck' ':desktop-app:compileKotlin' ':desktop-app:compileTestKotlin' 'test' ':library:jvmTest' ':desktop-app:nativeTest' ':desktop-app:createDistributable' "-PAPP_VERSION=$version" '-PorbitDistribution=release' '--rerun-tasks' '--no-daemon'
-    if ($LASTEXITCODE -ne 0) { throw "Gradle build/test failed with exit code $LASTEXITCODE." }
+        # Keep persistence and plugin-worker tests away from the developer's real app data.
+        $desktopGradleArguments.Add('--init-script')
+        $desktopGradleArguments.Add($testDataInitScript)
+    }
+    $desktopGradleArguments.Add('spotlessCheck')
+    $desktopGradleArguments.Add(':desktop-app:compileKotlin')
+    if (-not $SkipTests) {
+        $desktopGradleArguments.Add(':desktop-app:compileTestKotlin')
+        $desktopGradleArguments.Add('test')
+        $desktopGradleArguments.Add(':library:jvmTest')
+        $desktopGradleArguments.Add(':desktop-app:nativeTest')
+    }
+    $desktopGradleArguments.Add(':desktop-app:createDistributable')
+    $desktopGradleArguments.Add("-PAPP_VERSION=$version")
+    $desktopGradleArguments.Add('-PorbitDistribution=release')
+    $desktopGradleArguments.Add('--rerun-tasks')
+    $desktopGradleArguments.Add('--no-daemon')
+    if ($Offline) { $desktopGradleArguments.Add('--offline') }
+    $desktopGradleExecutable = if ($Offline) { $desktopGradle } else { Join-Path $repoRoot 'gradlew.bat' }
+    $previousOfflineNativeBuild = $env:AURAS_OFFLINE_BUILD
+    if ($Offline) { $env:AURAS_OFFLINE_BUILD = '1' }
+    try {
+        & $desktopGradleExecutable @desktopGradleArguments
+    } finally {
+        if ($null -eq $previousOfflineNativeBuild) {
+            Remove-Item Env:AURAS_OFFLINE_BUILD -ErrorAction SilentlyContinue
+        } else {
+            $env:AURAS_OFFLINE_BUILD = $previousOfflineNativeBuild
+        }
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Desktop Gradle release build failed with exit code $LASTEXITCODE." }
 } finally {
     Pop-Location
 }
@@ -438,7 +534,20 @@ try {
     }
     Push-Location $androidProject
     try {
-        & .\gradlew.bat ':app:assembleRelease' "-PORBIT_RELEASE_VERSION_NAME=$version" '--rerun-tasks' '--no-build-cache' '--no-daemon' '--no-configuration-cache' '--console=plain' '--stacktrace' '--max-workers=2'
+        $androidGradleArguments = @(
+            ':app:assembleRelease',
+            "-PORBIT_RELEASE_VERSION_NAME=$version",
+            '--rerun-tasks',
+            '--no-build-cache',
+            '--no-daemon',
+            '--no-configuration-cache',
+            '--console=plain',
+            '--stacktrace',
+            '--max-workers=2'
+        )
+        if ($Offline) { $androidGradleArguments += '--offline' }
+        $androidGradleExecutable = if ($Offline) { $androidGradle } else { '.\gradlew.bat' }
+        & $androidGradleExecutable @androidGradleArguments
         if ($LASTEXITCODE -ne 0) { throw "Orbit Android APK build failed with exit code $LASTEXITCODE." }
     } finally {
         Pop-Location
@@ -484,6 +593,9 @@ try {
 
 $isccCandidates = [System.Collections.Generic.List[string]]::new()
 $isccCandidates.Add((Join-Path $repoRoot 'build/tools/innosetup/install/ISCC.exe'))
+if ($env:LOCALAPPDATA) {
+    $isccCandidates.Add((Join-Path $env:LOCALAPPDATA 'Programs/Inno Setup 6/ISCC.exe'))
+}
 if (${env:ProgramFiles(x86)}) {
     $isccCandidates.Add((Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'))
 }

@@ -184,7 +184,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     public ProviderBatch<ProviderLinkResult> loadLinks(
             MediaProvider provider, String providerItemId, boolean isCasting, long timeoutMs,
             ProviderBatch.Listener<ProviderLinkResult> listener) {
-        return loadLinks(provider, providerItemId, isCasting, timeoutMs, listener, false, false);
+        return loadLinks(provider, providerItemId, isCasting, timeoutMs, listener, false);
     }
 
     /** Resolves a provider trailer on a bounded worker; callers should invoke only after a tap. */
@@ -221,7 +221,19 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     public ProviderBatch<ProviderLinkResult> loadLinksProgressively(
             MediaProvider provider, String providerItemId, boolean isCasting, long timeoutMs,
             ProviderBatch.Listener<ProviderLinkResult> listener) {
-        return loadLinks(provider, providerItemId, isCasting, timeoutMs, listener, false, true);
+        return loadLinks(provider, providerItemId, isCasting, timeoutMs, listener, true);
+    }
+
+    /** Resolves the exact provider payload carried by a title, publishing callback snapshots. */
+    public ProviderBatch<ProviderLinkResult> loadLinksProgressively(
+            MediaProvider provider, MediaItem item, boolean isCasting, long timeoutMs,
+            ProviderBatch.Listener<ProviderLinkResult> listener) {
+        if (item == null) throw new IllegalArgumentException("media item is required");
+        if (item.providerData == null || item.providerData.trim().isEmpty()) {
+            throw new UnsupportedOperationException(
+                    "This item has no provider link-resolution payload");
+        }
+        return loadLinks(provider, item.providerData, isCasting, timeoutMs, listener, true);
     }
 
     /** Provider override bounded to CloudStream's five-second to eight-minute range. */
@@ -235,15 +247,15 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
 
     private ProviderBatch<ProviderLinkResult> loadLinks(
             MediaProvider provider, String providerItemId, boolean isCasting, long timeoutMs,
-            ProviderBatch.Listener<ProviderLinkResult> listener, boolean preserveOpaquePayload,
-            boolean progressive) {
+            ProviderBatch.Listener<ProviderLinkResult> listener, boolean progressive) {
         if (provider == null || provider.descriptor() == null) {
             throw new IllegalArgumentException("provider and descriptor are required");
         }
         if (providerItemId == null || providerItemId.trim().isEmpty()) {
             throw new IllegalArgumentException("provider item id is required");
         }
-        final String selectedItemId = preserveOpaquePayload ? providerItemId : providerItemId.trim();
+        // Provider data is opaque. Validate that it contains content without rewriting it.
+        final String selectedItemId = providerItemId;
         ensureOpen();
         final List<MediaProvider> providerOrder = copyProviderOrder(
                 Collections.singletonList(provider));
@@ -294,8 +306,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
             throw new UnsupportedOperationException(
                     "This item has no provider link-resolution payload");
         }
-        return loadLinks(provider, item.providerData, isCasting, timeoutMs, listener,
-                item.kind == MediaKind.LIVE, false);
+        return loadLinks(provider, item.providerData, isCasting, timeoutMs, listener, false);
     }
 
     /** Cancels every in-flight batch before a profile reconciliation changes the active source set. */

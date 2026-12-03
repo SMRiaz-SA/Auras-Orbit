@@ -221,8 +221,6 @@ public final class OrbitShellActivity extends Activity implements
     private static final int MAX_PROVIDER_ARTWORK_REDIRECTS = 4;
     private static final int MAX_PROVIDER_SEASON_LINK_OPERATIONS = 3;
     private static final int PROVIDER_SOURCE_PAGE_SIZE = 40;
-    /** CloudStream's default provider/extractor timeout. */
-    private static final long PROVIDER_LINK_RESOLUTION_TIMEOUT_MS = 120_000L;
     private static final int PROVIDER_RAIL_PAGE_SIZE = 40;
     private static final int TV_HOME_POSTERS_VISIBLE_COUNT = 6;
     private static final int TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP = 8;
@@ -646,6 +644,8 @@ public final class OrbitShellActivity extends Activity implements
     private PendingVideoAction activeVideoActionLaunch;
     private PendingVideoAction externalVideoActionResult;
     private boolean providerDetailsLinksLoading;
+    /** Progressive link discoveries remain visible but unavailable after lookup ends early. */
+    private boolean providerDetailsLinkDiscoveriesVisible;
     private boolean providerMovieDownloadPending;
     private boolean providerDetailsHandoffPending;
     private List<ProviderPlaybackCandidate> providerDownloadCandidates = Collections.emptyList();
@@ -7436,6 +7436,7 @@ public final class OrbitShellActivity extends Activity implements
                 : "Choose Play to check this direct stream. Detailed metadata is not declared for this title."
                 : providerTitleDetailsUnavailableMessage(item.kind);
         providerPlayableCandidates = Collections.emptyList();
+        providerDetailsLinkDiscoveriesVisible = false;
         providerActionContext = null;
         providerDownloadCandidates = Collections.emptyList();
         final int detailsGeneration = ++providerDetailsGeneration;
@@ -7763,6 +7764,7 @@ public final class OrbitShellActivity extends Activity implements
         providerDetailsLinksLoaded = false;
         providerDetailsLinksLoading = false;
         providerPlayableCandidates = Collections.emptyList();
+        providerDetailsLinkDiscoveriesVisible = false;
         providerActionContext = null;
         providerDownloadCandidates = Collections.emptyList();
         providerEpisodeDownloadPendingId = null;
@@ -7891,6 +7893,7 @@ public final class OrbitShellActivity extends Activity implements
         providerSeasonDownloadNeedsRefresh = false;
         cancelProviderSeasonDownload(false);
         providerPlayableCandidates = Collections.emptyList();
+        providerDetailsLinkDiscoveriesVisible = false;
         providerActionContext = null;
         providerDownloadCandidates = Collections.emptyList();
         if (providerMetadataUiRefreshDeferred) {
@@ -7957,6 +7960,7 @@ public final class OrbitShellActivity extends Activity implements
             providerDetailsLinksLoaded = false;
             providerDetailsLinksLoading = false;
             providerPlayableCandidates = Collections.emptyList();
+            providerDetailsLinkDiscoveriesVisible = false;
             providerDownloadCandidates = Collections.emptyList();
             providerActionContext = null;
             providerDetailsStatus = "This extension has changed or is unavailable. Open a current listing to continue.";
@@ -8061,6 +8065,7 @@ public final class OrbitShellActivity extends Activity implements
                 ? "Checking provider links. No source will open until you choose it."
                 : "Checking direct video download candidates.";
         providerPlayableCandidates = Collections.emptyList();
+        providerDetailsLinkDiscoveriesVisible = false;
         providerActionContext = null;
         providerDownloadCandidates = Collections.emptyList();
         final int uiGeneration = providerUiGeneration;
@@ -8072,20 +8077,21 @@ public final class OrbitShellActivity extends Activity implements
                 ? "provider_details_download" : "provider_details_play";
         renderProviderResultsPreservingViewport();
         ProviderBatch<com.auras.orbit.providers.ProviderLinkResult> batch =
-                providerOperationCoordinator.loadLinks(provider, item, false,
-                        PROVIDER_LINK_RESOLUTION_TIMEOUT_MS,
+                providerOperationCoordinator.loadLinksProgressively(provider, item, false,
+                        ProviderOperationCoordinator.boundedLinkResolutionTimeoutMs(provider),
                         outcomes -> providerUiHandler.post(() -> {
                             if (!isCurrentProviderDetails(detailsGeneration, uiGeneration,
                                     provider, profileId, returnRoute)
                                     || providerDetailsItem != item
                                     || providerLinksRequestGeneration != linksRequestGeneration) return;
-                            providerLinksBatch = null;
-                            providerDetailsLinksLoading = false;
                             if (!isProviderAvailableForProfile(profileId, provider)) {
+                                providerLinksBatch = null;
+                                providerDetailsLinksLoading = false;
                                 boolean wasDownloadPending = providerMovieDownloadPending;
                                 providerDetailsLinksLoaded = false;
                                 providerMovieDownloadPending = false;
                                 providerPlayableCandidates = Collections.emptyList();
+                                providerDetailsLinkDiscoveriesVisible = false;
                                 providerActionContext = null;
                                 providerDownloadCandidates = Collections.emptyList();
                                 providerDetailsStatus = "This provider is no longer available for the active profile.";
@@ -8096,12 +8102,27 @@ public final class OrbitShellActivity extends Activity implements
                             }
                             ProviderOutcome<com.auras.orbit.providers.ProviderLinkResult> outcome =
                                     outcomes == null || outcomes.isEmpty() ? null : outcomes.get(0);
+                            if (outcome != null && outcome.status == ProviderOutcome.Status.LOADING) {
+                                if (outcome.value != null && !outcome.value.links.isEmpty()) {
+                                    showProviderLinkDiscoveriesUnavailable(provider, outcome.value,
+                                            "Link resolution is still running; this result cannot be opened yet.");
+                                    renderProviderResultsPreservingViewport();
+                                }
+                                return;
+                            }
+                            providerLinksBatch = null;
+                            providerDetailsLinksLoading = false;
                             if (outcome == null || outcome.status != ProviderOutcome.Status.SUCCESS
                                     || outcome.value == null) {
                                 providerDetailsStatus = providerLinkFailureStatus(provider,
                                         outcome != null && outcome.status == ProviderOutcome.Status.TIMEOUT,
                                         false);
                                 providerDetailsLinksLoaded = false;
+                                if (outcome != null && outcome.value != null
+                                        && !outcome.value.links.isEmpty()) {
+                                    showProviderLinkDiscoveriesUnavailable(provider, outcome.value,
+                                            "Link resolution ended before this result was confirmed.");
+                                }
                             } else {
                                 providerDetailsLinksLoaded = true;
                                 showProviderPlayableLinks(provider, item, outcome.value);
@@ -8234,6 +8255,7 @@ public final class OrbitShellActivity extends Activity implements
             providerDetailsLinksLoaded = false;
             providerDetailsLinksLoading = false;
             providerPlayableCandidates = Collections.emptyList();
+            providerDetailsLinkDiscoveriesVisible = false;
             providerActionContext = null;
             providerDownloadCandidates = Collections.emptyList();
             providerEpisodeFocusSourceOnResult = !requestDownload && playbackAvailable
@@ -8362,6 +8384,7 @@ public final class OrbitShellActivity extends Activity implements
             providerDetailsLinksLoading = false;
             providerDetailsLinksLoaded = false;
             providerPlayableCandidates = Collections.emptyList();
+            providerDetailsLinkDiscoveriesVisible = false;
             providerActionContext = null;
             providerDownloadCandidates = Collections.emptyList();
             providerEpisodeFocusSourceOnResult = false;
@@ -8666,6 +8689,7 @@ public final class OrbitShellActivity extends Activity implements
             providerDetailsLinksLoading = false;
             providerDetailsLinksLoaded = false;
             providerPlayableCandidates = Collections.emptyList();
+            providerDetailsLinkDiscoveriesVisible = false;
             providerActionContext = null;
             providerDownloadCandidates = Collections.emptyList();
             providerDetailsStatus = "Opening Orbit Player…";
@@ -8811,6 +8835,7 @@ public final class OrbitShellActivity extends Activity implements
             providerDetailsLinksLoaded = true;
             providerDetailsLinksLoading = false;
             providerPlayableCandidates = Collections.emptyList();
+            providerDetailsLinkDiscoveriesVisible = false;
             providerActionContext = null;
             providerDownloadCandidates = Collections.emptyList();
             providerDetailsStatus = "Link data is unavailable for this episode.";
@@ -8826,6 +8851,7 @@ public final class OrbitShellActivity extends Activity implements
         providerDetailsLinksLoading = true;
         providerDetailsLinksLoaded = false;
         providerPlayableCandidates = Collections.emptyList();
+        providerDetailsLinkDiscoveriesVisible = false;
         providerActionContext = null;
         providerDownloadCandidates = Collections.emptyList();
         providerDetailsStatus = forceRefresh
@@ -8842,8 +8868,9 @@ public final class OrbitShellActivity extends Activity implements
         final int linksRequestGeneration = ++providerLinksRequestGeneration;
         ProviderBatch<com.auras.orbit.providers.ProviderLinkResult> batch;
         try {
-            batch = providerOperationCoordinator.loadLinks(provider, episode.providerData, false,
-                    PROVIDER_LINK_RESOLUTION_TIMEOUT_MS,
+            batch = providerOperationCoordinator.loadLinksProgressively(provider,
+                    episode.providerData, false,
+                    ProviderOperationCoordinator.boundedLinkResolutionTimeoutMs(provider),
                     outcomes -> providerUiHandler.post(() -> {
                     if (!isCurrentProviderDetails(detailsGeneration, uiGeneration,
                             provider, profileId, route) || providerDetailsItem != parent
@@ -8851,12 +8878,12 @@ public final class OrbitShellActivity extends Activity implements
                             || providerLinksRequestGeneration != linksRequestGeneration) return;
                     ProviderOutcome<com.auras.orbit.providers.ProviderLinkResult> outcome =
                             outcomes == null || outcomes.isEmpty() ? null : outcomes.get(0);
-                    if (outcome != null && outcome.status == ProviderOutcome.Status.LOADING) return;
-                    providerLinksBatch = null;
-                    providerDetailsLinksLoading = false;
                     if (!isProviderAvailableForProfile(profileId, provider)) {
+                        providerLinksBatch = null;
+                        providerDetailsLinksLoading = false;
                         providerDetailsStatus = "This provider is no longer available for the active profile.";
                         providerDetailsLinksLoaded = false;
+                        providerDetailsLinkDiscoveriesVisible = false;
                         providerEpisodeDownloadPendingId = null;
                         providerPlayableCandidates = Collections.emptyList();
                         providerActionContext = null;
@@ -8866,15 +8893,27 @@ public final class OrbitShellActivity extends Activity implements
                         renderProviderResultsPreservingViewport();
                         return;
                     }
+                    if (outcome != null && outcome.status == ProviderOutcome.Status.LOADING) {
+                        if (outcome.value != null && !outcome.value.links.isEmpty()) {
+                            showProviderLinkDiscoveriesUnavailable(provider, outcome.value,
+                                    "Link resolution is still running; this result cannot be opened yet.");
+                            renderProviderResultsPreservingViewport();
+                        }
+                        return;
+                    }
+                    providerLinksBatch = null;
+                    providerDetailsLinksLoading = false;
                     if (outcome == null || outcome.status != ProviderOutcome.Status.SUCCESS
                             || outcome.value == null) {
                         providerDetailsStatus = providerLinkFailureStatus(provider,
                                 outcome != null && outcome.status == ProviderOutcome.Status.TIMEOUT,
                                 true);
                         providerDetailsLinksLoaded = false;
-                        providerPlayableCandidates = Collections.emptyList();
-                        providerActionContext = null;
-                        providerDownloadCandidates = Collections.emptyList();
+                        if (outcome != null && outcome.value != null
+                                && !outcome.value.links.isEmpty()) {
+                            showProviderLinkDiscoveriesUnavailable(provider, outcome.value,
+                                    "Link resolution ended before this result was confirmed.");
+                        }
                     } else {
                         providerDetailsLinksLoaded = true;
                         showProviderEpisodePlayableLinks(provider, outcome.value);
@@ -8906,8 +8945,42 @@ public final class OrbitShellActivity extends Activity implements
         providerLinksBatch = batch;
     }
 
+    private void showProviderLinkDiscoveriesUnavailable(MediaProvider provider,
+            com.auras.orbit.providers.ProviderLinkResult result, String incompleteReason) {
+        if (result == null) return;
+        boolean alreadyVisible = providerDetailsLinkDiscoveriesVisible;
+        ArrayList<ProviderPlaybackCandidate> discoveries = new ArrayList<>();
+        for (Integer orderedIndex : orderedProviderSourceIndexes(provider, result)) {
+            if (orderedIndex == null || orderedIndex < 0 || orderedIndex >= result.links.size()) continue;
+            ProviderLinkCandidate candidate = result.links.get(orderedIndex);
+            if (candidate == null) continue;
+            String type = candidate.type == null ? ""
+                    : candidate.type.trim().toUpperCase(Locale.ROOT);
+            String reason = candidate.unavailableReason;
+            if (TextUtils.isEmpty(reason)) {
+                if ("TORRENT".equals(type) || "MAGNET".equals(type)) {
+                    reason = "This torrent result is unavailable from the provider source list.";
+                } else if ("EXTERNAL".equals(type) || "UNSUPPORTED".equals(type)) {
+                    reason = "This provider result is shown, but its stream type cannot be opened in Orbit Player.";
+                } else if (parseProviderHttpUri(candidate.uri) == null) {
+                    reason = "Orbit Player can only open valid direct HTTP(S) stream addresses.";
+                } else {
+                    reason = incompleteReason;
+                }
+            }
+            discoveries.add(unavailableProviderCandidate(provider, candidate, reason));
+        }
+        providerDetailsLinkDiscoveriesVisible = !discoveries.isEmpty();
+        providerDetailsLinksLoaded = false;
+        providerActionContext = null;
+        providerDownloadCandidates = Collections.emptyList();
+        if (!alreadyVisible) providerPlayablePage = 0;
+        providerPlayableCandidates = Collections.unmodifiableList(discoveries);
+    }
+
     private void showProviderEpisodePlayableLinks(MediaProvider provider,
             com.auras.orbit.providers.ProviderLinkResult result) {
+        providerDetailsLinkDiscoveriesVisible = false;
         providerActionContext = result.cs3Actions;
         if (providerActionContext != null) fcastManager.init(this, false);
         ArrayList<ProviderPlaybackCandidate> playable = new ArrayList<>();
@@ -8973,6 +9046,7 @@ public final class OrbitShellActivity extends Activity implements
     private void showProviderPlayableLinks(MediaProvider provider,
             com.auras.orbit.providers.MediaItem item,
             com.auras.orbit.providers.ProviderLinkResult result) {
+        providerDetailsLinkDiscoveriesVisible = false;
         providerActionContext = item.kind == MediaKind.LIVE ? null : result.cs3Actions;
         if (providerActionContext != null) fcastManager.init(this, false);
         ArrayList<ProviderPlaybackCandidate> playable = new ArrayList<>();
@@ -9071,12 +9145,14 @@ public final class OrbitShellActivity extends Activity implements
         if (isStremioProvider(provider)) {
             String item = episode ? "episode" : "title";
             return timedOut
-                    ? "The Stremio add-on took too long to return " + item + " streams. When results arrive, Orbit lists entries it cannot open as unavailable."
-                    : "Stremio " + item + " stream lookup failed. When results arrive, Orbit lists entries it cannot open as unavailable.";
+                    ? "The Stremio add-on took too long to return " + item + " streams. Any discoveries remain unavailable."
+                    : "Stremio " + item + " stream lookup failed. Any discoveries remain unavailable.";
         }
         return timedOut
-                ? episode ? "The provider took too long to find episode links." : "The provider took too long to find links."
-                : episode ? "Orbit could not load links for this episode." : "Orbit could not load links from this provider.";
+                ? episode ? "The provider took too long to find episode links. Any discoveries remain unavailable."
+                : "The provider took too long to find links. Any discoveries remain unavailable."
+                : episode ? "Orbit could not load links for this episode. Any discoveries remain unavailable."
+                : "Orbit could not load links from this provider. Any discoveries remain unavailable.";
     }
 
     private void refreshProviderDisplaySnapshot() {
@@ -9705,10 +9781,17 @@ public final class OrbitShellActivity extends Activity implements
             status.setTag("provider_details_status");
             operations.addView(status, fullWidth());
         }
-        if (providerDetailsLinksLoaded && !providerPlayableCandidates.isEmpty()
-                && providerDetailsProvider.descriptor().playback) {
+        if ((providerDetailsLinksLoaded || providerDetailsLinksLoading
+                || providerDetailsLinkDiscoveriesVisible)
+                && !providerPlayableCandidates.isEmpty()
+                && (providerDetailsProvider.descriptor().playback
+                || providerDetailsLinkDiscoveriesVisible)) {
             if (operations.getChildCount() > 0) addSpace(operations, television ? 12 : 10);
-            String sourceDescription = item.kind == MediaKind.SERIES
+            String sourceDescription = providerDetailsLinksLoading
+                    ? "Discovered provider results remain unavailable while link lookup continues."
+                    : providerDetailsLinkDiscoveriesVisible && !providerDetailsLinksLoaded
+                    ? "Link lookup ended before these discoveries were confirmed. They remain unavailable."
+                    : item.kind == MediaKind.SERIES
                     ? "Choose a direct stream for this episode."
                     : item.kind == MediaKind.LIVE
                     ? "Choose a direct stream for live playback."
@@ -10905,6 +10988,7 @@ public final class OrbitShellActivity extends Activity implements
             providerDetailsLinksLoaded = false;
             providerDetailsLinksLoading = false;
             providerPlayableCandidates = Collections.emptyList();
+            providerDetailsLinkDiscoveriesVisible = false;
             providerActionContext = null;
             providerDownloadCandidates = Collections.emptyList();
             providerEpisodeDownloadPendingId = null;
@@ -12762,6 +12846,7 @@ public final class OrbitShellActivity extends Activity implements
         providerDetailsLinksLoaded = false;
         providerDetailsLinksLoading = false;
         providerPlayableCandidates = Collections.emptyList();
+        providerDetailsLinkDiscoveriesVisible = false;
         providerPlayablePage = 0;
         providerActionContext = null;
         providerDownloadCandidates = Collections.emptyList();
@@ -14205,7 +14290,9 @@ public final class OrbitShellActivity extends Activity implements
                         new AtomicReference<>();
                 ProviderBatch<com.auras.orbit.providers.ProviderLinkResult> batch =
                         providerOperationCoordinator.loadLinks(run.provider, episode.providerData,
-                                false, 30000L, outcomes -> providerUiHandler.post(() ->
+                                false, ProviderOperationCoordinator
+                                        .boundedLinkResolutionTimeoutMs(run.provider),
+                                outcomes -> providerUiHandler.post(() ->
                                         onProviderSeasonEpisodeLinks(run, episode, holder.get(), outcomes)));
                 holder.set(batch);
                 run.batches.add(batch);
@@ -26067,6 +26154,7 @@ public final class OrbitShellActivity extends Activity implements
         providerDetailsLinksLoaded = false;
         providerDetailsLinksLoading = false;
         providerPlayableCandidates = Collections.emptyList();
+        providerDetailsLinkDiscoveriesVisible = false;
         providerActionContext = null;
         providerDownloadCandidates = Collections.emptyList();
         providerEpisodeFocusSourceOnResult = true;

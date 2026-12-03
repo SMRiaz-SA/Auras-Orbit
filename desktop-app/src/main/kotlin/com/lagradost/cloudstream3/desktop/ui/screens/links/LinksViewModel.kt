@@ -111,7 +111,7 @@ class LinksViewModel : BaseMviViewModel<LinksUiState, LinksUiEvent, LinksUiEffec
             val result = SafePluginInvoker.invoke(
                 tag = "LinksViewModel:${provider.name}",
                 providerName = provider.name,
-                timeoutMs = SafePluginInvoker.TIMEOUT_SCRAPE_MS,
+                timeoutMs = SafePluginInvoker.resolveScrapeTimeoutMs(provider.loadLinksTimeoutMs),
                 // Timeout on scraping is expected — links stream via callback and may already
                 // be in UI. A slow/dead extractor should not trip the circuit breaker.
                 penalizeOnTimeout = false,

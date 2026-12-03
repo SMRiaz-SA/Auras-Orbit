@@ -519,6 +519,16 @@ object PluginProviderWorkerRegistry {
     }
 }
 
+/** A malformed individual link event should not prevent later streaming callbacks from arriving. */
+private fun decodeExtractorLinkCallback(owner: String, event: JsonNode): ExtractorLink? = try {
+    ProviderRpcJson.decodeExtractorLink(event.path("value"))
+} catch (cancelled: kotlinx.coroutines.CancellationException) {
+    throw cancelled
+} catch (failure: Exception) {
+    AppLogger.w("Skipping malformed extractor link event from $owner (${failure.javaClass.simpleName})")
+    null
+}
+
 internal class WorkerBackedMainAPI(
     descriptor: WorkerProviderDescriptor,
     private val pluginFile: File,
@@ -720,10 +730,10 @@ internal class WorkerBackedMainAPI(
         val response = invoke(
             "loadLinks",
             args,
-            loadLinksTimeoutMs ?: 180_000L,
+            com.lagradost.runtime.executor.SafePluginInvoker.resolveScrapeTimeoutMs(loadLinksTimeoutMs),
             onEvent = { event ->
                 when (event.path("event").asText()) {
-                    "link" -> callback(ProviderRpcJson.decodeExtractorLink(event.path("value")))
+                    "link" -> decodeExtractorLinkCallback(name, event)?.let(callback)
                     "subtitle" -> subtitleCallback(ProviderRpcJson.decodeSubtitle(event.path("value")))
                     else -> throw PluginProviderRpcException("Unknown plugin worker event")
                 }
@@ -903,7 +913,7 @@ internal class WorkerBackedExtractorApi(
     ) {
         invoke("extractorGetUrlEvents", extractorArguments(url, referer), onEvent = { event ->
             when (event.path("event").asText()) {
-                "link" -> callback(ProviderRpcJson.decodeExtractorLink(event.path("value")))
+                "link" -> decodeExtractorLinkCallback(name, event)?.let(callback)
                 "subtitle" -> subtitleCallback(ProviderRpcJson.decodeSubtitle(event.path("value")))
                 else -> throw PluginProviderRpcException("Unknown extractor worker event")
             }
@@ -926,7 +936,7 @@ internal class WorkerBackedExtractorApi(
             arguments = extractorArguments(url, referer),
             onEvent = { event ->
                 when (event.path("event").asText()) {
-                    "link" -> callback(ProviderRpcJson.decodeExtractorLink(event.path("value")))
+                    "link" -> decodeExtractorLinkCallback(name, event)?.let(callback)
                     "subtitle" -> subtitleCallback(ProviderRpcJson.decodeSubtitle(event.path("value")))
                     else -> throw PluginProviderRpcException("Unknown plugin extractor event")
                 }
@@ -1097,8 +1107,16 @@ internal object ProviderRpcJson {
         ),
     )
 
-    fun encodeExtractorLink(link: ExtractorLink): ObjectNode {
-        val payload = mapper.valueToTree<ObjectNode>(link)
+    fun encodeExtractorLink(
+        link: ExtractorLink,
+        includeExtractorData: Boolean = true,
+        includeAudioTracks: Boolean = true,
+    ): ObjectNode {
+        val payload = if (includeExtractorData && includeAudioTracks) {
+            mapper.valueToTree<ObjectNode>(link)
+        } else {
+            encodeExtractorLinkCoreFields(link, includeExtractorData, includeAudioTracks)
+        }
         if (link is DrmExtractorLink) payload.put("uuid", link.uuid.toString())
         val kind = when (link) {
             is ExtractorLinkPlayList -> "playlist"
@@ -1109,6 +1127,35 @@ internal object ProviderRpcJson {
             .put("_rpcType", EXTRACTOR_LINK_ENVELOPE)
             .put("kind", kind)
             .set<ObjectNode>("value", payload)
+    }
+
+    /** Keep URL, headers, playlist entries, and DRM fields intact when optional metadata is dropped. */
+    private fun encodeExtractorLinkCoreFields(
+        link: ExtractorLink,
+        includeExtractorData: Boolean,
+        includeAudioTracks: Boolean,
+    ): ObjectNode = mapper.createObjectNode().apply {
+        put("source", link.source)
+        put("name", link.name)
+        put("url", link.url)
+        put("referer", link.referer)
+        put("quality", link.quality)
+        put("type", link.type.name)
+        set<JsonNode>("headers", mapper.valueToTree(link.headers))
+        if (includeExtractorData) putNullableText("extractorData", link.extractorData)
+        if (includeAudioTracks) set<JsonNode>("audioTracks", mapper.valueToTree(link.audioTracks))
+
+        when (link) {
+            is ExtractorLinkPlayList -> set<JsonNode>("playlist", mapper.valueToTree(link.playlist))
+            is DrmExtractorLink -> {
+                putNullableText("kid", link.kid)
+                putNullableText("key", link.key)
+                put("uuid", link.uuid.toString())
+                putNullableText("kty", link.kty)
+                set<JsonNode>("keyRequestParameters", mapper.valueToTree(link.keyRequestParameters))
+                putNullableText("licenseUrl", link.licenseUrl)
+            }
+        }
     }
 
     fun encodeExtractorLinks(links: Iterable<ExtractorLink>): ArrayNode =
@@ -1593,6 +1640,42 @@ object PluginProviderWorkerMain {
         output.flush()
     }
 
+    private fun emitExtractorLinkEvent(link: ExtractorLink, emitEvent: (JsonNode) -> Unit) {
+        fun encode(includeExtractorData: Boolean, includeAudioTracks: Boolean): Pair<ObjectNode, Int>? = try {
+            val event = ProviderRpcJson.mapper.createObjectNode()
+                .put("event", "link")
+                .set<ObjectNode>("value", ProviderRpcJson.encodeExtractorLink(link, includeExtractorData, includeAudioTracks))
+            event to event.toString().toByteArray(StandardCharsets.UTF_8).size
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            AppLogger.w("Could not encode an extractor link event (${failure.javaClass.simpleName})")
+            null
+        }
+
+        val complete = encode(includeExtractorData = true, includeAudioTracks = true)
+        if (complete != null && complete.second <= MAX_PROVIDER_RPC_FRAME_BYTES) {
+            emitEvent(complete.first)
+            return
+        }
+
+        val withoutExtractorData = encode(includeExtractorData = false, includeAudioTracks = true)
+        if (withoutExtractorData != null && withoutExtractorData.second <= MAX_PROVIDER_RPC_FRAME_BYTES) {
+            AppLogger.w("Omitted optional extractorData from one oversized or malformed extractor link event")
+            emitEvent(withoutExtractorData.first)
+            return
+        }
+
+        val core = encode(includeExtractorData = false, includeAudioTracks = false)
+        if (core != null && core.second <= MAX_PROVIDER_RPC_FRAME_BYTES) {
+            AppLogger.w("Omitted optional extractorData and audioTracks from one oversized or malformed extractor link event")
+            emitEvent(core.first)
+            return
+        }
+
+        AppLogger.w("Skipped one extractor callback because its required link fields exceed the RPC frame limit")
+    }
+
     private fun dispatch(
         request: JsonNode,
         providers: List<MainAPI>,
@@ -1662,10 +1745,7 @@ object PluginProviderWorkerMain {
                         extractor.getUrl(url, referer, { subtitle ->
                             emitEvent(ProviderRpcJson.mapper.createObjectNode().put("event", "subtitle").set<JsonNode>("value", ProviderRpcJson.encodeSubtitle(subtitle)))
                         }, { link ->
-                            val linkValue: JsonNode = ProviderRpcJson.encodeExtractorLink(link)
-                            val event = ProviderRpcJson.mapper.createObjectNode().put("event", "link")
-                            event.set<JsonNode>("value", linkValue)
-                            emitEvent(event)
+                            emitExtractorLinkEvent(link, emitEvent)
                         })
                         ProviderRpcJson.mapper.createObjectNode().put("success", true)
                     }
@@ -1747,11 +1827,7 @@ object PluginProviderWorkerMain {
                             ) {
                                 hindMoviezLinkFound.set(true)
                             }
-                            emitEvent(
-                                ProviderRpcJson.mapper.createObjectNode()
-                                    .put("event", "link")
-                                    .set<JsonNode>("value", ProviderRpcJson.encodeExtractorLink(link)),
-                            )
+                            emitExtractorLinkEvent(link, emitEvent)
                         },
                     )
                     // StreamPlay's current HindMoviez search uses the IMDb ID as a WordPress search
@@ -1850,11 +1926,7 @@ object PluginProviderWorkerMain {
             }
             links.forEach { link ->
                 if (existingUrls.add(link.url)) {
-                    emitEvent(
-                        ProviderRpcJson.mapper.createObjectNode()
-                            .put("event", "link")
-                            .set<JsonNode>("value", ProviderRpcJson.encodeExtractorLink(link)),
-                    )
+                    emitExtractorLinkEvent(link, emitEvent)
                 }
             }
             return true

@@ -23,6 +23,7 @@ import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TrailerData
+import com.lagradost.cloudstream3.utils.DrmExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.ExtractorApi
@@ -583,7 +584,11 @@ internal class Cs3MediaProviderAdapter(
                                 null
                             }
                         }
-                    val playbackHooks = if (operationCoordinator != null && (videoInterceptorMethod
+                    val drmUnavailableReason = if (link is DrmExtractorLink) {
+                        DRM_PLAYBACK_UNAVAILABLE_REASON
+                    } else ""
+                    val playbackHooks = if (drmUnavailableReason.isEmpty()
+                        && operationCoordinator != null && (videoInterceptorMethod
                         || (extractorVerifierJobMethod && link.extractorData != null))) {
                         Cs3PlaybackHooks(pluginId, profileId, providerId, registrationIndex,
                             name, pluginArchiveSha256, api,
@@ -594,14 +599,17 @@ internal class Cs3MediaProviderAdapter(
                     val candidate = try { ProviderLinkCandidate(
                         "$providerId:link:$index", link.name, link.source, link.url,
                         link.referer, link.quality, linkTypeName(link.type),
-                        link.extractorData, link.headers, audioTracks, playbackHooks,
+                        link.extractorData, link.headers, audioTracks, playbackHooks, "",
+                        drmUnavailableReason,
                     ) } catch (_: RuntimeException) {
                         // A provider link remains visible when its optional HTTP metadata is unsafe.
                         try { ProviderLinkCandidate(
                             "$providerId:link:$index", link.name, link.source, link.url,
                             link.referer, link.quality, linkTypeName(link.type), "",
                             Collections.emptyMap(), Collections.emptyList(), null, "",
-                            "Provider request metadata could not be used safely.",
+                            if (drmUnavailableReason.isEmpty())
+                                "Provider request metadata could not be used safely."
+                            else drmUnavailableReason,
                         ) } catch (_: RuntimeException) { null }
                     }
                     var firstAccepted = false
@@ -1256,6 +1264,8 @@ internal class Cs3MediaProviderAdapter(
         const val MAX_PROVIDER_TYPE_DATA_LENGTH = 32_768
         const val MAX_PROVIDER_TYPE_JSON_DEPTH = 16
         const val MAX_PROVIDER_LINK_RETAINED_METADATA_CHARS = 32L * 1024L * 1024L
+        const val DRM_PLAYBACK_UNAVAILABLE_REASON =
+            "DRM-protected playback is not supported on Orbit Android yet."
         const val MAX_TRAILER_CALLBACKS = ProviderTrailerResult.MAX_LINKS * 4
         // A malformed provider can return unlimited invalid episodes. Bound attempts,
         // not only the number successfully converted into actionable episodes.
