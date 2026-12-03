@@ -11,6 +11,8 @@ import android.os.Binder;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
 
+import androidx.core.provider.DocumentsContractCompat;
+
 /** Test-only control endpoint; the protected DocumentsProvider remains SAF-only. */
 public final class QueueLifecycleControlProvider extends ContentProvider {
     private static final String TARGET_PACKAGE = "com.auras.orbit";
@@ -84,7 +86,7 @@ public final class QueueLifecycleControlProvider extends ContentProvider {
         if (rawTree == null) return null;
         try {
             Uri tree = Uri.parse(rawTree);
-            if (!DocumentsContract.isTreeUri(tree)
+            if (!DocumentsContractCompat.isTreeUri(tree)
                     || !QueueLifecycleDocumentsProvider.AUTHORITY.equals(tree.getAuthority())
                     || !QueueLifecycleDocumentsProvider.isRoot(
                             DocumentsContract.getTreeDocumentId(tree))) return null;

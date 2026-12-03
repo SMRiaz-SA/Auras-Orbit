@@ -39,7 +39,6 @@ import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.text.InputFilter;
-import android.text.Html;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextUtils;
@@ -75,6 +74,7 @@ import android.widget.Toast;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.core.text.HtmlCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.core.widget.NestedScrollView;
@@ -82,6 +82,7 @@ import com.google.android.material.bottomsheet.BottomSheetDialog;
 
 import com.auras.orbit.OrbitApplication;
 import com.auras.orbit.artwork.ArtworkRepository;
+import com.auras.orbit.artwork.VideoActionArtworkPriority;
 import com.auras.orbit.R;
 import com.auras.orbit.backup.OrbitLibraryArchiveCodec;
 import com.auras.orbit.backup.OrbitLibraryArchiveService;
@@ -556,6 +557,7 @@ public final class OrbitShellActivity extends Activity implements
     private final Map<String, HomeRailState> homeRailStates = new LinkedHashMap<>();
     private final Map<String, ProviderBatch<List<AttributedHomeSection>>> homeRailBatches = new HashMap<>();
     private final Map<String, ProviderMediaRailAdapter> homeRailAdapters = new HashMap<>();
+    private final Map<String, RecyclerView> homeRailViews = new HashMap<>();
     private final Map<String, LinearLayout> homeRailStatusHosts = new HashMap<>();
     private final Map<String, LinearLayout> homeRailSectionHosts = new HashMap<>();
     private AlertDialog expandedHomeRailDialog;
@@ -1083,10 +1085,7 @@ public final class OrbitShellActivity extends Activity implements
     /** No profile or plugin services may run until interrupted import recovery succeeds. */
     private void showBlockedArchiveRecovery() {
         TextView warning = new TextView(this);
-        warning.setText("Auras Orbit could not safely recover an interrupted library import. "
-                + "Profiles, library changes, downloads and extensions remain locked to protect existing data. "
-                + "Close Orbit and reopen it to retry. If this message persists, preserve the app's data "
-                + "and seek recovery assistance. Do not clear the app's storage or reinstall it.");
+        warning.setText(R.string.archive_recovery_blocked_message);
         warning.setTextColor(textColor);
         warning.setBackgroundColor(baseColor);
         warning.setTextSize(18);
@@ -1144,6 +1143,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     @Override
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     protected void onResume() {
         super.onResume();
         int requestedReturnOrientation = OrbitPlayerActivity.consumeShellReturnOrientation();
@@ -4519,6 +4519,7 @@ public final class OrbitShellActivity extends Activity implements
         homeRailBatches.clear();
         homeRailStates.clear();
         homeRailAdapters.clear();
+        homeRailViews.clear();
         homeRailStatusHosts.clear();
         homeRailSectionHosts.clear();
         homeProviderFeedHosts.clear();
@@ -4605,6 +4606,7 @@ public final class OrbitShellActivity extends Activity implements
             if (state.provider != null && state.provider.descriptor() != null
                     && providerId.equals(state.provider.descriptor().id)) {
                 homeRailAdapters.remove(state.key);
+                homeRailViews.remove(state.key);
                 homeRailStatusHosts.remove(state.key);
                 homeRailSectionHosts.remove(state.key);
             }
@@ -5459,7 +5461,11 @@ public final class OrbitShellActivity extends Activity implements
             int appendedCount, boolean television) {
         ProviderMediaRailAdapter horizontal = homeRailAdapters.get(state.key);
         if (horizontal != null && appendedCount > 0) {
+            RecyclerView rail = homeRailViews.get(state.key);
+            HomeRailViewportAnchor anchor = captureHomeRailViewportAnchor(rail,
+                    previousItemCount);
             horizontal.notifyItemRangeInserted(previousItemCount, appendedCount);
+            restoreHomeRailViewportAnchor(rail, horizontal, anchor);
         } else if (horizontal == null || previousItemCount == 0) {
             updateHomeRailStatusInPlace(state, television);
         }
@@ -5473,6 +5479,38 @@ public final class OrbitShellActivity extends Activity implements
                 expandedHomeRailAdapter.notifyItemRangeInserted(previousItemCount, appendedCount);
             }
         }
+    }
+
+    private HomeRailViewportAnchor captureHomeRailViewportAnchor(RecyclerView rail,
+            int previousItemCount) {
+        if (rail == null || previousItemCount <= 0 || !rail.isAttachedToWindow()) return null;
+        RecyclerView.LayoutManager manager = rail.getLayoutManager();
+        if (!(manager instanceof LinearLayoutManager)) return null;
+        LinearLayoutManager layout = (LinearLayoutManager) manager;
+        // At the end of the rail, let the new page enter the viewport as content is appended.
+        if (layout.findLastVisibleItemPosition() >= previousItemCount - 1) return null;
+        int position = layout.findFirstVisibleItemPosition();
+        View child = position < 0 ? null : layout.findViewByPosition(position);
+        if (child == null) return null;
+        RecyclerView.LayoutParams params = (RecyclerView.LayoutParams) child.getLayoutParams();
+        int offset = rail.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL
+                ? rail.getWidth() - rail.getPaddingRight() - layout.getDecoratedRight(child)
+                        - params.rightMargin
+                : layout.getDecoratedLeft(child) - params.leftMargin - rail.getPaddingLeft();
+        return new HomeRailViewportAnchor(position, offset);
+    }
+
+    private void restoreHomeRailViewportAnchor(RecyclerView rail,
+            ProviderMediaRailAdapter adapter, HomeRailViewportAnchor anchor) {
+        if (rail == null || anchor == null) return;
+        rail.post(() -> {
+            if (!rail.isAttachedToWindow() || rail.getAdapter() != adapter) return;
+            RecyclerView.LayoutManager manager = rail.getLayoutManager();
+            if (manager instanceof LinearLayoutManager) {
+                ((LinearLayoutManager) manager).scrollToPositionWithOffset(
+                        anchor.position, anchor.offset);
+            }
+        });
     }
 
     private void notifyHomeRailFailed(HomeRailState state, int itemCount, boolean television) {
@@ -5656,6 +5694,16 @@ public final class OrbitShellActivity extends Activity implements
         }
     }
 
+    private static final class HomeRailViewportAnchor {
+        final int position;
+        final int offset;
+
+        HomeRailViewportAnchor(int position, int offset) {
+            this.position = position;
+            this.offset = offset;
+        }
+    }
+
     private static final class HomeRailState {
         final String key;
         final String profileId;
@@ -5749,7 +5797,10 @@ public final class OrbitShellActivity extends Activity implements
                 adapter.updateHomeRailViewportWidth(availableWidthPx, scroll);
             });
         }
-        if (homeRailState != null) homeRailAdapters.put(homeRailState.key, adapter);
+        if (homeRailState != null) {
+            homeRailAdapters.put(homeRailState.key, adapter);
+            homeRailViews.put(homeRailState.key, scroll);
+        }
         int savedFirstPosition = providerRailFirstVisiblePositions.getOrDefault(railKey, 0);
         if (savedFirstPosition > 0 && savedFirstPosition < adapter.getItemCount()) {
             layoutManager.scrollToPosition(savedFirstPosition);
@@ -8223,6 +8274,7 @@ public final class OrbitShellActivity extends Activity implements
         return "provider_details_back";
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void selectProviderEpisode(
             com.auras.orbit.providers.MediaItem.EpisodeItem episode,
             boolean requestDownload) {
@@ -8352,7 +8404,8 @@ public final class OrbitShellActivity extends Activity implements
                             series.overview, titlePosterRef, "", titleResumeArtworkRef,
                             series.imdbId, providerMediaMalId(series), series.detailUrl,
                             "", series.score, series.logoUrl, series.posterHeaders,
-                            series.posterUrl, series.posterHeaders);
+                            series.posterUrl, series.posterHeaders,
+                            providerSeriesFallbackArtworkUrl(series));
             com.auras.orbit.player.PlaybackRequest.EpisodeMetadata episodeMetadata =
                     new com.auras.orbit.player.PlaybackRequest.EpisodeMetadata(episode.stableId,
                             episode.title, episode.season, episode.number, episodeArtworkRef,
@@ -8373,9 +8426,6 @@ public final class OrbitShellActivity extends Activity implements
             final String profileId = providerDetailsProfileId;
             final ShellRoute route = providerDetailsRoute;
             final com.auras.orbit.providers.MediaItem.EpisodeItem selectedEpisode = episode;
-            OrbitPlayerActivity.ProviderAvailabilityCheck availabilityCheck =
-                    new DeferredEpisodeAvailabilityCheck(this, detailsGeneration, profileId,
-                            route, provider, selectedEpisode);
             if (providerLinksBatch != null) providerLinksBatch.close();
             providerLinksBatch = null;
             providerDetailsLinksLoading = false;
@@ -8391,10 +8441,11 @@ public final class OrbitShellActivity extends Activity implements
             renderProviderResultsPreservingViewport();
             providerDetailsHandoffPending = true;
             providerDetailsHandoffFocusTag = focusTag;
-            startActivity(OrbitPlayerActivity.createDeferredProviderPlaybackIntent(this,
-                    profileId, provider, episode.providerData, media, episodeMetadata,
+            launchDeferredProviderEpisodePlayback(profileId, provider, episode.providerData,
+                    media, episodeMetadata,
                     providerDetailsResumePositionMs(series, episode, startOver),
-                    followingEpisodes, episodeCatalogue, availabilityCheck));
+                    followingEpisodes, episodeCatalogue, detailsGeneration, route,
+                    selectedEpisode);
         } catch (RuntimeException error) {
             providerDetailsHandoffPending = false;
             providerDetailsHandoffFocusTag = null;
@@ -8402,6 +8453,24 @@ public final class OrbitShellActivity extends Activity implements
             pendingFocusTag = providerEpisodeFocusTag(episode);
             renderProviderResultsPreservingViewport();
         }
+    }
+
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
+    private void launchDeferredProviderEpisodePlayback(String profileId, MediaProvider provider,
+            String providerItemId,
+            com.auras.orbit.player.PlaybackRequest.MediaMetadata media,
+            com.auras.orbit.player.PlaybackRequest.EpisodeMetadata episode,
+            long initialPositionMs,
+            List<com.auras.orbit.player.PlaybackRequest.QueueItem> followingEpisodes,
+            List<com.auras.orbit.player.PlaybackRequest.EpisodeCatalogueItem> episodeCatalogue,
+            int detailsGeneration, ShellRoute route,
+            com.auras.orbit.providers.MediaItem.EpisodeItem selectedEpisode) {
+        OrbitPlayerActivity.ProviderAvailabilityCheck availabilityCheck =
+                new DeferredEpisodeAvailabilityCheck(this, detailsGeneration, profileId,
+                        route, provider, selectedEpisode);
+        startActivity(OrbitPlayerActivity.createDeferredProviderPlaybackIntent(this,
+                profileId, provider, providerItemId, media, episode, initialPositionMs,
+                followingEpisodes, episodeCatalogue, availabilityCheck));
     }
 
     /** Builds a small ordered queue of later playable episodes without resolving their links. */
@@ -8579,7 +8648,9 @@ public final class OrbitShellActivity extends Activity implements
                         sharedMedia.resumeArtworkRef)
                         || TextUtils.equals(episodeUrl, sharedMedia.posterUri)))) return "";
         if (com.auras.orbit.player.PlaybackRequest.isSafeLibraryArtworkReference(episodeUrl)) {
-            return isProviderLibraryArtworkFileAvailable(episodeUrl) ? episodeUrl : "";
+            return ArtworkRepository.isLibraryReferenceForProfile(
+                    provider.profileScopeId(), episodeUrl)
+                    && isProviderLibraryArtworkFileAvailable(episodeUrl) ? episodeUrl : "";
         }
         if (!com.auras.orbit.player.PlaybackRequest
                 .isSafeProviderEpisodeArtworkUrl(episodeUrl)) return "";
@@ -8606,6 +8677,16 @@ public final class OrbitShellActivity extends Activity implements
                 || !com.auras.orbit.player.PlaybackRequest
                         .isSafeProviderEpisodeArtworkUrl(episodeUrl)) return "";
         return episodeUrl;
+    }
+
+    private String providerSeriesFallbackArtworkUrl(
+            com.auras.orbit.providers.MediaItem series) {
+        if (series == null) return "";
+        String fallback = hasPosterUrl(series.backgroundPosterUrl)
+                ? series.backgroundPosterUrl.trim()
+                : series.posterUrl == null ? "" : series.posterUrl.trim();
+        return com.auras.orbit.player.PlaybackRequest
+                .isSafeProviderArtworkFallbackUrl(fallback) ? fallback : "";
     }
 
     private boolean isProviderSeriesArtworkUrl(
@@ -8637,6 +8718,7 @@ public final class OrbitShellActivity extends Activity implements
         }
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void launchDeferredProviderMoviePlayback() {
         MediaProvider provider = providerDetailsProvider;
         com.auras.orbit.providers.MediaItem movie = providerDetailsItem;
@@ -8726,6 +8808,7 @@ public final class OrbitShellActivity extends Activity implements
             this.movie = movie;
         }
 
+        @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
         @Override public boolean isAvailable(String requestedProfileId,
                 MediaProvider requestedProvider) {
             OrbitShellActivity owner = activity.get();
@@ -8763,6 +8846,7 @@ public final class OrbitShellActivity extends Activity implements
             this.episode = episode;
         }
 
+        @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
         @Override public boolean isAvailable(String requestedProfileId, MediaProvider requestedProvider) {
             OrbitShellActivity owner = activity.get();
             if (owner == null || owner.isFinishing() || owner.isDestroyed()
@@ -9363,7 +9447,7 @@ public final class OrbitShellActivity extends Activity implements
                 ? "Exact TMDB movie ID" : "Exact TMDB TV series ID");
         OrbitApplication.MetadataDisplaySnapshot snapshot = providerDetailsDisplaySnapshot;
         if (snapshot != null && snapshot.tmdbLink != null && !snapshot.tmdbLink.rejected)
-            input.setText(Integer.toString(snapshot.tmdbLink.id));
+            input.setText(String.format(Locale.ROOT, "%d", snapshot.tmdbLink.id));
         new AlertDialog.Builder(this).setTitle("Link verified TMDB title")
                 .setMessage("Enter the exact TMDB ID. This changes display metadata only; "
                         + "episodes, availability and playback stay with the original provider.")
@@ -9611,7 +9695,7 @@ public final class OrbitShellActivity extends Activity implements
             logo.setOnLongClickListener(titleContextAction);
             titleSlot.addView(logo, new FrameLayout.LayoutParams(
                     dp(television ? 166 : 148), dp(television ? 38 : 36),
-                    Gravity.LEFT | Gravity.CENTER_VERTICAL));
+                    Gravity.START | Gravity.CENTER_VERTICAL));
             heroContent.addView(titleSlot, fullWidth());
             requestProviderArtworkImage(logo, providerDetailsProfileId,
                     providerDetailsProvider.descriptor().id,
@@ -9677,7 +9761,7 @@ public final class OrbitShellActivity extends Activity implements
         FrameLayout.LayoutParams heroContentParams = new FrameLayout.LayoutParams(
                 heroCopyWidth == ViewGroup.LayoutParams.MATCH_PARENT
                         ? ViewGroup.LayoutParams.MATCH_PARENT : dp(heroCopyWidth),
-                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT);
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
         hero.addView(heroContent, heroContentParams);
         page.addView(hero, fullWidth());
 
@@ -10129,7 +10213,8 @@ public final class OrbitShellActivity extends Activity implements
         seasonSelector.setMaxLines(1);
         seasonSelector.setEllipsize(TextUtils.TruncateAt.END);
         seasonSelector.setPadding(dp(8), dp(4), dp(8), dp(4));
-        Drawable seasonChevron = getDrawable(R.drawable.orbit_chevron_down);
+        Drawable seasonChevron = androidx.appcompat.content.res.AppCompatResources
+                .getDrawable(this, R.drawable.orbit_chevron_down);
         if (seasonChevron != null) {
             seasonChevron = seasonChevron.mutate();
             seasonChevron.setTint(CHEVRON_COLOR);
@@ -10232,7 +10317,7 @@ public final class OrbitShellActivity extends Activity implements
             rail.setPadding(dp(television ? 5 : 3), dp(3), dp(television ? 5 : 3),
                     dp(television ? 9 : 8));
             rail.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
-            if (Build.VERSION.SDK_INT >= 21) rail.setNestedScrollingEnabled(false);
+            rail.setNestedScrollingEnabled(false);
             LinearLayout cards = new LinearLayout(this);
             cards.setOrientation(LinearLayout.HORIZONTAL);
             cards.setGravity(Gravity.TOP | Gravity.START);
@@ -10275,7 +10360,7 @@ public final class OrbitShellActivity extends Activity implements
 
                 AspectRatioFrameLayout still = new AspectRatioFrameLayout(this, 16f / 9f);
                 still.setBackgroundColor(0xff111923);
-                still.setClipToOutline(Build.VERSION.SDK_INT >= 21);
+                still.setClipToOutline(true);
                 ProviderEpisodeFallbackArtView fallbackArt =
                         new ProviderEpisodeFallbackArtView(this, cards.getChildCount());
                 fallbackArt.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -10312,8 +10397,8 @@ public final class OrbitShellActivity extends Activity implements
                     positionLabel.setShadowLayer(dp(3), 0, dp(1), Color.BLACK);
                     FrameLayout.LayoutParams positionParams = new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                            Gravity.TOP | Gravity.LEFT);
-                    positionParams.leftMargin = dp(6);
+                            Gravity.TOP | Gravity.START);
+                    positionParams.setMarginStart(dp(6));
                     positionParams.topMargin = dp(5);
                     still.addView(positionLabel, positionParams);
                 }
@@ -10325,8 +10410,8 @@ public final class OrbitShellActivity extends Activity implements
                     runtime.setBackgroundColor(0xC2080B10);
                     FrameLayout.LayoutParams runtimeParams = new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                            Gravity.BOTTOM | Gravity.RIGHT);
-                    runtimeParams.rightMargin = dp(5);
+                            Gravity.BOTTOM | Gravity.END);
+                    runtimeParams.setMarginEnd(dp(5));
                     runtimeParams.bottomMargin = dp(5);
                     still.addView(runtime, runtimeParams);
                 }
@@ -10338,8 +10423,8 @@ public final class OrbitShellActivity extends Activity implements
                     watchedBadge.setBackgroundColor(0xC219653A);
                     FrameLayout.LayoutParams watchedParams = new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                            Gravity.BOTTOM | Gravity.LEFT);
-                    watchedParams.leftMargin = dp(5);
+                            Gravity.BOTTOM | Gravity.START);
+                    watchedParams.setMarginStart(dp(5));
                     watchedParams.bottomMargin = dp(5);
                     still.addView(watchedBadge, watchedParams);
                 }
@@ -10352,9 +10437,9 @@ public final class OrbitShellActivity extends Activity implements
                     int episodeDownloadSize = providerEpisodeDownloadSizeDp(television);
                     FrameLayout.LayoutParams episodeDownloadParams = new FrameLayout.LayoutParams(
                             dp(episodeDownloadSize), dp(episodeDownloadSize),
-                            Gravity.TOP | Gravity.RIGHT);
+                            Gravity.TOP | Gravity.END);
                     int downloadInset = providerEpisodeDownloadInsetDp(television);
-                    episodeDownloadParams.rightMargin = dp(downloadInset);
+                    episodeDownloadParams.setMarginEnd(dp(downloadInset));
                     episodeDownloadParams.topMargin = dp(downloadInset);
                     still.addView(downloadEpisode, episodeDownloadParams);
                 }
@@ -10576,7 +10661,7 @@ public final class OrbitShellActivity extends Activity implements
         sheetBackground.setCornerRadii(new float[]{sheetCornerRadius, sheetCornerRadius,
                 sheetCornerRadius, sheetCornerRadius, 0f, 0f, 0f, 0f});
         content.setBackground(sheetBackground);
-        content.setClipToOutline(Build.VERSION.SDK_INT >= 21);
+        content.setClipToOutline(true);
         content.setPadding(dp(18), dp(16), dp(18), dp(18));
         content.addView(text(heading, 17, textColor, true), fullWidth());
         if (episodeMetadata == null) addSpace(content, 9);
@@ -10609,9 +10694,7 @@ public final class OrbitShellActivity extends Activity implements
                 body.addView(text("SYNOPSIS", 11, accentColor, true), fullWidth());
                 addSpace(body, 4);
                 TextView description = text("", 14, secondaryTextColor, false);
-                description.setText(Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
-                        ? Html.fromHtml(synopsis, Html.FROM_HTML_MODE_COMPACT)
-                        : Html.fromHtml(synopsis));
+                description.setText(HtmlCompat.fromHtml(synopsis, HtmlCompat.FROM_HTML_MODE_COMPACT));
                 body.addView(description, fullWidth());
             }
             addProviderContextDivider(body, 14, 14);
@@ -10757,9 +10840,7 @@ public final class OrbitShellActivity extends Activity implements
             details.addView(synopsisHeading, fullWidth());
             addSpace(details, 6);
             TextView description = text("", 14, secondaryTextColor, false);
-            description.setText(Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
-                    ? Html.fromHtml(synopsis, Html.FROM_HTML_MODE_COMPACT)
-                    : Html.fromHtml(synopsis));
+            description.setText(HtmlCompat.fromHtml(synopsis, HtmlCompat.FROM_HTML_MODE_COMPACT));
             description.setFocusable(false);
             description.setIncludeFontPadding(false);
             description.setMaxLines(Math.max(1, Math.min(5,
@@ -10852,7 +10933,7 @@ public final class OrbitShellActivity extends Activity implements
         background.setColor(0xff111923);
         background.setCornerRadius(roundedCorners ? dp(9) : 0f);
         frame.setBackground(background);
-        frame.setClipToOutline(roundedCorners && Build.VERSION.SDK_INT >= 21);
+        frame.setClipToOutline(roundedCorners);
 
         ProviderEpisodeFallbackArtView fallback = new ProviderEpisodeFallbackArtView(this,
                 providerEpisodeIndex(episode));
@@ -11057,7 +11138,8 @@ public final class OrbitShellActivity extends Activity implements
 
     private void setProviderDownloadIcon(Button button, int sizeDp) {
         if (button == null) return;
-        Drawable icon = getDrawable(R.drawable.orbit_download);
+        Drawable icon = androidx.appcompat.content.res.AppCompatResources
+                .getDrawable(this, R.drawable.orbit_download);
         if (icon != null) {
             icon = icon.mutate();
             icon.setTint(buttonTextColor);
@@ -11408,7 +11490,7 @@ public final class OrbitShellActivity extends Activity implements
                 focusFrame.addView(personAction, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
-                        Gravity.CENTER_VERTICAL | Gravity.LEFT));
+                        Gravity.CENTER_VERTICAL | Gravity.START));
                 View focusUnderline = addFocusUnderline(focusFrame,
                         Color.rgb(0xF2, 0x4D, 0x4D), -dp(6));
                 addFocusLift(focusFrame, 1.025f, focusUnderline);
@@ -12215,36 +12297,31 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private static final class ProviderTitleHeroFallbackArtView extends View {
+        private static final int[] BASE_COLORS = {0xff1e3a43, 0xff303941, 0xff111820};
+        private static final float[] BASE_STOPS = {0f, 0.48f, 1f};
+        private static final int[] GLOW_COLORS = {0x66d7b16f, 0x00d7b16f};
+        private static final float[] GLOW_STOPS = {0f, 1f};
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private LinearGradient baseGradient;
+        private RadialGradient glowGradient;
 
         ProviderTitleHeroFallbackArtView(Activity context) {
             super(context);
         }
 
         @Override
-        protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            float width = getWidth();
-            float height = getHeight();
-            if (width <= 0 || height <= 0) return;
-            paint.setShader(new LinearGradient(width, 0, 0, height,
-                    new int[]{0xff1e3a43, 0xff303941, 0xff111820},
-                    new float[]{0, 0.48f, 1}, Shader.TileMode.CLAMP));
-            canvas.drawRect(0, 0, width, height, paint);
+        protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight);
+            if (width <= 0 || height <= 0) {
+                baseGradient = null;
+                glowGradient = null;
+                return;
+            }
+            baseGradient = new LinearGradient(width, 0, 0, height, BASE_COLORS,
+                    BASE_STOPS, Shader.TileMode.CLAMP);
             float radius = Math.min(width, height) * 0.18f;
-            paint.setShader(new RadialGradient(width * 0.78f, height * 0.20f, radius,
-                    new int[]{0x66d7b16f, 0x00d7b16f}, new float[]{0, 1},
-                    Shader.TileMode.CLAMP));
-            canvas.drawRect(0, 0, width, height, paint);
-            paint.setShader(null);
-        }
-    }
-
-    private static final class ProviderTitleHeroShadeView extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-
-        ProviderTitleHeroShadeView(Activity context) {
-            super(context);
+            glowGradient = new RadialGradient(width * 0.78f, height * 0.20f, radius,
+                    GLOW_COLORS, GLOW_STOPS, Shader.TileMode.CLAMP);
         }
 
         @Override
@@ -12253,22 +12330,74 @@ public final class OrbitShellActivity extends Activity implements
             float width = getWidth();
             float height = getHeight();
             if (width <= 0 || height <= 0) return;
-            paint.setShader(new LinearGradient(0, 0, width, 0,
-                    new int[]{0xed080b10, 0xb8080b10, 0x40080b10, 0x10080b10},
-                    new float[]{0, 0.39f, 0.72f, 1}, Shader.TileMode.CLAMP));
+            paint.setShader(baseGradient);
             canvas.drawRect(0, 0, width, height, paint);
-            paint.setShader(new LinearGradient(0, height, 0, height * 0.92f,
-                    new int[]{0x3006090d, 0x0006090d}, null, Shader.TileMode.CLAMP));
+            paint.setShader(glowGradient);
+            canvas.drawRect(0, 0, width, height, paint);
+            paint.setShader(null);
+        }
+    }
+
+    private static final class ProviderTitleHeroShadeView extends View {
+        private static final int[] HORIZONTAL_COLORS = {
+                0xed080b10, 0xb8080b10, 0x40080b10, 0x10080b10};
+        private static final float[] HORIZONTAL_STOPS = {0f, 0.39f, 0.72f, 1f};
+        private static final int[] BOTTOM_COLORS = {0x3006090d, 0x0006090d};
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private LinearGradient horizontalShade;
+        private LinearGradient bottomShade;
+
+        ProviderTitleHeroShadeView(Activity context) {
+            super(context);
+        }
+
+        @Override
+        protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight);
+            if (width <= 0 || height <= 0) {
+                horizontalShade = null;
+                bottomShade = null;
+                return;
+            }
+            horizontalShade = new LinearGradient(0, 0, width, 0, HORIZONTAL_COLORS,
+                    HORIZONTAL_STOPS, Shader.TileMode.CLAMP);
+            bottomShade = new LinearGradient(0, height, 0, height * 0.92f,
+                    BOTTOM_COLORS, null, Shader.TileMode.CLAMP);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float width = getWidth();
+            float height = getHeight();
+            if (width <= 0 || height <= 0) return;
+            paint.setShader(horizontalShade);
+            canvas.drawRect(0, 0, width, height, paint);
+            paint.setShader(bottomShade);
             canvas.drawRect(0, 0, width, height, paint);
             paint.setShader(null);
         }
     }
 
     private static final class ProviderEpisodeFallbackArtView extends View {
+        private static final int[] BASE_COLORS_VARIANT_ONE = {
+                0xff31404c, 0xff56605b, 0xff17212c};
+        private static final float[] BASE_STOPS_VARIANT_ONE = {0f, 0.48f, 1f};
+        private static final int[] BASE_COLORS_VARIANT_TWO = {
+                0xff565148, 0xff313844, 0xff121922};
+        private static final float[] BASE_STOPS_VARIANT_TWO = {0f, 0.51f, 1f};
+        private static final int[] BASE_COLORS_VARIANT_ZERO = {
+                0xff1b3c44, 0xff294450, 0xff111923};
+        private static final float[] BASE_STOPS_VARIANT_ZERO = {0f, 0.49f, 1f};
+        private static final int[] DISTANT_COLORS = {0xff3a5357, 0xff17252d};
+        private static final int[] FOREGROUND_COLORS = {0xff101b22, 0xff090e14};
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path distantRidge = new Path();
         private final Path foregroundRidge = new Path();
         private final int cardIndex;
+        private LinearGradient baseGradient;
+        private LinearGradient distantGradient;
+        private LinearGradient foregroundGradient;
 
         ProviderEpisodeFallbackArtView(Activity context, int cardIndex) {
             super(context);
@@ -12276,28 +12405,28 @@ public final class OrbitShellActivity extends Activity implements
         }
 
         @Override
-        protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            float width = getWidth();
-            float height = getHeight();
-            if (width <= 0 || height <= 0) return;
-
+        protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight);
+            if (width <= 0 || height <= 0) {
+                baseGradient = null;
+                distantGradient = null;
+                foregroundGradient = null;
+                return;
+            }
             int[] baseColors;
             float[] baseStops;
             if (cardIndex % 3 == 1) {
-                baseColors = new int[]{0xff31404c, 0xff56605b, 0xff17212c};
-                baseStops = new float[]{0, 0.48f, 1};
+                baseColors = BASE_COLORS_VARIANT_ONE;
+                baseStops = BASE_STOPS_VARIANT_ONE;
             } else if (cardIndex % 3 == 2) {
-                baseColors = new int[]{0xff565148, 0xff313844, 0xff121922};
-                baseStops = new float[]{0, 0.51f, 1};
+                baseColors = BASE_COLORS_VARIANT_TWO;
+                baseStops = BASE_STOPS_VARIANT_TWO;
             } else {
-                baseColors = new int[]{0xff1b3c44, 0xff294450, 0xff111923};
-                baseStops = new float[]{0, 0.49f, 1};
+                baseColors = BASE_COLORS_VARIANT_ZERO;
+                baseStops = BASE_STOPS_VARIANT_ZERO;
             }
-            paint.setShader(new LinearGradient(width, 0, 0, height, baseColors,
-                    baseStops, Shader.TileMode.CLAMP));
-            canvas.drawRect(0, 0, width, height, paint);
-
+            baseGradient = new LinearGradient(width, 0, 0, height, baseColors,
+                    baseStops, Shader.TileMode.CLAMP);
             float distantTop = height * 0.45f;
             float distantHeight = height * 0.55f;
             distantRidge.reset();
@@ -12310,36 +12439,28 @@ public final class OrbitShellActivity extends Activity implements
             distantRidge.lineTo(width * 1.05f, height);
             distantRidge.lineTo(-width * 0.05f, height);
             distantRidge.close();
-            paint.setShader(new LinearGradient(width, distantTop, 0, height,
-                    new int[]{0xff3a5357, 0xff17252d}, null, Shader.TileMode.CLAMP));
-            canvas.drawPath(distantRidge, paint);
-
+            distantGradient = new LinearGradient(width, distantTop, 0, height,
+                    DISTANT_COLORS, null, Shader.TileMode.CLAMP);
             float foregroundTop = height * 0.66f;
             float foregroundHeight = height * 0.34f;
             foregroundRidge.reset();
-            foregroundRidge.moveTo(-width * 0.05f, foregroundTop + foregroundHeight * 0.50f);
-            foregroundRidge.lineTo(width * 0.19f, foregroundTop + foregroundHeight * 0.25f);
-            foregroundRidge.lineTo(width * 0.39f, foregroundTop + foregroundHeight * 0.60f);
-            foregroundRidge.lineTo(width * 0.63f, foregroundTop + foregroundHeight * 0.27f);
-            foregroundRidge.lineTo(width * 0.83f, foregroundTop + foregroundHeight * 0.58f);
-            foregroundRidge.lineTo(width * 1.05f, foregroundTop + foregroundHeight * 0.20f);
+            foregroundRidge.moveTo(-width * 0.05f,
+                    foregroundTop + foregroundHeight * 0.50f);
+            foregroundRidge.lineTo(width * 0.19f,
+                    foregroundTop + foregroundHeight * 0.25f);
+            foregroundRidge.lineTo(width * 0.39f,
+                    foregroundTop + foregroundHeight * 0.60f);
+            foregroundRidge.lineTo(width * 0.63f,
+                    foregroundTop + foregroundHeight * 0.27f);
+            foregroundRidge.lineTo(width * 0.83f,
+                    foregroundTop + foregroundHeight * 0.58f);
+            foregroundRidge.lineTo(width * 1.05f,
+                    foregroundTop + foregroundHeight * 0.20f);
             foregroundRidge.lineTo(width * 1.05f, height);
             foregroundRidge.lineTo(-width * 0.05f, height);
             foregroundRidge.close();
-            paint.setShader(new LinearGradient(0, foregroundTop, 0, height,
-                    new int[]{0xff101b22, 0xff090e14}, null, Shader.TileMode.CLAMP));
-            canvas.drawPath(foregroundRidge, paint);
-            paint.setShader(null);
-        }
-    }
-
-    private static final class ProviderSimilarFallbackArtView extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final int variant;
-
-        ProviderSimilarFallbackArtView(Activity context, int cardIndex) {
-            super(context);
-            variant = cardIndex % 4;
+            foregroundGradient = new LinearGradient(0, foregroundTop, 0, height,
+                    FOREGROUND_COLORS, null, Shader.TileMode.CLAMP);
         }
 
         @Override
@@ -12349,39 +12470,84 @@ public final class OrbitShellActivity extends Activity implements
             float height = getHeight();
             if (width <= 0 || height <= 0) return;
 
+            paint.setShader(baseGradient);
+            canvas.drawRect(0, 0, width, height, paint);
+
+            paint.setShader(distantGradient);
+            canvas.drawPath(distantRidge, paint);
+
+            paint.setShader(foregroundGradient);
+            canvas.drawPath(foregroundRidge, paint);
+            paint.setShader(null);
+        }
+    }
+
+    private static final class ProviderSimilarFallbackArtView extends View {
+        private static final int[] BASE_COLORS_VARIANT_ZERO = {
+                0xff28535a, 0xff182c39, 0xff11171f};
+        private static final int[] BASE_COLORS_VARIANT_ONE = {
+                0xff7d6755, 0xff343544, 0xff121923};
+        private static final int[] BASE_COLORS_VARIANT_TWO = {
+                0xff4d6875, 0xff26384b, 0xff121820};
+        private static final int[] BASE_COLORS_VARIANT_THREE = {
+                0xff66566a, 0xff333446, 0xff111721};
+        private static final int[] DISTANT_COLORS_VARIANT_ZERO = {0xff39565b, 0xff152a34};
+        private static final int[] DISTANT_COLORS_VARIANT_ONE = {0xff665c53, 0xff1c2731};
+        private static final int[] DISTANT_COLORS_VARIANT_TWO = {0xff53616b, 0xff1a2832};
+        private static final int[] DISTANT_COLORS_VARIANT_THREE = {0xff585464, 0xff1a2630};
+        private static final int[] FOREGROUND_COLORS = {0xff111b22, 0xff080d13};
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int variant;
+        private final Path distantRidge = new Path();
+        private final Path foregroundRidge = new Path();
+        private LinearGradient baseGradient;
+        private LinearGradient distantGradient;
+        private LinearGradient foregroundGradient;
+
+        ProviderSimilarFallbackArtView(Activity context, int cardIndex) {
+            super(context);
+            variant = cardIndex % 4;
+        }
+
+        @Override
+        protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight);
+            if (width <= 0 || height <= 0) {
+                baseGradient = null;
+                distantGradient = null;
+                foregroundGradient = null;
+                return;
+            }
             int[] baseColors;
             int[] distantColors;
             float middleStop;
             switch (variant) {
                 case 1:
-                    baseColors = new int[]{0xff7d6755, 0xff343544, 0xff121923};
-                    distantColors = new int[]{0xff665c53, 0xff1c2731};
+                    baseColors = BASE_COLORS_VARIANT_ONE;
+                    distantColors = DISTANT_COLORS_VARIANT_ONE;
                     middleStop = 0.60f;
                     break;
                 case 2:
-                    baseColors = new int[]{0xff4d6875, 0xff26384b, 0xff121820};
-                    distantColors = new int[]{0xff53616b, 0xff1a2832};
+                    baseColors = BASE_COLORS_VARIANT_TWO;
+                    distantColors = DISTANT_COLORS_VARIANT_TWO;
                     middleStop = 0.58f;
                     break;
                 case 3:
-                    baseColors = new int[]{0xff66566a, 0xff333446, 0xff111721};
-                    distantColors = new int[]{0xff585464, 0xff1a2630};
+                    baseColors = BASE_COLORS_VARIANT_THREE;
+                    distantColors = DISTANT_COLORS_VARIANT_THREE;
                     middleStop = 0.59f;
                     break;
                 default:
-                    baseColors = new int[]{0xff28535a, 0xff182c39, 0xff11171f};
-                    distantColors = new int[]{0xff39565b, 0xff152a34};
+                    baseColors = BASE_COLORS_VARIANT_ZERO;
+                    distantColors = DISTANT_COLORS_VARIANT_ZERO;
                     middleStop = 0.68f;
                     break;
             }
-
-            paint.setShader(cssGradient(width, height, 150, baseColors,
-                    new float[]{0, middleStop, 1}));
-            canvas.drawRect(0, 0, width, height, paint);
-
-            Path distantRidge = new Path();
+            baseGradient = cssGradient(width, height, 150, baseColors,
+                    new float[]{0f, middleStop, 1f});
             float distantTop = height * 0.42f;
             float distantHeight = height * 0.58f;
+            distantRidge.reset();
             distantRidge.moveTo(-width * 0.08f, height);
             distantRidge.lineTo(-width * 0.08f, distantTop + distantHeight * 0.72f);
             distantRidge.lineTo(width * 0.18f, distantTop + distantHeight * 0.36f);
@@ -12391,23 +12557,43 @@ public final class OrbitShellActivity extends Activity implements
             distantRidge.lineTo(width * 1.08f, distantTop + distantHeight * 0.25f);
             distantRidge.lineTo(width * 1.08f, height);
             distantRidge.close();
-            paint.setShader(cssGradient(width, height, 145, distantColors, null));
-            canvas.drawPath(distantRidge, paint);
-
-            Path foregroundRidge = new Path();
+            distantGradient = cssGradient(width, height, 145, distantColors, null);
             float foregroundTop = height * 0.63f;
             float foregroundHeight = height * 0.37f;
+            foregroundRidge.reset();
             foregroundRidge.moveTo(-width * 0.08f, height);
-            foregroundRidge.lineTo(-width * 0.08f, foregroundTop + foregroundHeight * 0.50f);
-            foregroundRidge.lineTo(width * 0.23f, foregroundTop + foregroundHeight * 0.18f);
-            foregroundRidge.lineTo(width * 0.43f, foregroundTop + foregroundHeight * 0.55f);
-            foregroundRidge.lineTo(width * 0.64f, foregroundTop + foregroundHeight * 0.27f);
-            foregroundRidge.lineTo(width * 0.83f, foregroundTop + foregroundHeight * 0.62f);
-            foregroundRidge.lineTo(width * 1.08f, foregroundTop + foregroundHeight * 0.26f);
+            foregroundRidge.lineTo(-width * 0.08f,
+                    foregroundTop + foregroundHeight * 0.50f);
+            foregroundRidge.lineTo(width * 0.23f,
+                    foregroundTop + foregroundHeight * 0.18f);
+            foregroundRidge.lineTo(width * 0.43f,
+                    foregroundTop + foregroundHeight * 0.55f);
+            foregroundRidge.lineTo(width * 0.64f,
+                    foregroundTop + foregroundHeight * 0.27f);
+            foregroundRidge.lineTo(width * 0.83f,
+                    foregroundTop + foregroundHeight * 0.62f);
+            foregroundRidge.lineTo(width * 1.08f,
+                    foregroundTop + foregroundHeight * 0.26f);
             foregroundRidge.lineTo(width * 1.08f, height);
             foregroundRidge.close();
-            paint.setShader(new LinearGradient(0, foregroundTop, 0, height,
-                    new int[]{0xff111b22, 0xff080d13}, null, Shader.TileMode.CLAMP));
+            foregroundGradient = new LinearGradient(0, foregroundTop, 0, height,
+                    FOREGROUND_COLORS, null, Shader.TileMode.CLAMP);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float width = getWidth();
+            float height = getHeight();
+            if (width <= 0 || height <= 0) return;
+
+            paint.setShader(baseGradient);
+            canvas.drawRect(0, 0, width, height, paint);
+
+            paint.setShader(distantGradient);
+            canvas.drawPath(distantRidge, paint);
+
+            paint.setShader(foregroundGradient);
             canvas.drawPath(foregroundRidge, paint);
 
             paint.setShader(null);
@@ -12432,10 +12618,21 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private static final class ProviderSimilarShadeView extends View {
+        private static final int[] SHADE_COLORS = {
+                0x00070b10, 0x00070b10, 0xa3070b10, 0xf2070b10};
+        private static final float[] SHADE_STOPS = {0f, 0.40f, 0.68f, 1f};
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private LinearGradient shade;
 
         ProviderSimilarShadeView(Activity context) {
             super(context);
+        }
+
+        @Override
+        protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight);
+            shade = width <= 0 || height <= 0 ? null : new LinearGradient(0, 0, 0, height,
+                    SHADE_COLORS, SHADE_STOPS, Shader.TileMode.CLAMP);
         }
 
         @Override
@@ -12444,9 +12641,7 @@ public final class OrbitShellActivity extends Activity implements
             float width = getWidth();
             float height = getHeight();
             if (width <= 0 || height <= 0) return;
-            paint.setShader(new LinearGradient(0, 0, 0, height,
-                    new int[]{0x00070b10, 0x00070b10, 0xa3070b10, 0xf2070b10},
-                    new float[]{0, 0.40f, 0.68f, 1}, Shader.TileMode.CLAMP));
+            paint.setShader(shade);
             canvas.drawRect(0, 0, width, height, paint);
             paint.setShader(null);
         }
@@ -12644,7 +12839,7 @@ public final class OrbitShellActivity extends Activity implements
                     : this::requestProviderMovieDownload;
             Button download = actionButton("Download", false, downloadAction);
             if (series) {
-                download.setText("Download episode");
+                download.setText(R.string.download_episode);
                 download.setContentDescription("Download "
                         + providerEpisodeDisplayTitle(item.title, selectedEpisode));
             } else {
@@ -12664,6 +12859,7 @@ public final class OrbitShellActivity extends Activity implements
         addProviderClassificationTags(heroContent, item, television);
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void chooseProviderTrailer() {
         final MediaProvider provider = providerDetailsProvider;
         com.auras.orbit.providers.MediaItem item = providerDetailsItem;
@@ -13012,7 +13208,7 @@ public final class OrbitShellActivity extends Activity implements
         choices.addView(text("Watch status", isTelevision ? 13 : 14, textColor, true), fullWidth());
         choices.addView(statusGroup, fullWidth());
         CheckBox favorite = new CheckBox(this);
-        favorite.setText("Favorite");
+        favorite.setText(R.string.favorite);
         favorite.setTextColor(textColor);
         favorite.setTextSize(TypedValue.COMPLEX_UNIT_SP, isTelevision ? 14 : 14);
         favorite.setChecked(saved != null && saved.favorite);
@@ -13058,7 +13254,7 @@ public final class OrbitShellActivity extends Activity implements
                             dialog.dismiss();
                         });
                 save.setEnabled(false);
-                artworkStatus.setText("Saving title and available artwork…");
+                artworkStatus.setText(R.string.library_artwork_saving_status);
                 if (candidates.isEmpty()) {
                     requestProviderMyListDetailsArtwork(provider, item, profileId,
                             detailsContext, detailsGeneration, uiGeneration, route,
@@ -13362,6 +13558,7 @@ public final class OrbitShellActivity extends Activity implements
         final String providerId;
         final com.auras.orbit.providers.MediaItem title;
         final com.auras.orbit.providers.MediaItem.EpisodeItem episode;
+        final String tmdbStillUrl;
         final com.auras.orbit.providers.Cs3ActionContext context;
         final WeakReference<VideoClickAction> action;
         final OrbitCs3HostServices.VideoClickActionGenerationToken actionGeneration;
@@ -13369,12 +13566,14 @@ public final class OrbitShellActivity extends Activity implements
         PendingVideoAction(String profileId, String providerId,
                 com.auras.orbit.providers.MediaItem title,
                 com.auras.orbit.providers.MediaItem.EpisodeItem episode,
+                String tmdbStillUrl,
                 com.auras.orbit.providers.Cs3ActionContext context,
                 VideoClickAction action,
                 OrbitCs3HostServices.VideoClickActionGenerationToken actionGeneration,
                 boolean startOver) {
             this.profileId = profileId; this.providerId = providerId; this.title = title;
-            this.episode = episode; this.context = context;
+            this.episode = episode; this.tmdbStillUrl = tmdbStillUrl == null ? "" : tmdbStillUrl;
+            this.context = context;
             this.action = new WeakReference<>(action);
             this.actionGeneration = actionGeneration;
             this.startOver = startOver;
@@ -13664,8 +13863,10 @@ public final class OrbitShellActivity extends Activity implements
         cancelProviderActionJob();
         activeVideoActionLaunch = new PendingVideoAction(context.getProfileId(),
                 providerDetailsProvider.descriptor().id, providerDetailsItem,
-                providerDetailsSelectedEpisode, playbackContext, action, actionGeneration,
-                startOver);
+                providerDetailsSelectedEpisode,
+                providerDetailsSelectedEpisode == null ? ""
+                        : providerEpisodeTmdbStillUrl(providerDetailsSelectedEpisode),
+                playbackContext, action, actionGeneration, startOver);
         providerDetailsStartOver = false;
         final PendingVideoAction pending = activeVideoActionLaunch;
         providerDetailsHandoffPending = true;
@@ -13894,29 +14095,189 @@ public final class OrbitShellActivity extends Activity implements
         if (pending == null || pending.title.kind == MediaKind.LIVE) return;
         String titleArtworkUrl = hasPosterUrl(pending.title.backgroundPosterUrl)
                 ? pending.title.backgroundPosterUrl : pending.title.posterUrl;
-        String titlePosterRef = providerResumeArtworkReference(pending.profileId,
+        String titlePosterRef = providerExistingResumeArtworkReference(pending.profileId,
                 pending.providerId, pending.title.posterUrl,
                 pending.title.posterUrl,
                 pending.title.posterHeaders);
-        String resumeArtworkRef = providerResumeArtworkReference(pending.profileId,
+        String resumeArtworkRef = providerExistingResumeArtworkReference(pending.profileId,
                 pending.providerId, titleArtworkUrl, titleArtworkUrl,
                 pending.title.posterHeaders);
+        String episodeArtworkUrl = "";
+        String episodeArtworkRef = "";
         if (pending.episode != null) {
-            String episodeArtworkRef = providerResumeArtworkReference(pending.profileId,
-                    pending.providerId, pending.episode.posterUrl,
-                    pending.episode.posterUrl, pending.title.posterHeaders);
+            episodeArtworkUrl = providerEpisodeArtworkUrl(pending.title, pending.episode);
+            episodeArtworkRef = providerExistingResumeArtworkReference(pending.profileId,
+                    pending.providerId, episodeArtworkUrl,
+                    episodeArtworkUrl, pending.title.posterHeaders);
             if (!TextUtils.isEmpty(episodeArtworkRef)) resumeArtworkRef = episodeArtworkRef;
         }
         SavedTitle metadata = new SavedTitle(pending.title.stableId, pending.providerId,
                 pending.title.title, pending.title.kind == MediaKind.LIVE ? "LIVE"
                 : pending.title.kind == MediaKind.SERIES ? "SERIES" : "MOVIE",
-                pending.title.detailUrl, titlePosterRef, pending.title.year,
+                pending.title.detailUrl, pending.title.posterUrl, pending.title.year,
                 pending.title.overview, "", pending.title.score);
-        libraryStore.recordPlaybackProgress(pending.profileId, metadata, position, duration,
+        boolean recorded = libraryStore.recordPlaybackProgress(pending.profileId, metadata,
+                position, duration,
                 pending.episode == null ? "" : pending.episode.stableId,
                 pending.episode == null ? "" : pending.episode.title,
                 pending.episode == null ? -1 : pending.episode.season,
-                pending.episode == null ? -1 : pending.episode.number, resumeArtworkRef);
+                pending.episode == null ? -1 : pending.episode.number,
+                TextUtils.isEmpty(resumeArtworkRef) ? null : resumeArtworkRef);
+        String preferredTmdbReference = pending.episode == null ? ""
+                : tmdbEpisodeArtworkReference(pending.profileId, pending.providerId,
+                        pending.tmdbStillUrl);
+        boolean shouldResolvePreferredArtwork = VideoActionArtworkPriority.shouldResolve(
+                resumeArtworkRef, preferredTmdbReference,
+                !TextUtils.isEmpty(episodeArtworkUrl), episodeArtworkRef);
+        if (recorded && shouldResolvePreferredArtwork) {
+            ArrayList<String> fallbackArtworkUrls = new ArrayList<>(3);
+            addResumeArtworkUrl(fallbackArtworkUrls, episodeArtworkUrl);
+            addResumeArtworkUrl(fallbackArtworkUrls, titleArtworkUrl);
+            if (!TextUtils.equals(titleArtworkUrl, pending.title.posterUrl)) {
+                addResumeArtworkUrl(fallbackArtworkUrls, pending.title.posterUrl);
+            }
+            retainVideoActionResumeArtwork(pending, fallbackArtworkUrls, titlePosterRef);
+        }
+    }
+
+    private String tmdbEpisodeArtworkReference(String profileId, String providerId,
+            String tmdbStillUrl) {
+        if (!com.auras.orbit.player.PlaybackRequest
+                .isSafeTmdbEpisodeArtworkUrl(tmdbStillUrl)) return "";
+        try {
+            return ArtworkRepository.libraryReference(profileId,
+                    ArtworkRepository.Candidate.tmdb(ArtworkRepository.Role.EPISODE_STILL,
+                            providerId, tmdbStillUrl));
+        } catch (IllegalArgumentException invalidArtwork) {
+            return "";
+        }
+    }
+
+    private void addResumeArtworkUrl(List<String> candidates, String candidate) {
+        if (candidates == null || !hasHttpArtworkUrl(candidate)) return;
+        String cleanCandidate = candidate.trim();
+        for (String existing : candidates) {
+            if (TextUtils.equals(existing, cleanCandidate)) return;
+        }
+        candidates.add(cleanCandidate);
+    }
+
+    private void retainVideoActionResumeArtwork(PendingVideoAction pending,
+            List<String> artworkUrls, String titlePosterReference) {
+        if (pending == null || TextUtils.isEmpty(pending.profileId)
+                || TextUtils.isEmpty(pending.providerId)
+                || pending.title == null || TextUtils.isEmpty(pending.title.stableId)) return;
+        List<String> requestedArtworkUrls = artworkUrls == null
+                ? Collections.emptyList() : artworkUrls;
+        LocalLibraryStore store = libraryStore;
+        String profileId = pending.profileId;
+        String providerId = pending.providerId;
+        String stableId = pending.title.stableId;
+        String episodeId = pending.episode == null ? "" : pending.episode.stableId;
+        String episodeTitle = pending.episode == null ? "" : pending.episode.title;
+        int season = pending.episode == null ? -1 : pending.episode.season;
+        int episodeNumber = pending.episode == null ? -1 : pending.episode.number;
+        Map<String, String> headers = pending.title.posterHeaders;
+        ArtworkRepository.Candidate tmdbCandidate = null;
+        if (com.auras.orbit.player.PlaybackRequest
+                .isSafeTmdbEpisodeArtworkUrl(pending.tmdbStillUrl)) {
+            try {
+                tmdbCandidate = ArtworkRepository.Candidate.tmdb(
+                        ArtworkRepository.Role.EPISODE_STILL, providerId,
+                        pending.tmdbStillUrl);
+            } catch (IllegalArgumentException invalidArtwork) {
+                tmdbCandidate = null;
+            }
+        }
+        final ArtworkRepository.Candidate preferredTmdbCandidate = tmdbCandidate;
+        final String preferredTmdbReference = tmdbEpisodeArtworkReference(profileId,
+                providerId, pending.tmdbStillUrl);
+        ArrayList<String> orderedProviderArtworkUrls = new ArrayList<>();
+        ArrayList<String> orderedProviderArtworkReferences = new ArrayList<>();
+        for (String artworkUrl : requestedArtworkUrls) {
+            String sourceReference = providerArtworkReference(profileId, providerId, artworkUrl);
+            String retainedReference = providerLibraryArtworkReference(profileId, sourceReference);
+            if (TextUtils.isEmpty(sourceReference) || TextUtils.isEmpty(retainedReference)) continue;
+            orderedProviderArtworkUrls.add(artworkUrl);
+            orderedProviderArtworkReferences.add(retainedReference);
+        }
+        if (!VideoActionArtworkPriority.hasCandidates(preferredTmdbCandidate != null,
+                orderedProviderArtworkUrls)) return;
+        PROVIDER_ARTWORK_SAVE_EXECUTOR.submit(() -> {
+            if (preferredTmdbCandidate != null) {
+                byte[] imageBytes = ArtworkRepository.fetch(preferredTmdbCandidate,
+                        MAX_PROVIDER_ARTWORK_FETCH_MS, null);
+                String tmdbReference = ArtworkRepository.retainDownloadedBytes(
+                        getApplicationContext(), profileId, preferredTmdbCandidate, imageBytes,
+                        providerArtworkRetentionPins(profileId));
+                if (!TextUtils.isEmpty(tmdbReference)) {
+                    SavedTitle current = store.getPlaybackProgress(profileId, stableId);
+                    if (current == null || !TextUtils.equals(current.sourceId, providerId)
+                            || !TextUtils.equals(current.resumeEpisodeId, episodeId)
+                            || !TextUtils.equals(current.resumeEpisodeTitle, episodeTitle)
+                            || current.resumeSeason != season
+                            || current.resumeEpisodeNumber != episodeNumber) return;
+                    if (!TextUtils.equals(current.resumeArtworkRef, tmdbReference)) {
+                        store.compareAndSetResumeArtworkRef(profileId, stableId, providerId,
+                                current.updatedAt, current.resumeEpisodeId,
+                                current.resumeEpisodeTitle, current.resumeSeason,
+                                current.resumeEpisodeNumber, current.resumeArtworkRef,
+                                tmdbReference);
+                    }
+                    return;
+                }
+            }
+            for (int candidateIndex = 0;
+                    candidateIndex < orderedProviderArtworkUrls.size(); candidateIndex++) {
+                String artworkUrl = orderedProviderArtworkUrls.get(candidateIndex);
+                String retainedReference = orderedProviderArtworkReferences.get(candidateIndex);
+                String cachedReference = cacheProviderArtworkFromUrl(profileId, providerId,
+                        artworkUrl, artworkUrl, headers);
+                if (TextUtils.isEmpty(cachedReference)
+                        || !retainProviderArtworkFile(profileId, cachedReference,
+                                retainedReference)) continue;
+
+                SavedTitle current = store.getPlaybackProgress(profileId, stableId);
+                if (current == null || !TextUtils.equals(current.sourceId, providerId)
+                        || !TextUtils.equals(current.resumeEpisodeId, episodeId)
+                        || !TextUtils.equals(current.resumeEpisodeTitle, episodeTitle)
+                        || current.resumeSeason != season
+                        || current.resumeEpisodeNumber != episodeNumber) return;
+                if (ArtworkRepository.isLibraryReferenceForProfile(profileId,
+                        current.resumeArtworkRef)
+                        && isProviderLibraryArtworkFileAvailable(current.resumeArtworkRef)
+                        && VideoActionArtworkPriority.shouldKeepCurrent(
+                                current.resumeArtworkRef, preferredTmdbReference,
+                                titlePosterReference, orderedProviderArtworkReferences,
+                                candidateIndex)) return;
+                store.compareAndSetResumeArtworkRef(profileId, stableId, providerId,
+                        current.updatedAt, current.resumeEpisodeId, current.resumeEpisodeTitle,
+                        current.resumeSeason, current.resumeEpisodeNumber,
+                        current.resumeArtworkRef, retainedReference);
+                return;
+            }
+        });
+    }
+
+    private Set<String> providerArtworkRetentionPins(String profileId) {
+        LinkedHashSet<String> pinned = new LinkedHashSet<>();
+        if (libraryStore == null || TextUtils.isEmpty(profileId)) return pinned;
+        for (SavedTitle title : libraryStore.getSavedTitles(profileId)) {
+            pinProviderArtworkReference(pinned, profileId, title.posterUrl);
+            pinProviderArtworkReference(pinned, profileId, title.resumeArtworkRef);
+        }
+        for (SavedTitle progress : libraryStore.getContinueWatching(profileId, Integer.MAX_VALUE)) {
+            pinProviderArtworkReference(pinned, profileId, progress.posterUrl);
+            pinProviderArtworkReference(pinned, profileId, progress.resumeArtworkRef);
+        }
+        return pinned;
+    }
+
+    private void pinProviderArtworkReference(Set<String> pinned, String profileId,
+            String reference) {
+        if (pinned != null && ArtworkRepository.isLibraryReferenceForProfile(profileId, reference)) {
+            pinned.add(reference);
+        }
     }
 
     private long videoActionResultNumber(Bundle extras, String... names) {
@@ -13946,6 +14307,7 @@ public final class OrbitShellActivity extends Activity implements
                 providerDetailsStartOver);
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void launchProviderPlayback(MediaProvider provider,
             com.auras.orbit.providers.MediaItem item, ProviderPlaybackCandidate candidate,
             boolean singleMirror, boolean startOver) {
@@ -14110,7 +14472,8 @@ public final class OrbitShellActivity extends Activity implements
                             series.overview, titlePosterRef, "", titleArtworkRef,
                             series.imdbId, providerMediaMalId(series), series.detailUrl,
                             "", series.score, series.logoUrl, series.posterHeaders,
-                            series.posterUrl, series.posterHeaders);
+                            series.posterUrl, series.posterHeaders,
+                            providerSeriesFallbackArtworkUrl(series));
             com.auras.orbit.player.PlaybackRequest.EpisodeMetadata episodeMetadata =
                     new com.auras.orbit.player.PlaybackRequest.EpisodeMetadata(episode.stableId,
                             episode.title, episode.season, episode.number, episodeArtworkRef,
@@ -14152,7 +14515,7 @@ public final class OrbitShellActivity extends Activity implements
             providerDetailsHandoffPending = true;
             try {
                 request.activateProviderHooks(providerOperationCoordinator);
-                startActivity(OrbitPlayerActivity.createPlaybackIntent(this, request, provider));
+                launchResolvedProviderPlayback(request, provider);
                 providerDetailsStartOver = false;
             } catch (RuntimeException error) {
                 providerDetailsStartOver = false;
@@ -14166,6 +14529,12 @@ public final class OrbitShellActivity extends Activity implements
             providerDetailsStatus = "Orbit could not hand this episode stream to its player.";
             renderProviderResultsPreservingViewport();
         }
+    }
+
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
+    private void launchResolvedProviderPlayback(
+            com.auras.orbit.player.PlaybackRequest request, MediaProvider provider) {
+        startActivity(OrbitPlayerActivity.createPlaybackIntent(this, request, provider));
     }
 
     private boolean containsPlaybackSource(
@@ -14662,6 +15031,7 @@ public final class OrbitShellActivity extends Activity implements
         return createProviderPlaybackCandidate(provider, candidate, index, providerSubtitles, 0);
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private ProviderPlaybackCandidate createProviderPlaybackCandidate(MediaProvider provider,
             com.auras.orbit.providers.ProviderLinkCandidate candidate, int index,
             List<com.auras.orbit.providers.ProviderSubtitleCandidate> providerSubtitles,
@@ -14896,8 +15266,10 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private URI parseProviderHttpUri(String value) {
-        if (TextUtils.isEmpty(value) || value.contains("\\")
-                || value.chars().anyMatch(Character::isWhitespace)) return null;
+        if (TextUtils.isEmpty(value) || value.contains("\\")) return null;
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isWhitespace(value.charAt(index))) return null;
+        }
         try {
             URI uri = new URI(value);
             String scheme = uri.getScheme();
@@ -17342,9 +17714,9 @@ public final class OrbitShellActivity extends Activity implements
         addFocusLift(menu, 1.08f);
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                 dp(television ? 28 : 27), dp(television ? 28 : 27),
-                Gravity.TOP | Gravity.RIGHT);
+                Gravity.TOP | Gravity.END);
         params.topMargin = dp(6);
-        params.rightMargin = dp(6);
+        params.setMarginEnd(dp(6));
         artwork.addView(menu, params);
     }
 
@@ -17455,8 +17827,8 @@ public final class OrbitShellActivity extends Activity implements
             image.setScaleType(ImageView.ScaleType.CENTER_CROP);
             image.setBackgroundColor(panelColor);
             FrameLayout.LayoutParams imageParams = new FrameLayout.LayoutParams(
-                    dp(television ? 17 : 17), dp(television ? 29 : 29), Gravity.TOP | Gravity.LEFT);
-            imageParams.leftMargin = dp(shown * (television ? 9 : 9));
+                    dp(television ? 17 : 17), dp(television ? 29 : 29), Gravity.TOP | Gravity.START);
+            imageParams.setMarginStart(dp(shown * (television ? 9 : 9)));
             imageParams.topMargin = dp(shown == 1 ? 6 : 3);
             artwork.addView(image, imageParams);
             requestPosterImage(image, title.posterUrl);
@@ -17847,13 +18219,29 @@ public final class OrbitShellActivity extends Activity implements
     private String providerResumeArtworkReference(String profileId,
             String providerId, String artworkUrl, String headerOriginUrl,
             Map<String, String> headers) {
+        return providerResumeArtworkReference(profileId, providerId, artworkUrl,
+                headerOriginUrl, headers, true);
+    }
+
+    private String providerExistingResumeArtworkReference(String profileId,
+            String providerId, String artworkUrl, String headerOriginUrl,
+            Map<String, String> headers) {
+        return providerResumeArtworkReference(profileId, providerId, artworkUrl,
+                headerOriginUrl, headers, false);
+    }
+
+    private String providerResumeArtworkReference(String profileId,
+            String providerId, String artworkUrl, String headerOriginUrl,
+            Map<String, String> headers, boolean retainMissingArtwork) {
         if (isProviderLibraryArtworkReference(artworkUrl)) {
-            return isProviderLibraryArtworkFileAvailable(artworkUrl) ? artworkUrl : "";
+            return ArtworkRepository.isLibraryReferenceForProfile(profileId, artworkUrl)
+                    && isProviderLibraryArtworkFileAvailable(artworkUrl) ? artworkUrl : "";
         }
         String sourceReference = providerArtworkReference(profileId, providerId, artworkUrl);
         String retainedReference = providerLibraryArtworkReference(profileId, sourceReference);
         if (TextUtils.isEmpty(sourceReference) || TextUtils.isEmpty(retainedReference)) return "";
         if (!isProviderLibraryArtworkFileAvailable(retainedReference)) {
+            if (!retainMissingArtwork) return "";
             boolean accepted = PROVIDER_ARTWORK_SAVE_EXECUTOR.submit(() -> {
                 String cachedReference = cacheProviderArtworkFromUrl(profileId, providerId,
                         artworkUrl, headerOriginUrl, headers);
@@ -18572,11 +18960,19 @@ public final class OrbitShellActivity extends Activity implements
 
     private static final class FolderDownloadIconView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path folder = new Path();
         private final int iconColor;
 
         FolderDownloadIconView(Context context, int iconColor) {
             super(context);
             this.iconColor = iconColor;
+            folder.moveTo(3, 6.5f);
+            folder.lineTo(8.5f, 6.5f);
+            folder.lineTo(10.5f, 9);
+            folder.lineTo(21, 9);
+            folder.lineTo(21, 19);
+            folder.lineTo(3, 19);
+            folder.close();
             setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
 
@@ -18594,14 +18990,6 @@ public final class OrbitShellActivity extends Activity implements
             paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStrokeJoin(Paint.Join.ROUND);
 
-            Path folder = new Path();
-            folder.moveTo(3, 6.5f);
-            folder.lineTo(8.5f, 6.5f);
-            folder.lineTo(10.5f, 9);
-            folder.lineTo(21, 9);
-            folder.lineTo(21, 19);
-            folder.lineTo(3, 19);
-            folder.close();
             canvas.drawPath(folder, paint);
             canvas.drawLine(12, 10.5f, 12, 15.5f, paint);
             canvas.drawLine(9.5f, 13.5f, 12, 16, paint);
@@ -18612,11 +19000,15 @@ public final class OrbitShellActivity extends Activity implements
 
     private static final class OfflineReadyCircleCheckView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path check = new Path();
         private final int iconColor;
 
         OfflineReadyCircleCheckView(Context context, int iconColor) {
             super(context);
             this.iconColor = iconColor;
+            check.moveTo(3.8f, 6.1f);
+            check.lineTo(5.25f, 7.55f);
+            check.lineTo(8.35f, 4.45f);
             setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         }
 
@@ -18634,10 +19026,6 @@ public final class OrbitShellActivity extends Activity implements
             paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStrokeJoin(Paint.Join.ROUND);
             canvas.drawCircle(6f, 6f, 4.35f, paint);
-            Path check = new Path();
-            check.moveTo(3.8f, 6.1f);
-            check.lineTo(5.25f, 7.55f);
-            check.lineTo(8.35f, 4.45f);
             canvas.drawPath(check, paint);
             canvas.restore();
         }
@@ -19046,7 +19434,7 @@ public final class OrbitShellActivity extends Activity implements
             render();
         });
         back.setTag("downloads_queue_back");
-        back.setText("Back to Downloads");
+        back.setText(R.string.downloads_back);
         back.setTextColor(accentColor);
         Drawable queueBackIcon = back.getCompoundDrawablesRelative()[0];
         if (queueBackIcon != null) queueBackIcon.setTint(accentColor);
@@ -19280,7 +19668,8 @@ public final class OrbitShellActivity extends Activity implements
         actionView.setTag(tag);
         Drawable icon = null;
         if (iconResource != 0) {
-            icon = getDrawable(iconResource);
+            icon = androidx.appcompat.content.res.AppCompatResources
+                    .getDrawable(this, iconResource);
             if (icon != null) {
                 icon = icon.mutate();
                 icon.setTint(restingColor);
@@ -19927,46 +20316,44 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private static final class QueuePosterFallbackArtView extends View {
+        private static final float[] BASE_STOPS = {0f, 0.61f, 1f};
+        private static final int[] HIGHLIGHT_COLORS = {0xa6c9d9d0, 0x00c9d9d0};
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final int[] gradientColors;
+        private final Path diagonalShade = new Path();
+        private final Path silhouette = new Path();
+        private LinearGradient baseGradient;
+        private RadialGradient highlightGradient;
 
         QueuePosterFallbackArtView(Context context, int[] gradientColors) {
             super(context);
             this.gradientColors = gradientColors.clone();
         }
 
-        @Override protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            float width = getWidth();
-            float height = getHeight();
-            if (width <= 0f || height <= 0f) return;
-
-            paint.setShader(new LinearGradient(0f, 0f, width, height, gradientColors,
-                    new float[]{0f, 0.61f, 1f}, Shader.TileMode.CLAMP));
-            canvas.drawRect(0f, 0f, width, height, paint);
-
-            Path diagonalShade = new Path();
+        @Override
+        protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight);
+            if (width <= 0 || height <= 0) {
+                baseGradient = null;
+                highlightGradient = null;
+                return;
+            }
+            baseGradient = new LinearGradient(0f, 0f, width, height, gradientColors,
+                    BASE_STOPS, Shader.TileMode.CLAMP);
+            diagonalShade.reset();
             diagonalShade.moveTo(width * 0.52f, 0f);
             diagonalShade.lineTo(width, height * 0.53f);
             diagonalShade.lineTo(width, height);
             diagonalShade.lineTo(0f, height);
             diagonalShade.close();
-            paint.setShader(null);
-            paint.setColor(0xff131f26);
-            canvas.drawPath(diagonalShade, paint);
-
             float highlightRadius = Math.max(1f, Math.min(width, height) * 0.12f);
-            paint.setShader(new RadialGradient(width * 0.70f, height * 0.28f,
-                    highlightRadius, new int[]{0xa6c9d9d0, 0x00c9d9d0}, null,
-                    Shader.TileMode.CLAMP));
-            canvas.drawRect(0f, 0f, width, height, paint);
-            paint.setShader(null);
-
+            highlightGradient = new RadialGradient(width * 0.70f, height * 0.28f,
+                    highlightRadius, HIGHLIGHT_COLORS, null, Shader.TileMode.CLAMP);
             float silhouetteTop = height * 0.54f;
             float silhouetteHeight = height * 0.46f;
             float silhouetteLeft = -width * 0.10f;
             float silhouetteWidth = width * 1.20f;
-            Path silhouette = new Path();
+            silhouette.reset();
             silhouette.moveTo(silhouetteLeft, silhouetteTop + silhouetteHeight * 0.75f);
             silhouette.lineTo(silhouetteLeft + silhouetteWidth * 0.25f,
                     silhouetteTop + silhouetteHeight * 0.25f);
@@ -19979,6 +20366,25 @@ public final class OrbitShellActivity extends Activity implements
             silhouette.lineTo(silhouetteLeft + silhouetteWidth, height);
             silhouette.lineTo(silhouetteLeft, height);
             silhouette.close();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float width = getWidth();
+            float height = getHeight();
+            if (width <= 0f || height <= 0f) return;
+
+            paint.setShader(baseGradient);
+            canvas.drawRect(0f, 0f, width, height, paint);
+
+            paint.setShader(null);
+            paint.setColor(0xff131f26);
+            canvas.drawPath(diagonalShade, paint);
+
+            paint.setShader(highlightGradient);
+            canvas.drawRect(0f, 0f, width, height, paint);
+            paint.setShader(null);
+
             paint.setColor(0xff141a22);
             canvas.drawPath(silhouette, paint);
         }
@@ -19992,10 +20398,8 @@ public final class OrbitShellActivity extends Activity implements
         progress.setIndeterminate(!knownTotal);
         if (knownTotal) progress.setProgress((int) Math.max(0L, Math.min(1000L,
                 item.bytesDownloaded * 1000L / item.totalBytes)));
-        if (Build.VERSION.SDK_INT >= 21) {
-            progress.setProgressTintList(android.content.res.ColorStateList.valueOf(accentColor));
-            progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(accentColor));
-        }
+        progress.setProgressTintList(android.content.res.ColorStateList.valueOf(accentColor));
+        progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(accentColor));
         return progress;
     }
 
@@ -20706,6 +21110,7 @@ public final class OrbitShellActivity extends Activity implements
         page.addView(split, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void addSettingsDetail(LinearLayout page, String category, Profile profile) {
         if (isTelevision) {
             page.addView(text(category, 16, textColor, true,
@@ -20714,7 +21119,7 @@ public final class OrbitShellActivity extends Activity implements
                     secondaryTextColor, false, TelevisionTextRole.SUPPORTING));
             addSpace(page, 14);
         } else {
-            addEyebrow(page, "SETTINGS  /  " + category.toUpperCase());
+            addEyebrow(page, "SETTINGS  /  " + category.toUpperCase(Locale.ROOT));
             page.addView(text(category, 21, textColor, true));
             addSpace(page, 7);
         }
@@ -21093,7 +21498,7 @@ public final class OrbitShellActivity extends Activity implements
                     tmdbKeyOperationLabel = "Testing TMDB key…";
                     Button save = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
                     save.setEnabled(false);
-                    save.setText("Testing…");
+                    save.setText(R.string.tmdb_key_testing);
                     dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
                     dialog.setCancelable(false);
                     Thread worker = new Thread(() -> {
@@ -21119,7 +21524,7 @@ public final class OrbitShellActivity extends Activity implements
                                 dialog.setCancelable(true);
                                 dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
                                 save.setEnabled(true);
-                                save.setText("Test and save");
+                                save.setText(R.string.tmdb_key_test_and_save);
                                 showOrbitNotice("TMDB key not saved", message);
                             }
                         });
@@ -22097,6 +22502,7 @@ public final class OrbitShellActivity extends Activity implements
         });
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void launchJellyfinSource(Connection connection, MediaItem item,
             PlaybackInfo info, JellyfinModels.PlaybackSource selectedSource) {
         String observerKey = null;
@@ -24286,6 +24692,7 @@ public final class OrbitShellActivity extends Activity implements
         render();
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void showSubtitleStyleDialog(Profile profile) {
         if (!isSubtitleSettingsProfileCurrent(profile)) return;
         String[] rows = {"Text size", "Text color", "Background", "Text outline"};
@@ -24338,6 +24745,7 @@ public final class OrbitShellActivity extends Activity implements
                         style.textScalePercent, style.foregroundColor, value, style.edgeType, style.edgeColor));
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void showSubtitleOutlineDialog(Profile profile) {
         showSubtitleStyleChoice(profile, "Subtitle outline", new String[]{"Outline", "Drop shadow", "None"},
                 new int[]{androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE,
@@ -24400,6 +24808,7 @@ public final class OrbitShellActivity extends Activity implements
         settingsActionRow(parent, icon, title, description, "Manage", tag, action);
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void toggleAutomaticPictureInPictureSetting() {
         if (!OrbitPlayerActivity.isPictureInPictureAvailable(this)) return;
         boolean enabled = OrbitPlayerActivity.isAutomaticPictureInPictureEnabled(this);
@@ -24470,7 +24879,8 @@ public final class OrbitShellActivity extends Activity implements
     private void addIncomingRequestCard(LinearLayout page, boolean television) {
         RequestValidation validation = incomingRequest.validate();
         LinearLayout incoming = card();
-        incoming.addView(statusPill(incomingRequest.getKindLabel().toUpperCase() + " RECEIVED"));
+        incoming.addView(statusPill(incomingRequest.getKindLabel().toUpperCase(Locale.ROOT)
+                + " RECEIVED"));
         addSpace(incoming, 8);
         incoming.addView(text("Review shared content", television ? 18 : 15, textColor, true));
         addSpace(incoming, 6);
@@ -25266,7 +25676,7 @@ public final class OrbitShellActivity extends Activity implements
         AspectRatioFrameLayout still = new AspectRatioFrameLayout(this, 16f / 9f);
         still.setTag("home_continue_art");
         still.setBackgroundColor(0xff111923);
-        still.setClipToOutline(Build.VERSION.SDK_INT >= 21);
+        still.setClipToOutline(true);
         ProviderEpisodeFallbackArtView fallbackArt = new ProviderEpisodeFallbackArtView(this,
                 cardIndex);
         fallbackArt.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -25291,8 +25701,8 @@ public final class OrbitShellActivity extends Activity implements
             badge.setShadowLayer(dp(2), 0, dp(1), Color.BLACK);
             FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP | Gravity.LEFT);
-            badgeParams.leftMargin = dp(6);
+                    Gravity.TOP | Gravity.START);
+            badgeParams.setMarginStart(dp(6));
             badgeParams.topMargin = dp(5);
             still.addView(badge, badgeParams);
         }
@@ -25308,10 +25718,8 @@ public final class OrbitShellActivity extends Activity implements
                         Math.round((double) title.progressMs * 1000d / title.durationMs))));
             }
             progress.setIndeterminate(!knownDuration);
-            if (Build.VERSION.SDK_INT >= 21) {
-                progress.setProgressTintList(ColorStateList.valueOf(accentColor));
-                progress.setProgressBackgroundTintList(ColorStateList.valueOf(0x884b565d));
-            }
+            progress.setProgressTintList(ColorStateList.valueOf(accentColor));
+            progress.setProgressBackgroundTintList(ColorStateList.valueOf(0x884b565d));
             FrameLayout.LayoutParams progressParams = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(4), Gravity.BOTTOM);
             still.addView(progress, progressParams);
@@ -25347,7 +25755,7 @@ public final class OrbitShellActivity extends Activity implements
         AspectRatioFrameLayout still = new AspectRatioFrameLayout(this, 16f / 9f);
         still.setTag("home_continue_art");
         still.setBackgroundColor(0xff111923);
-        still.setClipToOutline(Build.VERSION.SDK_INT >= 21);
+        still.setClipToOutline(true);
         ProviderEpisodeFallbackArtView fallbackArt = new ProviderEpisodeFallbackArtView(this,
                 cardIndex);
         fallbackArt.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -25372,8 +25780,8 @@ public final class OrbitShellActivity extends Activity implements
             badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP | Gravity.LEFT);
-            badgeParams.leftMargin = dp(6);
+                    Gravity.TOP | Gravity.START);
+            badgeParams.setMarginStart(dp(6));
             badgeParams.topMargin = dp(5);
             still.addView(badge, badgeParams);
         }
@@ -25389,10 +25797,8 @@ public final class OrbitShellActivity extends Activity implements
                         Math.round((double) title.progressMs * 1000d / title.durationMs))));
             }
             progress.setIndeterminate(!knownDuration);
-            if (Build.VERSION.SDK_INT >= 21) {
-                progress.setProgressTintList(ColorStateList.valueOf(accentColor));
-                progress.setProgressBackgroundTintList(ColorStateList.valueOf(0x884b565d));
-            }
+            progress.setProgressTintList(ColorStateList.valueOf(accentColor));
+            progress.setProgressBackgroundTintList(ColorStateList.valueOf(0x884b565d));
             still.addView(progress, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(4), Gravity.BOTTOM));
         }
@@ -25436,10 +25842,21 @@ public final class OrbitShellActivity extends Activity implements
     private String homeContinueWatchingArtworkReference(SavedTitle title, String profileId) {
         if (title == null) return "";
         String resumeReference = title.resumeArtworkRef;
-        if (isAvailableLibraryArtworkReference(resumeReference)) return resumeReference;
+        if (isAvailableLibraryArtworkReference(profileId, resumeReference)) return resumeReference;
 
-        String titleArtwork = title.posterUrl == null ? "" : title.posterUrl.trim();
-        if (isAvailableLibraryArtworkReference(titleArtwork)) return titleArtwork;
+        String titleArtwork = homeContinueWatchingPosterReference(title, profileId,
+                title.posterUrl);
+        if (!TextUtils.isEmpty(titleArtwork)) return titleArtwork;
+        if (TextUtils.equals(title.posterUrl, title.savedPosterFallbackUrl)) return "";
+        return homeContinueWatchingPosterReference(title, profileId,
+                title.savedPosterFallbackUrl);
+    }
+
+    private String homeContinueWatchingPosterReference(SavedTitle title, String profileId,
+            String rawPosterUrl) {
+        if (title == null) return "";
+        String titleArtwork = rawPosterUrl == null ? "" : rawPosterUrl.trim();
+        if (isAvailableLibraryArtworkReference(profileId, titleArtwork)) return titleArtwork;
         if (isProviderArtworkReference(titleArtwork)
                 && isProviderArtworkCacheFileAvailable(titleArtwork)) return titleArtwork;
         if (hasHttpArtworkUrl(titleArtwork) && hasCachedArtworkVariant(titleArtwork)) {
@@ -25460,7 +25877,7 @@ public final class OrbitShellActivity extends Activity implements
                         if (retainProviderArtworkFile(profileId, sourceReference,
                                 retainedReference)) {
                             libraryStore.compareAndSetResumeArtworkRef(profileId, title.stableId,
-                                    title.updatedAt, title.resumeEpisodeId,
+                                    title.sourceId, title.updatedAt, title.resumeEpisodeId,
                                     title.resumeEpisodeTitle, title.resumeSeason,
                                     title.resumeEpisodeNumber, title.resumeArtworkRef,
                                     retainedReference);
@@ -25517,8 +25934,8 @@ public final class OrbitShellActivity extends Activity implements
         return "https://image.tmdb.org/t/p/" + imagePath;
     }
 
-    private boolean isAvailableLibraryArtworkReference(String reference) {
-        return isProviderLibraryArtworkReference(reference)
+    private boolean isAvailableLibraryArtworkReference(String profileId, String reference) {
+        return ArtworkRepository.isLibraryReferenceForProfile(profileId, reference)
                 && isProviderLibraryArtworkFileAvailable(reference);
     }
 
@@ -26105,7 +26522,8 @@ public final class OrbitShellActivity extends Activity implements
                     provider, item);
             if (!TextUtils.isEmpty(artworkRef)) {
                 libraryStore.compareAndSetResumeArtworkRef(providerDetailsProfileId,
-                        progress.stableId, progress.updatedAt, progress.resumeEpisodeId,
+                        progress.stableId, provider.descriptor().id, progress.updatedAt,
+                        progress.resumeEpisodeId,
                         progress.resumeEpisodeTitle, progress.resumeSeason,
                         progress.resumeEpisodeNumber, progress.resumeArtworkRef, artworkRef);
             }
@@ -26137,7 +26555,8 @@ public final class OrbitShellActivity extends Activity implements
                 ? episodeArtworkRef : seriesArtworkRef;
         if (!TextUtils.isEmpty(artworkRef)) {
             libraryStore.compareAndSetResumeArtworkRef(providerDetailsProfileId,
-                    progress.stableId, progress.updatedAt, progress.resumeEpisodeId,
+                    progress.stableId, provider.descriptor().id, progress.updatedAt,
+                    progress.resumeEpisodeId,
                     progress.resumeEpisodeTitle, progress.resumeSeason,
                     progress.resumeEpisodeNumber, progress.resumeArtworkRef, artworkRef);
         }
@@ -26341,7 +26760,8 @@ public final class OrbitShellActivity extends Activity implements
                         TelevisionTextRole.ACTION), secondaryTextColor, true);
         actionText.setGravity(Gravity.CENTER);
         if (trailingChevron) {
-            Drawable arrow = getDrawable(R.drawable.orbit_chevron_right);
+            Drawable arrow = androidx.appcompat.content.res.AppCompatResources
+                    .getDrawable(this, R.drawable.orbit_chevron_right);
             if (arrow != null) {
                 arrow.setTint(CHEVRON_COLOR);
                 int iconSize = dp(compactDownloadsRow ? 7 : 10);
@@ -26550,7 +26970,8 @@ public final class OrbitShellActivity extends Activity implements
         button.setPadding(dp(13), dp(6), dp(13), dp(6));
         button.setGravity(Gravity.CENTER);
         if (backNavigation) {
-            Drawable backIcon = getDrawable(R.drawable.orbit_chevron_left);
+            Drawable backIcon = androidx.appcompat.content.res.AppCompatResources
+                    .getDrawable(this, R.drawable.orbit_chevron_left);
             if (backIcon != null) {
                 backIcon.setTint(CHEVRON_COLOR);
                 backIcon.setBounds(0, 0, dp(9), dp(9));
@@ -26769,7 +27190,7 @@ public final class OrbitShellActivity extends Activity implements
             View spacer = new View(this);
             row.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
             TextView label = text("PHONE  ·  TV", 10, secondaryTextColor, true);
-            label.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
+            label.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
             row.addView(label);
         }
         return row;
@@ -26848,7 +27269,8 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     /** A provider logo that reveals itself only after the artwork request returns a bitmap. */
-    private static final class ProviderTitleLogoImageView extends ImageView {
+    private static final class ProviderTitleLogoImageView
+            extends androidx.appcompat.widget.AppCompatImageView {
         private final Runnable onBitmapLoaded;
 
         ProviderTitleLogoImageView(Context context, Runnable onBitmapLoaded) {
@@ -26937,30 +27359,42 @@ public final class OrbitShellActivity extends Activity implements
 
     /** Abstract art used only for the empty Home hero, based on the accepted art-a gradient. */
     private static final class HomeEmptyArtView extends View {
+        private static final int[] BASE_COLORS = {
+                0xff1b3440, 0xff526b6c, 0xff544b52, 0xff131a22};
+        private static final float[] BASE_STOPS = {0f, 0.34f, 0.67f, 1f};
+        private static final int[] HIGHLIGHT_COLORS = {0xcfe6d09e, 0x42e6d09e, 0x00e6d09e};
+        private static final float[] HIGHLIGHT_STOPS = {0f, 0.48f, 1f};
+        private static final int[] DISTANT_COLORS = {0xff334551, 0xff1c2934};
+        private static final int[] FOREGROUND_COLORS = {0xff15212a, 0xff0a1016};
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path distantRidge = new Path();
+        private final Path foregroundRidge = new Path();
+        private LinearGradient baseGradient;
+        private RadialGradient highlightGradient;
+        private LinearGradient distantGradient;
+        private LinearGradient foregroundGradient;
 
         HomeEmptyArtView(Activity context) {
             super(context);
         }
 
         @Override
-        protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            float width = getWidth();
-            float height = getHeight();
-            if (width <= 0 || height <= 0) return;
-
-            paint.setShader(new LinearGradient(0, 0, width, height,
-                    new int[]{0xff1b3440, 0xff526b6c, 0xff544b52, 0xff131a22},
-                    new float[]{0f, 0.34f, 0.67f, 1f}, Shader.TileMode.CLAMP));
-            canvas.drawRect(0, 0, width, height, paint);
-
-            paint.setShader(new RadialGradient(width * 0.77f, height * 0.27f, width * 0.15f,
-                    new int[]{0xcfe6d09e, 0x42e6d09e, 0x00e6d09e},
-                    new float[]{0f, 0.48f, 1f}, Shader.TileMode.CLAMP));
-            canvas.drawCircle(width * 0.77f, height * 0.27f, width * 0.15f, paint);
-
-            Path distantRidge = new Path();
+        protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight);
+            if (width <= 0 || height <= 0) {
+                baseGradient = null;
+                highlightGradient = null;
+                distantGradient = null;
+                foregroundGradient = null;
+                return;
+            }
+            baseGradient = new LinearGradient(0, 0, width, height, BASE_COLORS,
+                    BASE_STOPS, Shader.TileMode.CLAMP);
+            float highlightRadius = width * 0.15f;
+            highlightGradient = new RadialGradient(width * 0.77f, height * 0.27f,
+                    highlightRadius, HIGHLIGHT_COLORS, HIGHLIGHT_STOPS,
+                    Shader.TileMode.CLAMP);
+            distantRidge.reset();
             distantRidge.moveTo(0, height);
             distantRidge.lineTo(0, height * 0.78f);
             distantRidge.lineTo(width * 0.14f, height * 0.43f);
@@ -26972,11 +27406,9 @@ public final class OrbitShellActivity extends Activity implements
             distantRidge.lineTo(width, height * 0.34f);
             distantRidge.lineTo(width, height);
             distantRidge.close();
-            paint.setShader(new LinearGradient(0, height * 0.3f, width, height,
-                    new int[]{0xff334551, 0xff1c2934}, null, Shader.TileMode.CLAMP));
-            canvas.drawPath(distantRidge, paint);
-
-            Path foregroundRidge = new Path();
+            distantGradient = new LinearGradient(0, height * 0.3f, width, height,
+                    DISTANT_COLORS, null, Shader.TileMode.CLAMP);
+            foregroundRidge.reset();
             foregroundRidge.moveTo(0, height);
             foregroundRidge.lineTo(0, height * 0.56f);
             foregroundRidge.lineTo(width * 0.19f, height * 0.37f);
@@ -26986,18 +27418,8 @@ public final class OrbitShellActivity extends Activity implements
             foregroundRidge.lineTo(width, height * 0.28f);
             foregroundRidge.lineTo(width, height);
             foregroundRidge.close();
-            paint.setShader(new LinearGradient(0, height * 0.3f, 0, height,
-                    new int[]{0xff15212a, 0xff0a1016}, null, Shader.TileMode.CLAMP));
-            canvas.drawPath(foregroundRidge, paint);
-            paint.setShader(null);
-        }
-    }
-
-    private static final class HomeHeroShadeView extends View {
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-
-        HomeHeroShadeView(Activity context) {
-            super(context);
+            foregroundGradient = new LinearGradient(0, height * 0.3f, 0, height,
+                    FOREGROUND_COLORS, null, Shader.TileMode.CLAMP);
         }
 
         @Override
@@ -27005,12 +27427,58 @@ public final class OrbitShellActivity extends Activity implements
             super.onDraw(canvas);
             float width = getWidth();
             float height = getHeight();
-            paint.setShader(new LinearGradient(0, 0, width, 0,
-                    new int[]{0xee080b10, 0xa8080b10, 0x25080b10},
-                    new float[]{0f, 0.48f, 1f}, Shader.TileMode.CLAMP));
+            if (width <= 0 || height <= 0) return;
+
+            paint.setShader(baseGradient);
             canvas.drawRect(0, 0, width, height, paint);
-            paint.setShader(new LinearGradient(0, height, 0, height * 0.92f,
-                    new int[]{0x3006090d, 0x0006090d}, null, Shader.TileMode.CLAMP));
+
+            paint.setShader(highlightGradient);
+            canvas.drawCircle(width * 0.77f, height * 0.27f, width * 0.15f, paint);
+
+            paint.setShader(distantGradient);
+            canvas.drawPath(distantRidge, paint);
+
+            paint.setShader(foregroundGradient);
+            canvas.drawPath(foregroundRidge, paint);
+            paint.setShader(null);
+        }
+    }
+
+    private static final class HomeHeroShadeView extends View {
+        private static final int[] HORIZONTAL_COLORS = {
+                0xee080b10, 0xa8080b10, 0x25080b10};
+        private static final float[] HORIZONTAL_STOPS = {0f, 0.48f, 1f};
+        private static final int[] BOTTOM_COLORS = {0x3006090d, 0x0006090d};
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private LinearGradient horizontalShade;
+        private LinearGradient bottomShade;
+
+        HomeHeroShadeView(Activity context) {
+            super(context);
+        }
+
+        @Override
+        protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+            super.onSizeChanged(width, height, oldWidth, oldHeight);
+            if (width <= 0 || height <= 0) {
+                horizontalShade = null;
+                bottomShade = null;
+                return;
+            }
+            horizontalShade = new LinearGradient(0, 0, width, 0, HORIZONTAL_COLORS,
+                    HORIZONTAL_STOPS, Shader.TileMode.CLAMP);
+            bottomShade = new LinearGradient(0, height, 0, height * 0.92f,
+                    BOTTOM_COLORS, null, Shader.TileMode.CLAMP);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float width = getWidth();
+            float height = getHeight();
+            paint.setShader(horizontalShade);
+            canvas.drawRect(0, 0, width, height, paint);
+            paint.setShader(bottomShade);
             canvas.drawRect(0, 0, width, height, paint);
             paint.setShader(null);
         }

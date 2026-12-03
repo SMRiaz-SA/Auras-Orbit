@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 
+import androidx.core.provider.DocumentsContractCompat;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
@@ -176,7 +177,7 @@ public final class DownloadQueueTwoTreeTransferInstrumentationTest {
 
     private static void assertExactTree(Uri tree, String expectedDocumentId, String label) {
         assertTrue(label + " must be a Storage Access Framework tree URI",
-                DocumentsContract.isTreeUri(tree));
+                DocumentsContractCompat.isTreeUri(tree));
         assertEquals(label + " must use the external-storage documents provider",
                 "com.android.externalstorage.documents", tree.getAuthority());
         assertEquals(label + " must identify only its exact picker fixture folder",
@@ -258,7 +259,7 @@ public final class DownloadQueueTwoTreeTransferInstrumentationTest {
         assertEquals("file URI authority must match the assigned tree",
                 expectedTree.getAuthority(), file.getAuthority());
         assertTrue("file URI must retain the selected SAF tree identity",
-                DocumentsContract.isTreeUri(file));
+                DocumentsContractCompat.isTreeUri(file));
         assertEquals("file URI must resolve under the exact assigned tree document ID",
                 DocumentsContract.getTreeDocumentId(expectedTree),
                 DocumentsContract.getTreeDocumentId(file));

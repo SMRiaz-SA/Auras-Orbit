@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 
+import androidx.media3.common.util.UnstableApi;
+
 import com.auras.orbit.providers.Cs3PlaybackHooks;
 import com.auras.orbit.providers.ProviderLinkCandidate;
 import com.auras.orbit.providers.ProviderLinkResult;
@@ -31,6 +33,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import androidx.annotation.OptIn;
 
 /**
  * Versioned, in-process contract for handing resolved media playback to Orbit's player.
@@ -157,6 +160,7 @@ public final class PlaybackRequest {
     }
 
     /** Create an explicit non-exported Activity handoff. */
+    @OptIn(markerClass = UnstableApi.class)
     public Intent intent(Context context) {
         validateInProcessSourceMetadataBudget();
         return OrbitPlayerActivity.createPlaybackIntent(context, this);
@@ -480,7 +484,7 @@ public final class PlaybackRequest {
     private static URI providerHttpUri(String value) {
         if (value == null || value.length() > MAX_PROVIDER_URI_CHARS || value.trim().isEmpty()
                 || value.contains("\\")
-                || value.chars().anyMatch(Character::isWhitespace)) return null;
+                || containsWhitespace(value)) return null;
         try {
             URI uri = new URI(value);
             String scheme = uri.getScheme();
@@ -617,6 +621,7 @@ public final class PlaybackRequest {
     }
 
     /** Parse only the versioned string extra. Invalid requests return null and disclose no URL data. */
+    @OptIn(markerClass = UnstableApi.class)
     public static PlaybackRequest fromIntent(Intent intent) {
         if (intent == null) return null;
         try {
@@ -1034,9 +1039,16 @@ public final class PlaybackRequest {
         return result;
     }
 
+    private static boolean containsWhitespace(String value) {
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isWhitespace(value.charAt(index))) return true;
+        }
+        return false;
+    }
+
     private static Uri safeUri(String value) {
         String source = required(value, "uri", MAX_PROVIDER_URI_CHARS);
-        if (source.contains("\\") || source.chars().anyMatch(Character::isWhitespace)) {
+        if (source.contains("\\") || containsWhitespace(source)) {
             throw new IllegalArgumentException("Invalid media URI.");
         }
         try {
@@ -1131,6 +1143,24 @@ public final class PlaybackRequest {
         }
     }
 
+    /** Provider series artwork may be handed off transiently to retain a resume-card fallback. */
+    public static boolean isSafeProviderArtworkFallbackUrl(String value) {
+        if (value == null || value.isEmpty() || value.length() > 8192) return false;
+        try {
+            URI uri = new URI(value.trim());
+            String scheme = uri.getScheme();
+            if (scheme == null || uri.getHost() == null || uri.getHost().isEmpty()
+                    || uri.getRawUserInfo() != null || uri.getRawFragment() != null
+                    || uri.getPort() == 0 || uri.getPort() > 65535
+                    || !("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))) {
+                return false;
+            }
+            return !("http".equalsIgnoreCase(scheme) && uri.getRawQuery() != null);
+        } catch (URISyntaxException invalidUrl) {
+            return false;
+        }
+    }
+
     /** Apply supplied artwork headers only to the exact HTTPS origin that supplied them. */
     public static boolean isSameHttpsArtworkOrigin(String artworkUrl, String headerOrigin) {
         if (artworkUrl == null || headerOrigin == null) return false;
@@ -1203,7 +1233,7 @@ public final class PlaybackRequest {
     public static final class MediaMetadata {
         public final String stableId, providerId, title, mediaType, year, summary, posterUri,
                 creator, resumeArtworkRef, imdbId, detailUrl, releaseDate, rating, logoUri,
-                logoHeaderOrigin;
+                logoHeaderOrigin, providerFallbackArtworkUrl;
         public final Map<String, String> logoHeaders;
         /** Sanitized provider poster headers, applied only to the episode URL's own origin. */
         public final Map<String, String> posterHeaders;
@@ -1257,6 +1287,16 @@ public final class PlaybackRequest {
                 String releaseDate, String rating, String logoUri,
                 Map<String, String> logoHeaders, String logoHeaderOrigin,
                 Map<String, String> posterHeaders) {
+            this(stableId, providerId, title, mediaType, year, summary, posterUri, creator,
+                    resumeArtworkRef, imdbId, malId, detailUrl, releaseDate, rating, logoUri,
+                    logoHeaders, logoHeaderOrigin, posterHeaders, "");
+        }
+        public MediaMetadata(String stableId, String providerId, String title, String mediaType,
+                String year, String summary, String posterUri, String creator,
+                String resumeArtworkRef, String imdbId, int malId, String detailUrl,
+                String releaseDate, String rating, String logoUri,
+                Map<String, String> logoHeaders, String logoHeaderOrigin,
+                Map<String, String> posterHeaders, String providerFallbackArtworkUrl) {
             this.stableId = identity(stableId, "stableId", 256);
             this.providerId = optional(providerId, "providerId", 256);
             this.title = required(title, "title", 512);
@@ -1282,6 +1322,13 @@ public final class PlaybackRequest {
             this.logoHeaders = safeLogoHeaders(logoHeaders, this.logoUri,
                     this.logoHeaderOrigin);
             this.posterHeaders = safeArtworkHeaders(posterHeaders);
+            String safeFallbackArtwork = optional(providerFallbackArtworkUrl,
+                    "provider fallback artwork URL", 8192);
+            if (!safeFallbackArtwork.isEmpty()
+                    && !isSafeProviderArtworkFallbackUrl(safeFallbackArtwork)) {
+                throw new IllegalArgumentException("Provider fallback artwork URL is invalid.");
+            }
+            this.providerFallbackArtworkUrl = safeFallbackArtwork;
         }
         private static String optionalTitleLocator(String value) {
             String locator = value == null ? "" : value.trim();
@@ -1400,6 +1447,7 @@ public final class PlaybackRequest {
                 posterHeaderObject.put(entry.getKey(), entry.getValue());
             }
             o.put("posterHeaders", posterHeaderObject);
+            o.put("providerFallbackArtworkUrl", providerFallbackArtworkUrl);
             o.put("malId", malId); return o;
         }
         static MediaMetadata fromJson(JSONObject o) throws JSONException {
@@ -1411,7 +1459,7 @@ public final class PlaybackRequest {
                     o.optString("detailUrl", ""), o.optString("releaseDate", ""),
                     o.optString("rating", ""), o.optString("logoUri", ""),
                     optionalLogoHeaders(o), o.optString("logoHeaderOrigin", ""),
-                    optionalPosterHeaders(o));
+                    optionalPosterHeaders(o), o.optString("providerFallbackArtworkUrl", ""));
         }
 
         private static Map<String, String> optionalLogoHeaders(JSONObject o) throws JSONException {

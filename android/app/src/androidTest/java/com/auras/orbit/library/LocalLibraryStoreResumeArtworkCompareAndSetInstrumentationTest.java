@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import android.content.ContentValues;
 import android.content.Context;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -42,7 +43,8 @@ public final class LocalLibraryStoreResumeArtworkCompareAndSetInstrumentationTes
 
             assertFalse("a late result for S01E04 is rejected after progress moved to S01E05",
                     library.compareAndSetResumeArtworkRef(profileId, stableId,
-                            earlier.updatedAt, earlier.resumeEpisodeId, earlier.resumeEpisodeTitle,
+                            earlier.sourceId, earlier.updatedAt, earlier.resumeEpisodeId,
+                            earlier.resumeEpisodeTitle,
                             earlier.resumeSeason, earlier.resumeEpisodeNumber,
                             earlier.resumeArtworkRef, staleArtwork));
 
@@ -84,13 +86,15 @@ public final class LocalLibraryStoreResumeArtworkCompareAndSetInstrumentationTes
             assertNotNull("the expected progress snapshot exists", expected);
 
             assertTrue("artwork can be attached when the exact progress snapshot still matches",
-                    library.compareAndSetResumeArtworkRef(profileId, stableId, expected.updatedAt,
+                    library.compareAndSetResumeArtworkRef(profileId, stableId, expected.sourceId,
+                            expected.updatedAt,
                             expected.resumeEpisodeId, expected.resumeEpisodeTitle,
                             expected.resumeSeason, expected.resumeEpisodeNumber,
                             expected.resumeArtworkRef, expectedArtwork));
 
             assertFalse("a second result from the consumed empty-artwork snapshot is rejected",
-                    library.compareAndSetResumeArtworkRef(profileId, stableId, expected.updatedAt,
+                    library.compareAndSetResumeArtworkRef(profileId, stableId, expected.sourceId,
+                            expected.updatedAt,
                             expected.resumeEpisodeId, expected.resumeEpisodeTitle,
                             expected.resumeSeason, expected.resumeEpisodeNumber,
                             expected.resumeArtworkRef, artworkReference('c')));
@@ -110,8 +114,131 @@ public final class LocalLibraryStoreResumeArtworkCompareAndSetInstrumentationTes
         }
     }
 
+    @Test
+    public void artworkUpdateCannotCrossProviderWhenStableEpisodeTupleMatches() {
+        Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        LocalLibraryStore library = new LocalLibraryStore(target);
+        String suffix = UUID.randomUUID().toString();
+        String profileId = "resume-art-source-profile-" + suffix;
+        String stableId = "resume-art-source-series-" + suffix;
+        String staleArtwork = artworkReference('d');
+        try {
+            library.saveTitle(profileId, title(stableId));
+            assertTrue(library.recordPlaybackProgress(profileId, title(stableId),
+                    600_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    1, 4, ""));
+            LocalLibraryStore.SavedTitle earlier = library.getPlaybackProgress(profileId, stableId);
+            assertNotNull("the provider's episode progress exists", earlier);
+
+            ContentValues replacementSource = new ContentValues();
+            replacementSource.put("source_id", "replacement-provider");
+            library.getWritableDatabase().update("playback_progress", replacementSource,
+                    "profile_id=? AND stable_id=?", new String[]{profileId, stableId});
+            library.getWritableDatabase().update("saved_titles", replacementSource,
+                    "profile_id=? AND stable_id=?", new String[]{profileId, stableId});
+
+            assertFalse("a late image result cannot cross a provider switch with a matching episode tuple",
+                    library.compareAndSetResumeArtworkRef(profileId, stableId,
+                            earlier.sourceId, earlier.updatedAt, earlier.resumeEpisodeId,
+                            earlier.resumeEpisodeTitle,
+                            earlier.resumeSeason, earlier.resumeEpisodeNumber,
+                            earlier.resumeArtworkRef, staleArtwork));
+            assertEquals("the replacement provider keeps its existing resume art",
+                    "", library.getPlaybackProgress(profileId, stableId).resumeArtworkRef);
+        } finally {
+            library.removeContinueWatching(profileId, stableId);
+            library.removeSavedTitle(profileId, stableId);
+            library.close();
+        }
+    }
+
+    @Test
+    public void recordingSameEpisodeFromAnotherProviderKeepsArtworkOutOfSavedTitle() {
+        Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        LocalLibraryStore library = new LocalLibraryStore(target);
+        String suffix = UUID.randomUUID().toString();
+        String profileId = "resume-art-progress-source-profile-" + suffix;
+        String stableId = "resume-art-progress-source-series-" + suffix;
+        String providerAArtwork = artworkReference('e');
+        String providerBArtwork = artworkReference('9');
+        try {
+            LocalLibraryStore.SavedTitle originalTitle = title(stableId, "provider-a");
+            LocalLibraryStore.SavedTitle replacementTitle = title(stableId, "provider-b");
+            library.saveTitle(profileId, originalTitle);
+            assertTrue(library.recordPlaybackProgress(profileId, originalTitle,
+                    600_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    1, 4, providerAArtwork));
+
+            assertTrue(library.recordPlaybackProgress(profileId, replacementTitle,
+                    120_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    1, 4, providerBArtwork));
+
+            LocalLibraryStore.SavedTitle current = library.getPlaybackProgress(profileId, stableId);
+            assertNotNull("replacement-provider progress exists", current);
+            assertEquals("the new provider owns the progress row", "provider-b", current.sourceId);
+            assertEquals("the replacement provider keeps its own artwork",
+                    providerBArtwork, current.resumeArtworkRef);
+
+            LocalLibraryStore.SavedTitle savedTitle = library.getSavedTitle(profileId, stableId);
+            assertNotNull("the saved list entry remains available", savedTitle);
+            assertEquals("the saved list entry remains owned by its original provider",
+                    "provider-a", savedTitle.sourceId);
+            assertEquals("replacement-provider artwork is not mirrored into the saved entry",
+                    providerAArtwork, savedTitle.resumeArtworkRef);
+            assertEquals("the saved provider's prior progress remains unchanged",
+                    600_000L, savedTitle.progressMs);
+        } finally {
+            library.removeContinueWatching(profileId, stableId);
+            library.removeSavedTitle(profileId, stableId);
+            library.close();
+        }
+    }
+
+    @Test
+    public void playbackArtworkCasSucceedsWhenSavedTitleBelongsToAnotherProvider() {
+        Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        LocalLibraryStore library = new LocalLibraryStore(target);
+        String suffix = UUID.randomUUID().toString();
+        String profileId = "resume-art-cas-split-profile-" + suffix;
+        String stableId = "resume-art-cas-split-series-" + suffix;
+        String expectedArtwork = artworkReference('f');
+        try {
+            LocalLibraryStore.SavedTitle originalTitle = title(stableId, "provider-a");
+            LocalLibraryStore.SavedTitle replacementTitle = title(stableId, "provider-b");
+            library.saveTitle(profileId, originalTitle);
+            assertTrue(library.recordPlaybackProgress(profileId, originalTitle,
+                    600_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    1, 4, ""));
+            assertTrue(library.recordPlaybackProgress(profileId, replacementTitle,
+                    120_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    1, 4, ""));
+            LocalLibraryStore.SavedTitle current = library.getPlaybackProgress(profileId, stableId);
+            assertNotNull("replacement-provider progress exists", current);
+
+            assertTrue("a foreign saved-title projection does not block playback artwork",
+                    library.compareAndSetResumeArtworkRef(profileId, stableId,
+                            current.sourceId, current.updatedAt, current.resumeEpisodeId,
+                            current.resumeEpisodeTitle, current.resumeSeason,
+                            current.resumeEpisodeNumber, current.resumeArtworkRef,
+                            expectedArtwork));
+
+            assertEquals(expectedArtwork,
+                    library.getPlaybackProgress(profileId, stableId).resumeArtworkRef);
+            assertEquals("saved-title projection from another provider is untouched", "",
+                    library.getSavedTitle(profileId, stableId).resumeArtworkRef);
+        } finally {
+            library.removeContinueWatching(profileId, stableId);
+            library.removeSavedTitle(profileId, stableId);
+            library.close();
+        }
+    }
+
     private static LocalLibraryStore.SavedTitle title(String stableId) {
-        return new LocalLibraryStore.SavedTitle(stableId, "fixture-provider",
+        return title(stableId, "fixture-provider");
+    }
+
+    private static LocalLibraryStore.SavedTitle title(String stableId, String sourceId) {
+        return new LocalLibraryStore.SavedTitle(stableId, sourceId,
                 "Star Trek: Strange New Worlds", "SERIES",
                 "https://provider.invalid/title/strange-new-worlds", "", "2022", "");
     }

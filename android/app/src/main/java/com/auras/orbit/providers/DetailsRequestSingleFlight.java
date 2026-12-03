@@ -2,10 +2,11 @@ package com.auras.orbit.providers;
 
 import java.util.Objects;
 import java.util.concurrent.Callable;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Shares an in-flight Details call between subscribers to the *same live provider object*.
@@ -14,7 +15,7 @@ import java.util.concurrent.TimeUnit;
  * and is immediately retryable. The provider reference prevents crossing plugin generations.
  */
 public final class DetailsRequestSingleFlight<T> {
-    private final ConcurrentHashMap<Key, CompletableFuture<T>> active = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Key, Outcome<T>> active = new ConcurrentHashMap<>();
 
     public T execute(Object providerInstance, String profileScope, String providerItemId,
                      Callable<T> operation) throws Exception {
@@ -29,8 +30,8 @@ public final class DetailsRequestSingleFlight<T> {
         Objects.requireNonNull(providerItemId, "provider item id");
         Objects.requireNonNull(operation, "operation");
         final Key key = new Key(providerInstance, profileScope, providerItemId);
-        CompletableFuture<T> ours = new CompletableFuture<>();
-        CompletableFuture<T> shared = active.putIfAbsent(key, ours);
+        Outcome<T> ours = new Outcome<>();
+        Outcome<T> shared = active.putIfAbsent(key, ours);
         if (shared == null) {
             try {
                 T result = operation.call();
@@ -57,6 +58,39 @@ public final class DetailsRequestSingleFlight<T> {
     }
 
     public int activeCount() { return active.size(); }
+
+    /** A small Future-like result cell using APIs available on the app's minimum Android version. */
+    private static final class Outcome<T> {
+        private final CountDownLatch completed = new CountDownLatch(1);
+        private T value;
+        private Throwable failure;
+
+        void complete(T value) {
+            this.value = value;
+            completed.countDown();
+        }
+
+        void completeExceptionally(Throwable failure) {
+            this.failure = failure;
+            completed.countDown();
+        }
+
+        T get() throws InterruptedException, ExecutionException {
+            completed.await();
+            return result();
+        }
+
+        T get(long timeout, TimeUnit unit)
+                throws InterruptedException, ExecutionException, TimeoutException {
+            if (!completed.await(timeout, unit)) throw new TimeoutException();
+            return result();
+        }
+
+        private T result() throws ExecutionException {
+            if (failure != null) throw new ExecutionException(failure);
+            return value;
+        }
+    }
 
     private static final class Key {
         private final Object provider;

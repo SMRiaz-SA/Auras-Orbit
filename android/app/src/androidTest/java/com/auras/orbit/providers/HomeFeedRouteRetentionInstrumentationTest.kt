@@ -209,8 +209,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
         await("the selected hero details request must reach the controlled provider") {
             fixtureApi.selectedHeroDetailsStartedAtMs.get() > 0L
         }
-        val detailsDispatchAfterHomeResponseMs = fixtureApi.selectedHeroDetailsStartedAtMs.get()
-            - fixtureApi.firstHomePageReleasedAtMs.get()
+        val detailsDispatchAfterHomeResponseMs =
+            fixtureApi.selectedHeroDetailsStartedAtMs.get() - fixtureApi.firstHomePageReleasedAtMs.get()
         assertTrue("Orbit should dispatch selected hero details promptly after Home responds; "
                 + "dispatch=" + detailsDispatchAfterHomeResponseMs + "ms",
             detailsDispatchAfterHomeResponseMs in 0L..1_000L)
@@ -238,15 +238,15 @@ class HomeFeedRouteRetentionInstrumentationTest {
             onMain {
                 heroBackgroundReady = fixtureApi.detailsRequests.isNotEmpty()
                     && (readField(shell!!, "homeFeaturedDetailsState")?.let {
-                        readField(it, "backgroundPosterUrl") == HERO_BACKGROUND_URL
+                        readField(it, "backgroundPosterUrl") == fixtureApi.heroBackgroundUrl
                     } == true)
             }
             heroBackgroundReady
         }
-        val controlledProviderDelayMs = fixtureApi.selectedHeroDetailsCompletedAtMs.get()
-            - fixtureApi.selectedHeroDetailsStartedAtMs.get()
-        val orbitApplyDelayMs = SystemClock.elapsedRealtime()
-            - fixtureApi.selectedHeroDetailsReleasedAtMs.get()
+        val controlledProviderDelayMs =
+            fixtureApi.selectedHeroDetailsCompletedAtMs.get() - fixtureApi.selectedHeroDetailsStartedAtMs.get()
+        val orbitApplyDelayMs =
+            SystemClock.elapsedRealtime() - fixtureApi.selectedHeroDetailsReleasedAtMs.get()
         assertTrue("the fixture enforces the controlled provider delay; elapsed="
                 + controlledProviderDelayMs + "ms",
             controlledProviderDelayMs >= CONTROLLED_HERO_DETAILS_DELAY_MS)
@@ -270,8 +270,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
                     && title?.visibility == View.GONE
             }
         }
-        val completeHeroReadyDelayMs = SystemClock.elapsedRealtime()
-            - fixtureApi.selectedHeroDetailsReleasedAtMs.get()
+        val completeHeroReadyDelayMs =
+            SystemClock.elapsedRealtime() - fixtureApi.selectedHeroDetailsReleasedAtMs.get()
         assertTrue("Orbit should render metadata and local artwork shortly after details respond; "
                 + "post-release=" + completeHeroReadyDelayMs + "ms",
             completeHeroReadyDelayMs <= 1_500L)
@@ -441,14 +441,29 @@ class HomeFeedRouteRetentionInstrumentationTest {
         assertEquals("failure and retry each update the same footer once", 2,
             expandedAdapterChanges.count { it == "changed:$HOME_ITEM_COUNT:1" })
 
+        onMain {
+            (rail.layoutManager as? LinearLayoutManager
+                ?: throw AssertionError("the RTL Home rail must keep its linear layout manager"))
+                .scrollToPosition(HOME_ITEM_COUNT / 2)
+        }
+        await("the retry remains in flight while the RTL viewport moves away from its end") {
+            onMainValue {
+                val anchors = horizontalRailViewportAnchors(rail)
+                anchors.isNotEmpty() && anchors.all { it.adapterPosition < HOME_ITEM_COUNT - 1 }
+            }
+        }
+        instrumentation.waitForIdleSync()
         val railViewportBeforeAppend = onMainValue { horizontalRailViewportAnchors(rail) }
         assertFalse("the target rail has visible item anchors before append",
             railViewportBeforeAppend.isEmpty())
+        assertTrue("viewport preservation is measured away from the RTL continuation edge",
+            railViewportBeforeAppend.all { it.adapterPosition < HOME_ITEM_COUNT - 1 })
         fixtureApi.releaseSecondHomePageRetry()
         await("the retry appends unique items and removes its loading footer") {
             rail.adapter?.itemCount == HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT
                 && expandedAdapter.itemCount == HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT
         }
+        instrumentation.waitForIdleSync()
         assertEquals("expanded grid removes one footer before the page append",
             1, expandedAdapterChanges.count { it == "removed:$HOME_ITEM_COUNT:1" })
         assertEquals("expanded grid receives one precise page-two range insert",
@@ -463,7 +478,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
         assertEquals("the expanded grid ends with page-two items and no footer",
             HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT, expandedAdapter.itemCount)
         assertSame("page-two append keeps the same Home page body",
-            homePageBeforePagination, (homeScrollBeforeResult as ViewGroup).getChildAt(0))
+            homePageBeforePagination, homeScrollBeforeResult.getChildAt(0))
         assertSame("page-two append keeps the target RecyclerView mounted",
             rail, findHomeRail(shell!!, LONG_SHELF_TITLE))
         assertSame("page-two append keeps the target adapter mounted",
@@ -475,8 +490,20 @@ class HomeFeedRouteRetentionInstrumentationTest {
         assertTrue("the Home route scroll host remains attached", homeScrollBeforeResult.isAttachedToWindow)
         assertTrue("the target rail remains attached", rail.isAttachedToWindow)
         assertTrue("the sibling rail remains attached", siblingRail.isAttachedToWindow)
-        assertEquals("appending preserves visible RTL item positions and screen bounds",
-            railViewportBeforeAppend, onMainValue { horizontalRailViewportAnchors(rail) })
+        var railViewportAfterAppend = emptyList<RailViewportAnchor>()
+        val viewportRestoreDeadline = SystemClock.uptimeMillis() + 15_000L
+        while (SystemClock.uptimeMillis() < viewportRestoreDeadline) {
+            railViewportAfterAppend = onMainValue { horizontalRailViewportAnchors(rail) }
+            if (railViewportAfterAppend == railViewportBeforeAppend) break
+            SystemClock.sleep(50L)
+        }
+        val homeRailViewRegistered = onMainValue {
+            ((readField(shell!!, "homeRailViews") as? Map<*, *>)?.values
+                ?: emptyList<Any>()).any { it === rail }
+        }
+        assertEquals("appending preserves visible RTL item positions and screen bounds; "
+                + "railRegistered=$homeRailViewRegistered",
+            railViewportBeforeAppend, railViewportAfterAppend)
         assertEquals("the second page is observable as a precise append",
             HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT, rail.adapter?.itemCount)
         assertEquals("the user scroll starts one continuation and its explicit retry",
@@ -815,7 +842,9 @@ class HomeFeedRouteRetentionInstrumentationTest {
     private fun findView(root: View, predicate: (View) -> Boolean): View? {
         if (predicate(root)) return root
         if (root is ViewGroup) for (index in 0 until root.childCount) {
-            findView(root.getChildAt(index), predicate)?.let { return it }
+            // RecyclerView can detach a child after childCount is read while the UI updates.
+            val child = root.getChildAt(index)
+            if (child != null) findView(child, predicate)?.let { return it }
         }
         return null
     }

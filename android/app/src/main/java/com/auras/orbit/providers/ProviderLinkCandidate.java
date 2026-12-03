@@ -123,10 +123,17 @@ public final class ProviderLinkCandidate {
 
     private static String boundedRequired(String value, String field, int maximum) {
         String result = requiredWithin(value, field, maximum);
-        if (result.chars().anyMatch(Character::isWhitespace)) {
+        if (containsWhitespace(result)) {
             throw new IllegalArgumentException("Invalid " + field + ".");
         }
         return result;
+    }
+
+    private static boolean containsWhitespace(String value) {
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isWhitespace(value.charAt(index))) return true;
+        }
+        return false;
     }
 
     private static String requiredWithin(String value, String field, int maximum) {

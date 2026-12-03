@@ -615,9 +615,16 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
     private static String boundedIdentityPart(String value, String label, int max) {
         if (value == null) throw new IllegalArgumentException(label);
         if (value.trim().isEmpty() || value.length() > max
-                || value.chars().anyMatch(Character::isISOControl))
+                || containsIsoControl(value))
             throw new IllegalArgumentException(label);
         return value;
+    }
+
+    private static boolean containsIsoControl(String value) {
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isISOControl(value.charAt(index))) return true;
+        }
+        return false;
     }
 
     public synchronized void put(String profileId, String providerId, String stableId,

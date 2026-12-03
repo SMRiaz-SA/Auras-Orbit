@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Reports the shared player's Jellyfin session without putting credentials in the player intent. */
+@androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 public final class JellyfinPlaybackObserver implements OrbitPlayerActivity.PlaybackObserver {
     private final JellyfinClient client;
     private final Connection connection;

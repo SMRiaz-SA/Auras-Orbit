@@ -12,6 +12,7 @@ import com.lagradost.cloudstream3.metaproviders.createOrbitTmdbClient
 import com.lagradost.cloudstream3.MainActivityKt
 import com.auras.orbit.player.PlaybackDnsPinning
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.downloader.Downloader
@@ -94,8 +95,9 @@ class TmdbTrailerRepository internal constructor(
         for (index in 0 until scanLimit) {
             if (accepted.size >= MAX_TRAILERS) break
             val video = results[index] ?: continue
+            val site: String? = video.site
             if (video.type != VideoType.TRAILER
-                || !video.site?.equals("YouTube", ignoreCase = true).orFalse()) {
+                || !site.equals("YouTube", ignoreCase = true)) {
                 continue
             }
             val key = video.key?.trim().orEmpty()
@@ -124,14 +126,16 @@ class TmdbTrailerRepository internal constructor(
         val id = when (kind) {
             MOVIE -> {
                 if (movies.size != 1 || shows.isNotEmpty()) return null
-                val result = movies.single() ?: return null
-                if (result.media_type != null && result.media_type != "movie") return null
+                val result = movies.firstOrNull() ?: return null
+                val mediaType: String? = result.media_type
+                if (mediaType != null && mediaType != "movie") return null
                 result.id
             }
             SERIES -> {
                 if (shows.size != 1 || movies.isNotEmpty()) return null
-                val result = shows.single() ?: return null
-                if (result.media_type != null && result.media_type != "tv") return null
+                val result = shows.firstOrNull() ?: return null
+                val mediaType: String? = result.media_type
+                if (mediaType != null && mediaType != "tv") return null
                 result.id
             }
             else -> return null
@@ -218,9 +222,10 @@ class TmdbTrailerRepository internal constructor(
             for (index in 0 until scanLimit) {
                 if (candidates.size >= MAX_PLAYABLE_LINKS_PER_VIDEO) break
                 val stream = streams[index] ?: continue
-                if (stream.isVideoOnly) continue
-                val uri = safeYoutubeMediaUri(stream.url) ?: continue
-                val resolution = bounded(stream.resolution, 32)
+                if (stream.isVideoOnly()) continue
+                if (!stream.isUrl()) continue
+                val uri = safeYoutubeMediaUri(stream.content) ?: continue
+                val resolution = bounded(stream.getResolution(), 32)
                 val type = when {
                     uri.rawPath?.endsWith(".m3u8", ignoreCase = true) == true -> "M3U8"
                     uri.rawPath?.endsWith(".mpd", ignoreCase = true) == true -> "DASH"
@@ -592,7 +597,7 @@ private class OrbitTrailerNewPipeDownloader : Downloader() {
             if ((requestBody?.size ?: 0) > MAX_REQUEST_BODY_BYTES) {
                 throw IOException("YouTube trailer request body exceeded its size limit")
             }
-            val body = requestBody?.let { okhttp3.RequestBody.create(null, it) }
+            val body = requestBody?.toRequestBody(null)
             val builder = okhttp3.Request.Builder()
                 .url(currentUrl.toASCIIString())
                 .method(method, body)
@@ -634,10 +639,10 @@ private class OrbitTrailerNewPipeDownloader : Downloader() {
                         return@use
                     }
                     val responseBody = response.body
-                    if (responseBody != null && responseBody.contentLength() > MAX_RESPONSE_BYTES) {
+                    if (responseBody.contentLength() > MAX_RESPONSE_BYTES) {
                         throw IOException("YouTube trailer response exceeded its size limit")
                     }
-                    val bytes = responseBody?.byteStream()?.use { input ->
+                    val bytes = responseBody.byteStream().use { input ->
                         val output = ByteArrayOutputStream(minOf(MAX_RESPONSE_BYTES, 32 * 1024))
                         val buffer = ByteArray(8192)
                         var total = 0
@@ -804,5 +809,3 @@ private class OrbitTrailerNewPipeDownloader : Downloader() {
         val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
     }
 }
-
-private fun Boolean?.orFalse(): Boolean = this == true

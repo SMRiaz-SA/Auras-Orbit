@@ -423,7 +423,7 @@ internal class Cs3MediaProviderAdapter(
     }
 
     /** Copies bounded CS3 trailer request metadata without resolving or opening any URL. */
-    private fun toProviderTrailers(values: List<TrailerData>?): List<ProviderTrailer> {
+    private fun toProviderTrailers(values: List<TrailerData?>?): List<ProviderTrailer> {
         if (values == null) return emptyList()
         val result = ArrayList<ProviderTrailer>(MediaItem.MAX_TRAILERS)
         var retainedChars = 0

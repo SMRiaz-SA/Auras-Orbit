@@ -1,7 +1,7 @@
 package com.lagradost.cloudstream3.syncproviders
 
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import android.os.SystemClock
 import android.widget.Toast
 import com.auras.orbit.extensions.OrbitCs3HostServices
@@ -103,7 +103,7 @@ abstract class AuthRepo(open val api: AuthAPI) {
             )
         }
         val context = OrbitCs3HostServices.get().applicationContext
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(browserUrl))
+        val intent = Intent(Intent.ACTION_VIEW, browserUrl.toUri())
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
             context.startActivity(intent)
@@ -347,7 +347,7 @@ abstract class AuthRepo(open val api: AuthAPI) {
                 if (existingState.key != "state" || existingState.value.isEmpty()) null
                 else url to existingState.value
             } else {
-                Uri.parse(url).buildUpon().appendQueryParameter("state", generatedState).build().toString() to
+                url.toUri().buildUpon().appendQueryParameter("state", generatedState).build().toString() to
                     generatedState
             }
         } catch (_: IllegalArgumentException) {

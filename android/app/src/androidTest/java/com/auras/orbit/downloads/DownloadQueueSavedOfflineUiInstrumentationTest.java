@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 
+import androidx.core.provider.DocumentsContractCompat;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
@@ -169,7 +170,7 @@ public final class DownloadQueueSavedOfflineUiInstrumentationTest {
         assertEquals("the record must retain the exact URI of the final SAF document",
                 expectedUri.toString(), completed.fileUri);
         assertTrue("the final document URI must preserve its selected tree identity",
-                DocumentsContract.isTreeUri(finalUri));
+                DocumentsContractCompat.isTreeUri(finalUri));
         assertEquals("the final URI must be inside only the assigned tree",
                 TREE_DOCUMENT_ID, DocumentsContract.getTreeDocumentId(finalUri));
         assertEquals("the final document ID must be the direct child found by exact name",
@@ -238,7 +239,7 @@ public final class DownloadQueueSavedOfflineUiInstrumentationTest {
 
     private static void assertExactTree(Uri selectedTree, String expectedDocumentId, String label) {
         assertTrue(label + " must be a Storage Access Framework tree URI",
-                DocumentsContract.isTreeUri(selectedTree));
+                DocumentsContractCompat.isTreeUri(selectedTree));
         assertEquals(label + " must use the external-storage documents provider",
                 "com.android.externalstorage.documents", selectedTree.getAuthority());
         assertEquals(label + " must be the exact previously selected Orbit queue fixture folder",

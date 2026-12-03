@@ -11,7 +11,7 @@ public final class SubtitleDocumentGrantPolicy {
     public static boolean isAcceptedDocument(boolean sourceAvailable, String uriValue, String mimeType) {
         if (!sourceAvailable || SubtitleFormat.allowedMime(mimeType) == null
                 || uriValue == null || uriValue.isEmpty()
-                || uriValue.contains("\\") || uriValue.chars().anyMatch(Character::isWhitespace)) {
+                || uriValue.contains("\\") || containsWhitespace(uriValue)) {
             return false;
         }
         try {
@@ -32,5 +32,12 @@ public final class SubtitleDocumentGrantPolicy {
 
     public static boolean isUnreferenced(String grantUri, Set<String> referencedUris) {
         return grantUri != null && (referencedUris == null || !referencedUris.contains(grantUri));
+    }
+
+    private static boolean containsWhitespace(String value) {
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isWhitespace(value.charAt(index))) return true;
+        }
+        return false;
     }
 }

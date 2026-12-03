@@ -11,6 +11,8 @@ import android.os.Process;
 import android.util.Log;
 import android.provider.DocumentsContract;
 
+import androidx.core.provider.DocumentsContractCompat;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -316,7 +318,7 @@ public final class QueueLifecycleTreeGrantActivity extends Activity {
             Uri tree = DocumentsContract.buildTreeDocumentUri(
                     QueueLifecycleDocumentsProvider.AUTHORITY,
                     QueueLifecycleDocumentsProvider.TREE_A);
-            if (!DocumentsContract.isTreeUri(document)
+            if (!DocumentsContractCompat.isTreeUri(document)
                     || !QueueLifecycleDocumentsProvider.TREE_A.equals(
                             DocumentsContract.getTreeDocumentId(document))) {
                 throw new SecurityException("document is outside exact Tree A");

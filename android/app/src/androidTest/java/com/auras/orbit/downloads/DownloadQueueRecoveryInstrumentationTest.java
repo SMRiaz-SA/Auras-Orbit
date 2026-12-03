@@ -13,6 +13,8 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 
+import androidx.core.content.ContextCompat;
+import androidx.core.provider.DocumentsContractCompat;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
@@ -2405,11 +2407,8 @@ public final class DownloadQueueRecoveryInstrumentationTest {
         try {
             IntentFilter filter = new IntentFilter(
                     QueueLifecycleTreeGrantActivity.ACTION_VERIFY_NO_FIXTURE_GRANTS_RESULT);
-            if (Build.VERSION.SDK_INT >= 33) {
-                target.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            } else {
-                target.registerReceiver(receiver, filter);
-            }
+            ContextCompat.registerReceiver(target, receiver, filter,
+                    ContextCompat.RECEIVER_EXPORTED);
             Intent verify = new Intent(QueueLifecycleTreeGrantActivity.ACTION_VERIFY_NO_FIXTURE_GRANTS)
                     .setClassName("com.auras.orbit.test",
                             "com.auras.orbit.downloads.QueueLifecycleTreeGrantActivity")
@@ -2447,11 +2446,8 @@ public final class DownloadQueueRecoveryInstrumentationTest {
         try {
             IntentFilter filter = new IntentFilter(
                     QueueLifecycleTreeGrantActivity.ACTION_REVOKE_ORBIT_TREE_RESULT);
-            if (Build.VERSION.SDK_INT >= 33) {
-                target.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            } else {
-                target.registerReceiver(receiver, filter);
-            }
+            ContextCompat.registerReceiver(target, receiver, filter,
+                    ContextCompat.RECEIVER_EXPORTED);
             Intent revoke = new Intent(QueueLifecycleTreeGrantActivity.ACTION_REVOKE_ORBIT_TREE)
                     .setClassName("com.auras.orbit.test",
                             "com.auras.orbit.downloads.QueueLifecycleTreeGrantActivity")
@@ -2497,11 +2493,8 @@ public final class DownloadQueueRecoveryInstrumentationTest {
         try {
             IntentFilter filter = new IntentFilter(
                     QueueLifecycleTreeGrantActivity.ACTION_READ_FIXTURE_DOCUMENT_RESULT);
-            if (Build.VERSION.SDK_INT >= 33) {
-                target.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            } else {
-                target.registerReceiver(receiver, filter);
-            }
+            ContextCompat.registerReceiver(target, receiver, filter,
+                    ContextCompat.RECEIVER_EXPORTED);
             Intent read = new Intent(QueueLifecycleTreeGrantActivity.ACTION_READ_FIXTURE_DOCUMENT)
                     .setClassName("com.auras.orbit.test",
                             "com.auras.orbit.downloads.QueueLifecycleTreeGrantActivity")
@@ -2556,11 +2549,8 @@ public final class DownloadQueueRecoveryInstrumentationTest {
         try {
             IntentFilter filter = new IntentFilter(
                     QueueLifecycleTreeGrantActivity.ACTION_VALIDATE_RECOVERY_TREE_A_RESULT);
-            if (Build.VERSION.SDK_INT >= 33) {
-                target.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            } else {
-                target.registerReceiver(receiver, filter);
-            }
+            ContextCompat.registerReceiver(target, receiver, filter,
+                    ContextCompat.RECEIVER_EXPORTED);
             Intent validate = new Intent(
                     QueueLifecycleTreeGrantActivity.ACTION_VALIDATE_RECOVERY_TREE_A)
                     .setClassName("com.auras.orbit.test",
@@ -2679,11 +2669,8 @@ public final class DownloadQueueRecoveryInstrumentationTest {
         };
         IntentFilter filter = new IntentFilter(QueueLifecycleTreeGrantActivity.ACTION_DELEGATE_RESULT);
         try {
-            if (Build.VERSION.SDK_INT >= 33) {
-                target.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            } else {
-                target.registerReceiver(receiver, filter);
-            }
+            ContextCompat.registerReceiver(target, receiver, filter,
+                    ContextCompat.RECEIVER_EXPORTED);
             Intent delegate = new Intent(QueueLifecycleTreeGrantActivity.ACTION_DELEGATE_SELECTED_TREES)
                     .setClassName("com.auras.orbit.test",
                             "com.auras.orbit.downloads.QueueLifecycleTreeGrantActivity")
@@ -2951,7 +2938,7 @@ public final class DownloadQueueRecoveryInstrumentationTest {
         catch (RuntimeException malformed) {
             throw new IOException("Saved test fixture URI is malformed", malformed);
         }
-        if (!DocumentsContract.isTreeUri(document)
+        if (!DocumentsContractCompat.isTreeUri(document)
                 || !QueueLifecycleDocumentsProvider.AUTHORITY.equals(document.getAuthority())
                 || !DocumentsContract.getTreeDocumentId(document)
                         .equals(DocumentsContract.getTreeDocumentId(tree))) {
@@ -2982,11 +2969,8 @@ public final class DownloadQueueRecoveryInstrumentationTest {
         };
         try {
             IntentFilter filter = new IntentFilter(QueueLifecycleTreeGrantActivity.ACTION_CLEANUP_RESULT);
-            if (Build.VERSION.SDK_INT >= 33) {
-                target.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            } else {
-                target.registerReceiver(receiver, filter);
-            }
+            ContextCompat.registerReceiver(target, receiver, filter,
+                    ContextCompat.RECEIVER_EXPORTED);
             Intent cleanup = new Intent(QueueLifecycleTreeGrantActivity.ACTION_CLEANUP_ALL)
                     .setClassName("com.auras.orbit.test",
                             "com.auras.orbit.downloads.QueueLifecycleTreeGrantActivity")

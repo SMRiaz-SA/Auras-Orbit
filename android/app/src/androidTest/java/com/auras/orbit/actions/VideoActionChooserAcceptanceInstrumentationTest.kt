@@ -693,19 +693,23 @@ class VideoActionChooserAcceptanceInstrumentationTest {
             actionContext.pluginId)
         assertEquals("the action context is bound to the active fixture profile", profileId,
             actionContext.profileId)
-        val availableActions = OrbitShellActivity::class.java
+        val reflectedActions = OrbitShellActivity::class.java
             .getDeclaredMethod("availableProviderVideoActions").apply { isAccessible = true }
-            .invoke(shell) as? List<VideoClickAction>
-        assertNotNull("the production provider action filter returns a list", availableActions)
+            .invoke(shell) as? List<*>
+        assertNotNull("the production provider action filter returns a list", reflectedActions)
+        val availableActions = reflectedActions.orEmpty().map { action ->
+            action as? VideoClickAction
+                ?: throw AssertionError("the production provider action filter returns video actions")
+        }
         assertTrue("both committed fixture actions pass the production shouldShow/source-type filter",
-            availableActions.orEmpty().any { it === multiSourceAction }
-                && availableActions.orEmpty().any { it === oneSourceAction })
+            availableActions.any { it === multiSourceAction }
+                && availableActions.any { it === oneSourceAction })
 
         val nativeOption = (readField(shell, "providerPlayableCandidates") as? List<*>)
             ?.isNotEmpty() == true
         val chooserOptions = buildList {
             if (nativeOption) add(ORBIT_PLAYER_LABEL)
-            for (action in availableActions.orEmpty()) {
+            for (action in availableActions) {
                 val label = try { action.name.asString(target) }
                 catch (_: Throwable) { "Provider action" }
                 add(label.ifEmpty { "Provider action" })
@@ -714,7 +718,7 @@ class VideoActionChooserAcceptanceInstrumentationTest {
         val providerStatus = readField(shell, "providerDetailsStatus")
         val availableWindows = visibleAccessibilityText()
         val chooserDiagnostic = "linksLoaded=${readField(shell, "providerDetailsLinksLoaded")}, " +
-            "actionContextPresent=$actionContextPresent, availableActions=${availableActions?.size}, " +
+            "actionContextPresent=$actionContextPresent, availableActions=${availableActions.size}, " +
             "playableCandidates=${(readField(shell, "providerPlayableCandidates") as? List<*>)?.size}, " +
             "providerStatus=$providerStatus, windowTexts=$availableWindows"
         await("the real Open with dialog to appear ($chooserDiagnostic)") {

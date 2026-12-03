@@ -667,7 +667,7 @@ public final class OrbitCs3HostServices {
     private Activity getResumedActivity() {
         Activity activity = currentActivity.get();
         if (!currentActivityResumed || activity == null || activity.isFinishing()
-                || (android.os.Build.VERSION.SDK_INT >= 17 && activity.isDestroyed())) return null;
+                || activity.isDestroyed()) return null;
         return activity;
     }
 
@@ -755,7 +755,7 @@ public final class OrbitCs3HostServices {
         }
         cancelNoActivityTimeout(request);
         request.activity = activity;
-        if (activity.isFinishing() || (android.os.Build.VERSION.SDK_INT >= 17 && activity.isDestroyed())) {
+        if (activity.isFinishing() || activity.isDestroyed()) {
             request.activity = null;
             presentOrAwaitRepositoryConsent(request);
             return;
@@ -924,7 +924,7 @@ public final class OrbitCs3HostServices {
     }
 
     private boolean openPluginSettingsOnMain(String pluginId, Activity activity) {
-        if (activity.isFinishing() || (android.os.Build.VERSION.SDK_INT >= 17 && activity.isDestroyed())) return false;
+        if (activity.isFinishing() || activity.isDestroyed()) return false;
         String token = createPluginSettingsSession(pluginId);
         if (token == null) return false;
         try {

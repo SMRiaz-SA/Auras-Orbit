@@ -138,8 +138,8 @@ dependencies {
     implementation(libs.ktor.http)
     implementation(libs.ktor.utils)
     implementation(libs.jetbrains.annotations)
-    // Align the runtime stdlib with AGP 9.4.1's built-in Kotlin 2.4.21 compiler;
-    // keep it runtime-only because the compiler supplies the compile-time stdlib.
+    // Align the runtime stdlib with the Kotlin 2.5.0 compiler/plugins; keep it
+    // runtime-only because the compiler supplies the compile-time stdlib.
     runtimeOnly(libs.kotlin.stdlib)
     implementation(libs.kotlinx.coroutines.core)
     // Narrow runtime DEX normalization for one historical CS3 coroutine owner mismatch.
@@ -152,9 +152,9 @@ dependencies {
     // Orbit-only Torrentserver build: HTTP routes are loopback-bound and token-gated.
     implementation(files("libs/torrentserver-orbit-loopback.aar"))
 
-    androidTestImplementation("androidx.test:runner:1.6.2")
-    androidTestImplementation("androidx.test.ext:junit:1.2.1")
-    testImplementation("junit:junit:4.13.2")
+    androidTestImplementation(libs.android.test.runner)
+    androidTestImplementation(libs.android.test.ext.junit)
+    testImplementation(libs.junit4)
     testImplementation(libs.json)
 }
 
@@ -265,6 +265,14 @@ android {
         isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    lint {
+        // Baseline only dependency advisories that conflict with Android 23 support:
+        // Compose 1.13 needs API 24, Jackson 2.14+ needs API 26, and TMDB 2.14.0 is not published.
+        baseline = file("lint-baseline.xml")
+        // Android 17 target SDK adds a runtime LAN permission needed by network provider plugins.
+        disable += "OldTargetApi"
     }
 }
 

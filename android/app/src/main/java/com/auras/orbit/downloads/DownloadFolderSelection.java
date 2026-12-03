@@ -6,7 +6,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.UriPermission;
 import android.net.Uri;
-import android.provider.DocumentsContract;
+
+import androidx.core.provider.DocumentsContractCompat;
 
 /** Validates a SAF tree grant before persisting the download destination or releasing queued work. */
 public final class DownloadFolderSelection {
@@ -34,7 +35,7 @@ public final class DownloadFolderSelection {
         boolean accepted = false;
         if (pendingRequests == null) return false;
         try {
-            if (tree != null && DocumentsContract.isTreeUri(tree)
+            if (tree != null && DocumentsContractCompat.isTreeUri(tree)
                     && grantAccess != null && folderPreference != null) {
                 boolean alreadyWritable = grantAccess.hasPersistedWrite(tree);
                 int flagsBeforeTake = alreadyWritable ? 0 : grantAccess.persistedFlags(tree);

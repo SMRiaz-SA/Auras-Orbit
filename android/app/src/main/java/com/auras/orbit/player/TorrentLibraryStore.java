@@ -1,5 +1,6 @@
 package com.auras.orbit.player;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
@@ -133,10 +134,12 @@ public final class TorrentLibraryStore {
     }
 
     /** Removes a saved descriptor without disturbing another title that references the same file. */
+    @SuppressLint("ApplySharedPref")
     public static void remove(Context context, String profileId, String stableId) {
         if (context == null || !isValidIdentity(profileId, stableId)) return;
         synchronized (STORE_LOCK) {
             Entry previous = find(context, profileId, stableId);
+            // Remove the durable reference before deleting its backing file.
             preferences(context).edit().remove(storageKey(profileId, stableId)).commit();
             removeSourceFileIfUnreferenced(context, previous == null ? null : previous.source);
         }

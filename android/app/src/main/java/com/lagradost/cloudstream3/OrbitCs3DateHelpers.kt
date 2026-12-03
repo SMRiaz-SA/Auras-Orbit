@@ -35,6 +35,7 @@ internal object OrbitCs3DateHelpers {
         }.onFailure {
             // Date text and exception details can contain provider-controlled data; omit both.
             runCatching { Log.w(TAG, "Unable to parse episode date; input omitted") }
+                .fold(onSuccess = {}, onFailure = {})
         }.getOrNull()
     }
 

@@ -8,6 +8,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
 
+import androidx.core.provider.DocumentsContractCompat;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
@@ -210,7 +211,8 @@ public final class DownloadQueueSavedOfflineRenderFixtureInstrumentationTest {
         assertEquals("folder display URI must use the content scheme", "content", uri.getScheme());
         assertEquals("folder display URI must use Android external storage DocumentsProvider",
                 "com.android.externalstorage.documents", uri.getAuthority());
-        assertTrue("folder display URI must have a tree path", DocumentsContract.isTreeUri(uri));
+        assertTrue("folder display URI must have a tree path",
+                DocumentsContractCompat.isTreeUri(uri));
         assertNull("folder display URI cannot include user info", uri.getUserInfo());
         assertNull("folder display URI cannot include a query", uri.getQuery());
         assertNull("folder display URI cannot include a fragment", uri.getFragment());

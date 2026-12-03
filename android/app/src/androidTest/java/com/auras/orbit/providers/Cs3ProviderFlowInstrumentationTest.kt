@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.MotionEvent
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -771,7 +772,7 @@ class Cs3ProviderFlowInstrumentationTest {
         assertTrue("Home preserves selected provider order across source-attributed rails",
             locationY(shelfA) < locationY(shelfB)
                 && locationY(shelfB) < locationY(shelfC) && locationY(shelfC) < locationY(shelfD)
-                && locationY(homeMovieB!!) < locationY(homeMovieG!!)
+                && locationY(homeMovieB) < locationY(homeMovieG!!)
                 && locationY(homeMovieG) < locationY(homeMovieH!!))
         bringIntoView(shelfC)
         captureScreenshot("home-second-provider-rail.png", listOf(
@@ -993,7 +994,7 @@ class Cs3ProviderFlowInstrumentationTest {
             expectedSecondarySearchDescriptions
         val searchResultsRendered = try {
             await("both providers' first universal Search page renders source-attributed local poster art") {
-                findText(activity, "Title results") != null
+                findText(activity, "Results for “$SEARCH_QUERY”") != null
                     && findText(activity, FIXTURE_PROVIDER_NAME) != null
                     && findText(activity, SECONDARY_PROVIDER_NAME) != null
                     && expectedFirstSearchPageDescriptions.all { description ->
@@ -1044,8 +1045,18 @@ class Cs3ProviderFlowInstrumentationTest {
                     "$description result=${result?.isShown}/${result?.isLaidOut}" +
                         " image=${imageView?.drawable?.javaClass?.simpleName}"
                 }
+                val searchChecks = listOf(
+                    "Search query label" to findText(activity, "Results for “$SEARCH_QUERY”"),
+                    FIXTURE_PROVIDER_NAME to findText(activity, FIXTURE_PROVIDER_NAME),
+                    SECONDARY_PROVIDER_NAME to findText(activity, SECONDARY_PROVIDER_NAME),
+                    MOVIE_A_TITLE to findText(activity, MOVIE_A_TITLE),
+                    MOVIE_B_TITLE to findText(activity, MOVIE_B_TITLE),
+                    SECONDARY_MOVIE_G_TITLE to findText(activity, SECONDARY_MOVIE_G_TITLE),
+                    SECONDARY_MOVIE_H_TITLE to findText(activity, SECONDARY_MOVIE_H_TITLE),
+                ).joinToString { (label, view) -> "$label=${isVisibleLaidOut(view)}" }
                 "route=${shellState(activity).route} submitted=${readField(activity, "titleSearchSubmittedQuery")} " +
                     "query=${readField(activity, "searchQuery")} " +
+                    "success=${findVisibleTitleSearchSuccess(activity)} checks=[$searchChecks] " +
                     "requests=${provider.searchRequests}/${secondaryProvider.searchRequests} " +
                     "outcomes=[$outcomeSummary] posters=[$posterSummary]"
             }
@@ -1676,7 +1687,7 @@ class Cs3ProviderFlowInstrumentationTest {
             captionsButton.contentDescription)
         awaitProviderSubtitleTrack(playerActivity, playbackSubtitle.id)
         chooseProviderSubtitleThroughPlayerUi(playerActivity, playbackSubtitle.id,
-            "Fixture MP4 1080p")
+            "[1080p] Fixture - MP4")
         assertEquals("the actual player subtitle UI selects the reported subtitle",
             "external:${playbackSubtitle.id}", readField(playerActivity, "selectedSubtitleId"))
         assertEquals("choosing a subtitle in Sources turns captions on", "Captions on",
@@ -2028,23 +2039,26 @@ class Cs3ProviderFlowInstrumentationTest {
                 selectedEpisode.stableId, request.episode.id)
             assertEquals("the initial playback default remains stable as higher quality arrives",
                 "provider-source-0", request.defaultSourceId)
-            assertEquals("the failed HLS default is followed by its MP4 fallback",
-                listOf("provider-source-0", "provider-source-1"), request.sources.map { it.id })
-            assertEquals("the unsupported queried candidate is skipped while source attribution is retained",
-                listOf(hlsFailureSourceUrl, selectedSourceUrl), request.sources.map { it.uri })
+            assertEquals("all safe episode links remain available in provider quality order",
+                listOf("provider-source-2", "provider-source-0", "provider-source-1"),
+                request.sources.map { it.id })
+            assertEquals("the query-bearing provider link keeps its source attribution and URI",
+                listOf(queriedSourceUrl, hlsFailureSourceUrl, selectedSourceUrl),
+                request.sources.map { it.uri })
             assertTrue("the player does not show the old manual source chooser",
                 readField(playerActivity, "sourcesDialog") == null)
             assertNotNull("the failover source must be requested after the first source fails",
                 mediaServer!!.awaitRequest("/selected-source.mp4", PROGRESSIVE_PLAYBACK_TEST_TIMEOUT_MS))
-            assertTrue("the fallback's source caption must match the selected provider candidate",
-                onMain {
-                    val current = readField(playerActivity, "currentSource") as PlaybackRequest.Source
-                    val info = readField(playerActivity, "infoView") as TextView
-                    current.uri == selectedSourceUrl
-                        && info.text.toString().contains("Fixture MP4 1080p")
-                })
+            val activeSource = readField(playerActivity, "currentSource") as PlaybackRequest.Source
+            val activeSourceCaption = onMain {
+                (readField(playerActivity, "infoView") as TextView).text.toString()
+            }
+            assertEquals("failover must play the selected provider candidate",
+                selectedSourceUrl, activeSource.uri)
+            assertTrue("the source caption identifies the active source before subtitle details",
+                activeSourceCaption.startsWith(activeSource.label + " · "))
 
-            onMain { playerActivity.onBackPressed() }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
             var backState = ""
             try {
                 await("Back from playback returns to the tapped episode card") {
@@ -2149,7 +2163,7 @@ class Cs3ProviderFlowInstrumentationTest {
                 readField(allFailingPlayer, "failedSourceIds"))
             assertEquals("both playback attempts must remain bound to the same provider episode",
                 listOf(FIXTURE_EPISODE_DATA, FIXTURE_EPISODE_DATA), provider.linkRequestData)
-            onMain { allFailingPlayer.onBackPressed() }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
             await("Back returns from terminal source exhaustion to the tapped episode") {
                 (allFailingPlayer.isFinishing || allFailingPlayer.isDestroyed)
                     && isVisibleLaidOut(findTagged(activity, "provider_episode_select_0"))
@@ -2458,7 +2472,7 @@ class Cs3ProviderFlowInstrumentationTest {
             val staleLaunch = OrbitShellActivity::class.java.getDeclaredMethod(
                 "launchProviderEpisodePlayback", MediaProvider::class.java,
                 MediaItem::class.java, MediaItem.EpisodeItem::class.java,
-                staleCandidate!!.javaClass,
+                staleCandidate.javaClass,
             ).apply { isAccessible = true }
             staleTapAt = SystemClock.uptimeMillis()
             onMain {
@@ -2678,7 +2692,7 @@ class Cs3ProviderFlowInstrumentationTest {
                 Log.e(TAG, "CLEANUP_INCOMPLETE playbackLaunchAttempted=$playbackLaunchAttempted", cleanupFailure)
             }
         } catch (error: Throwable) {
-            if (cleanupFailure == null) cleanupFailure = error else cleanupFailure!!.addSuppressed(error)
+            if (cleanupFailure == null) cleanupFailure = error else cleanupFailure.addSuppressed(error)
         }
         if (playbackLaunchAttempted && playbackActivity?.isDestroyed == true
             && playbackLibraryMutationAllowed) {
@@ -2687,7 +2701,7 @@ class Cs3ProviderFlowInstrumentationTest {
                 latePlaybackRollbackFailure = null
             } catch (error: Throwable) {
                 latePlaybackRollbackFailure = error
-                if (cleanupFailure == null) cleanupFailure = error else cleanupFailure!!.addSuppressed(error)
+                if (cleanupFailure == null) cleanupFailure = error else cleanupFailure.addSuppressed(error)
             }
         }
         if (playbackLaunchAttempted && playbackActivity?.isDestroyed == true
@@ -2720,8 +2734,7 @@ class Cs3ProviderFlowInstrumentationTest {
                     application.unregisterActivityLifecycleCallbacks(lifecycleCallback)
                     playbackLifecycleCallback = null
                 } catch (error: Throwable) {
-                    if (cleanupFailure == null) cleanupFailure = error
-                    else cleanupFailure!!.addSuppressed(error)
+                    cleanupFailure = error
                 }
             }
         }
@@ -3846,7 +3859,7 @@ class Cs3ProviderFlowInstrumentationTest {
     private fun findAncestorRecyclerView(view: View): RecyclerView? {
         var parent = view.parent
         while (parent != null && parent !is RecyclerView) parent = parent.parent
-        return parent as? RecyclerView
+        return parent
     }
 
     private fun isVisibleLaidOut(view: View?): Boolean = view != null
@@ -3885,7 +3898,7 @@ class Cs3ProviderFlowInstrumentationTest {
     private fun chooseProviderSubtitleThroughPlayerUi(
         activity: OrbitPlayerActivity,
         subtitleId: String,
-        expectedSourceName: String,
+        expectedSourceLabel: String,
     ) {
         val openDialog = OrbitPlayerActivity::class.java.getDeclaredMethod("openSourcesDialog")
             .apply { isAccessible = true }
@@ -3894,16 +3907,24 @@ class Cs3ProviderFlowInstrumentationTest {
             ?: throw AssertionError("Orbit Player must open its Sources & subtitles dialog")
         val dialogRoot = onMain { dialog.window?.decorView }
             ?: throw AssertionError("the player subtitle dialog must have a rendered window")
-        val sourceDialogTexts = visibleDialogTexts("Sources & subtitles")
+        val television = readField(activity, "television") as? Boolean ?: false
+        val title = if (television) "Sources" else "Sources & subtitles"
+        await("the player source and subtitle dialog is visible") {
+            visibleDialogTexts(title) != null
+        }
+        val sourceDialogTexts = visibleDialogTexts(title)
             ?: throw AssertionError("the player must show its Sources & subtitles dialog")
-        assertTrue("the player source menu preserves the provider-reported source name",
-            sourceDialogTexts.any { it.contains(expectedSourceName) })
+        assertTrue("the source menu exposes its subtitle pane",
+            sourceDialogTexts.any { it.startsWith("SUBTITLES") })
+        assertTrue("the player source menu shows the formatted provider candidate label",
+            sourceDialogTexts.any { it.contains(expectedSourceLabel) })
         val option = onMain {
             findView(dialogRoot) { view ->
-                view is Button && view.text.toString().contains("Format hint · text/vtt")
-                    && view.text.toString().endsWith("· en")
+                view is Button && view.tag == "subtitle-choice:external:$subtitleId"
             } as? Button
-        } ?: throw AssertionError("the player dialog must render the provider-reported English VTT row")
+        } ?: throw AssertionError("the player dialog must render the reported subtitle row")
+        assertTrue("the subtitle row exposes its formatted English provider label",
+            option.text.toString().contains("English"))
         onMain { assertTrue("the actual subtitle row accepts the selection", option.performClick()) }
         val apply = onMain {
             findView(dialogRoot) { view -> view is Button && view.text.toString() == "Apply & play" }

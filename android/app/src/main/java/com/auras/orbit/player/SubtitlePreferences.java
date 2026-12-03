@@ -3,8 +3,7 @@ package com.auras.orbit.player;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Color;
-
-import androidx.media3.ui.CaptionStyleCompat;
+import android.view.accessibility.CaptioningManager;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -79,11 +78,11 @@ public final class SubtitlePreferences {
 
     private static int normalizeEdgeType(int edgeType) {
         switch (edgeType) {
-            case CaptionStyleCompat.EDGE_TYPE_NONE:
-            case CaptionStyleCompat.EDGE_TYPE_OUTLINE:
-            case CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW:
-            case CaptionStyleCompat.EDGE_TYPE_RAISED:
-            case CaptionStyleCompat.EDGE_TYPE_DEPRESSED:
+            case CaptioningManager.CaptionStyle.EDGE_TYPE_NONE:
+            case CaptioningManager.CaptionStyle.EDGE_TYPE_OUTLINE:
+            case CaptioningManager.CaptionStyle.EDGE_TYPE_DROP_SHADOW:
+            case CaptioningManager.CaptionStyle.EDGE_TYPE_RAISED:
+            case CaptioningManager.CaptionStyle.EDGE_TYPE_DEPRESSED:
                 return edgeType;
             default:
                 return Style.DEFAULT.edgeType;
@@ -95,7 +94,7 @@ public final class SubtitlePreferences {
                 100,
                 Color.WHITE,
                 0x99000000,
-                CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                CaptioningManager.CaptionStyle.EDGE_TYPE_OUTLINE,
                 Color.BLACK);
 
         public final int textScalePercent;

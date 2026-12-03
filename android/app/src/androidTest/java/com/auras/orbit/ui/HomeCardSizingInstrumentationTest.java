@@ -20,6 +20,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
 import com.auras.orbit.OrbitApplication;
+import com.auras.orbit.artwork.ArtworkRepository;
 import com.auras.orbit.library.LocalLibraryStore;
 import com.auras.orbit.navigation.ShellRoute;
 import com.auras.orbit.navigation.ShellState;
@@ -43,7 +44,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -164,7 +167,7 @@ public final class HomeCardSizingInstrumentationTest {
         assertNotNull("episode progress fixture must be available", progress);
 
         int[] viewportWidthsDp = {960, 540};
-        int[] expectedCardWidthsDp = {243, 145};
+        int[] expectedCardWidthsDp = {237, 145};
         int[] cardWidthsPx = new int[viewportWidthsDp.length];
         int[] artworkHeightsPx = new int[viewportWidthsDp.length];
         boolean[] progressIndicators = new boolean[viewportWidthsDp.length];
@@ -319,7 +322,12 @@ public final class HomeCardSizingInstrumentationTest {
         setArchiveResumeEpisode(findArchiveSavedTitle(sameEpisodeArchive,
                         "cw-artwork-series-fixture"),
                 "fixture-episode-7", "The Still", 1, 7);
-        library.mergeArchiveState(sameEpisodeArchive, Collections.singleton(profileId),
+        Set<String> knownProfileIds = knownProfileIds();
+        Set<String> archiveProfileIds = archiveProfileIds(sameEpisodeArchive);
+        assertTrue("every exported profile must be present before merging; known="
+                        + knownProfileIds + ", archive=" + archiveProfileIds,
+                knownProfileIds.containsAll(archiveProfileIds));
+        library.mergeArchiveState(sameEpisodeArchive, knownProfileIds,
                 UUID.randomUUID().toString());
         assertEquals("archive merge must retain episode art", episodeArtworkRef,
                 artworkRef.get(findProgress("cw-artwork-series-fixture")));
@@ -343,7 +351,7 @@ public final class HomeCardSizingInstrumentationTest {
         assertNotNull("saved-title tie fixture must exist before archive merge", currentSavedTitle);
         assertEquals("saved-title archive row must match the current row timestamp",
                 correctedTupleTitle.getLong("updatedAt"), currentSavedTitle.updatedAt);
-        library.mergeArchiveState(correctedTupleArchive, Collections.singleton(profileId),
+        library.mergeArchiveState(correctedTupleArchive, knownProfileIds(),
                 UUID.randomUUID().toString());
         LocalLibraryStore.SavedTitle correctedProgress = findProgress("cw-artwork-tie-fixture");
         assertEquals("the greater corrected episode number must win an equal-timestamp tie", 8,
@@ -362,7 +370,7 @@ public final class HomeCardSizingInstrumentationTest {
                 "cw-artwork-movie-fixture"));
         advanceArchiveUpdatedAt(findArchiveSavedTitle(newerMovieArchive,
                 "cw-artwork-movie-fixture"));
-        library.mergeArchiveState(newerMovieArchive, Collections.singleton(profileId),
+        library.mergeArchiveState(newerMovieArchive, knownProfileIds(),
                 UUID.randomUUID().toString());
         assertEquals("newer movie progress without an episode tuple must retain landscape art",
                 titleArtworkRef, artworkRef.get(findProgress("cw-artwork-movie-fixture")));
@@ -383,6 +391,7 @@ public final class HomeCardSizingInstrumentationTest {
                         boolean.class, String.class);
                 addRail.setAccessible(true);
                 addRail.invoke(activity, page, titles, false, profileId);
+                measureAndLayout(page);
                 HorizontalScrollView rail = (HorizontalScrollView) page.getChildAt(0);
                 LinearLayout row = (LinearLayout) rail.getChildAt(0);
                 cards.set(new View[]{row.getChildAt(0), row.getChildAt(1), row.getChildAt(2)});
@@ -419,7 +428,7 @@ public final class HomeCardSizingInstrumentationTest {
                 "cw-artwork-series-fixture");
         setArchiveResumeEpisode(nextEpisodeProgress, "fixture-episode-8", "Next Still", 1, 8);
         setArchiveResumeEpisode(nextEpisodeTitle, "fixture-episode-8", "Next Still", 1, 8);
-        library.mergeArchiveState(nextEpisodeArchive, Collections.singleton(profileId),
+        library.mergeArchiveState(nextEpisodeArchive, knownProfileIds(),
                 UUID.randomUUID().toString());
         LocalLibraryStore.SavedTitle changedEpisode = findProgress("cw-artwork-series-fixture");
         assertEquals("a different imported episode must clear its stale playback artwork", "",
@@ -439,6 +448,7 @@ public final class HomeCardSizingInstrumentationTest {
                 addRail.setAccessible(true);
                 addRail.invoke(activity, page, Collections.singletonList(changedEpisode), false,
                         profileId);
+                measureAndLayout(page);
                 HorizontalScrollView rail = (HorizontalScrollView) page.getChildAt(0);
                 changedEpisodeCard.set(((LinearLayout) rail.getChildAt(0)).getChildAt(0));
             } catch (Throwable error) {
@@ -451,6 +461,150 @@ public final class HomeCardSizingInstrumentationTest {
         int changedEpisodeFallbackColor = changedEpisodeFallback.getPixel(10, 10);
         assertTrue("a changed episode without retained still art must fall back to title art",
                 Color.red(changedEpisodeFallbackColor) > Color.green(changedEpisodeFallbackColor));
+    }
+
+    @Test public void continueWatchingFallsBackToTheSavedListPosterWhenPlaybackArtIsEmpty()
+            throws Exception {
+        String stableId = "cw-saved-poster-fallback-fixture";
+        String savedPosterRef = libraryArtworkReference('e');
+        writeLibraryArtwork(savedPosterRef, Color.rgb(205, 45, 35));
+        LocalLibraryStore.SavedTitle listedSeries = new LocalLibraryStore.SavedTitle(
+                stableId, "fixture-provider", "Saved Poster Series", "SERIES", "",
+                savedPosterRef, "2026", "");
+        library.saveTitle(profileId, listedSeries);
+        assertNotNull("the series poster must be saved to My Lists",
+                library.getSavedTitle(profileId, stableId));
+
+        LocalLibraryStore.SavedTitle progressMetadata = new LocalLibraryStore.SavedTitle(
+                stableId, "fixture-provider", "Saved Poster Series", "SERIES", "",
+                "", "2026", "");
+        assertTrue("episode progress must be recorded without a still reference",
+                library.recordPlaybackProgress(profileId, progressMetadata, 400_000L,
+                        1_800_000L, "episode-without-still", "The Missing Still", 1, 4, ""));
+
+        LocalLibraryStore.SavedTitle progress = findProgress(stableId);
+        assertNotNull("the episode must remain in Continue Watching", progress);
+        assertEquals("Continue Watching must use the saved list poster when episode art is absent",
+                savedPosterRef, progress.posterUrl);
+
+        AtomicReference<View> card = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            LinearLayout page = new LinearLayout(activity);
+            try {
+                Method addRail = OrbitShellActivity.class.getDeclaredMethod(
+                        "addHomeContinueWatchingRail", LinearLayout.class, List.class,
+                        boolean.class, String.class);
+                addRail.setAccessible(true);
+                addRail.invoke(activity, page, Collections.singletonList(progress), true, profileId);
+                measureAndLayout(page);
+                HorizontalScrollView rail = (HorizontalScrollView) page.getChildAt(0);
+                card.set(((LinearLayout) rail.getChildAt(0)).getChildAt(0));
+            } catch (Throwable error) {
+                throw new AssertionError("Could not build TV Continue Watching fallback card", error);
+            }
+        });
+        awaitUi("saved poster fallback on the TV Continue Watching card",
+                () -> hasLoadedArtwork(card.get()));
+        Bitmap fallback = ((BitmapDrawable) continueArtworkImage(card.get()).getDrawable())
+                .getBitmap();
+        int fallbackColor = fallback.getPixel(10, 10);
+        assertTrue("the episode card must render its saved series poster as fallback",
+                Color.red(fallbackColor) > Color.green(fallbackColor));
+    }
+
+    @Test public void tvContinueWatchingUsesSavedPosterWhenLegacyProgressPosterIsUncached()
+            throws Exception {
+        String stableId = "cw-uncached-progress-poster-" + UUID.randomUUID();
+        String providerId = "fixture-provider";
+        String savedPosterRef = libraryArtworkReference('8');
+        String legacyPosterUrl = "https://provider.invalid/legacy-series-poster.jpg";
+        writeLibraryArtwork(savedPosterRef, Color.rgb(205, 45, 35));
+        LocalLibraryStore.SavedTitle listedSeries = new LocalLibraryStore.SavedTitle(
+                stableId, providerId, "Legacy Poster Series", "SERIES", "",
+                savedPosterRef, "2026", "");
+        library.saveTitle(profileId, listedSeries);
+
+        LocalLibraryStore.SavedTitle progressMetadata = new LocalLibraryStore.SavedTitle(
+                stableId, providerId, "Legacy Poster Series", "SERIES", "",
+                legacyPosterUrl, "2026", "");
+        assertTrue("legacy episode progress records with its old provider poster URL",
+                library.recordPlaybackProgress(profileId, progressMetadata, 400_000L,
+                        1_800_000L, "episode-legacy-poster", "The Missing Still", 1, 4, ""));
+
+        LocalLibraryStore.SavedTitle progress = findProgress(stableId);
+        assertNotNull("the episode must remain in Continue Watching", progress);
+        assertEquals("the uncached legacy progress poster remains available as metadata",
+                legacyPosterUrl, progress.posterUrl);
+        assertEquals("the same-provider saved poster is kept as a separate fallback",
+                savedPosterRef, progress.savedPosterFallbackUrl);
+
+        AtomicReference<View> card = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            LinearLayout page = new LinearLayout(activity);
+            try {
+                Method addRail = OrbitShellActivity.class.getDeclaredMethod(
+                        "addHomeContinueWatchingRail", LinearLayout.class, List.class,
+                        boolean.class, String.class);
+                addRail.setAccessible(true);
+                addRail.invoke(activity, page, Collections.singletonList(progress), true, profileId);
+                measureAndLayout(page);
+                HorizontalScrollView rail = (HorizontalScrollView) page.getChildAt(0);
+                card.set(((LinearLayout) rail.getChildAt(0)).getChildAt(0));
+            } catch (Throwable error) {
+                throw new AssertionError("Could not build legacy-poster TV Continue Watching card",
+                        error);
+            }
+        });
+        awaitUi("retained saved poster on a TV Continue Watching card with an uncached legacy URL",
+                () -> hasLoadedArtwork(card.get()));
+        Bitmap fallback = ((BitmapDrawable) continueArtworkImage(card.get()).getDrawable())
+                .getBitmap();
+        int fallbackColor = fallback.getPixel(10, 10);
+        assertTrue("the card renders the retained saved poster instead of the uncached legacy URL",
+                Color.red(fallbackColor) > Color.green(fallbackColor));
+    }
+
+    @Test public void continueWatchingNeverUsesSavedPosterFromAnotherProviderOrProfile()
+            throws Exception {
+        String stableId = "cw-provider-isolation-fixture";
+        String otherProfile = "unrelated-profile-" + UUID.randomUUID();
+        try {
+            String savedPosterRef = libraryArtworkReference('f');
+            LocalLibraryStore.SavedTitle listedSeries = new LocalLibraryStore.SavedTitle(
+                    stableId, "saved-provider", "Isolated Poster Series", "SERIES", "",
+                    savedPosterRef, "2026", "");
+            library.saveTitle(profileId, listedSeries);
+
+            LocalLibraryStore.SavedTitle differentProviderProgress = new LocalLibraryStore.SavedTitle(
+                    stableId, "progress-provider", "Isolated Poster Series", "SERIES", "",
+                    "", "2026", "");
+            assertTrue(library.recordPlaybackProgress(profileId, differentProviderProgress,
+                    400_000L, 1_800_000L, "episode-provider-mismatch", "Episode", 1, 4, ""));
+            LocalLibraryStore.SavedTitle providerMismatch = findProgress(stableId);
+            assertNotNull(providerMismatch);
+            assertEquals("saved artwork must not cross provider identity", "",
+                    providerMismatch.posterUrl);
+            assertEquals("saved poster fallback must not cross provider identity", "",
+                    providerMismatch.savedPosterFallbackUrl);
+
+            LocalLibraryStore.SavedTitle otherProfileMetadata = new LocalLibraryStore.SavedTitle(
+                    stableId, "saved-provider", "Isolated Poster Series", "SERIES", "",
+                    "", "2026", "");
+            assertTrue(library.recordPlaybackProgress(otherProfile, otherProfileMetadata,
+                    400_000L, 1_800_000L, "episode-profile-mismatch", "Episode", 1, 4, ""));
+            List<LocalLibraryStore.SavedTitle> otherProfileProgress =
+                    library.getContinueWatching(otherProfile, 5);
+            assertEquals(1, otherProfileProgress.size());
+            assertEquals("saved artwork must not cross profile identity", "",
+                    otherProfileProgress.get(0).posterUrl);
+            assertEquals("saved poster fallback must not cross profile identity", "",
+                    otherProfileProgress.get(0).savedPosterFallbackUrl);
+        } finally {
+            library.removeContinueWatching(otherProfile, stableId);
+            library.removeSavedTitle(otherProfile, stableId);
+            library.removeContinueWatching(profileId, stableId);
+            library.removeSavedTitle(profileId, stableId);
+        }
     }
 
     @Test public void tvHomeProviderShelfFitsSixPostersAndPhoneAndSearchStayUnchanged()
@@ -599,9 +753,10 @@ public final class HomeCardSizingInstrumentationTest {
     }
 
     private String importResumeArtworkValue(JSONObject row) throws Exception {
-        Method convert = LocalLibraryStore.class.getDeclaredMethod("titleValues", JSONObject.class);
+        Method convert = LocalLibraryStore.class.getDeclaredMethod("titleValues",
+                JSONObject.class, boolean.class);
         convert.setAccessible(true);
-        ContentValues values = (ContentValues) convert.invoke(null, row);
+        ContentValues values = (ContentValues) convert.invoke(null, row, false);
         return values.getAsString("resume_artwork_ref");
     }
 
@@ -632,6 +787,28 @@ public final class HomeCardSizingInstrumentationTest {
         return "orbit-library-artwork:" + profileHash + ":" + repeated(digestChar, 64);
     }
 
+    private Set<String> knownProfileIds() {
+        Set<String> profileIds = new HashSet<>();
+        OrbitApplication application = (OrbitApplication) target.getApplicationContext();
+        for (LocalProfileStore.Profile profile : application.getLocalProfileStore().getProfiles()) {
+            profileIds.add(profile.id);
+        }
+        return profileIds;
+    }
+
+    private Set<String> archiveProfileIds(JSONObject archive) throws Exception {
+        Set<String> profileIds = new HashSet<>();
+        String[] tables = {"savedTitles", "playbackProgress", "collections",
+                "collectionMemberships", "episodeWatchStates"};
+        for (String table : tables) {
+            JSONArray rows = archive.getJSONArray(table);
+            for (int index = 0; index < rows.length(); index++) {
+                profileIds.add(rows.getJSONObject(index).getString("profileId"));
+            }
+        }
+        return profileIds;
+    }
+
     private String repeated(char value, int count) {
         StringBuilder result = new StringBuilder(count);
         for (int index = 0; index < count; index++) result.append(value);
@@ -639,13 +816,11 @@ public final class HomeCardSizingInstrumentationTest {
     }
 
     private void writeLibraryArtwork(String reference, int color) throws Exception {
-        String encoded = reference.substring("orbit-library-artwork:".length());
-        int separator = encoded.indexOf(':');
-        File directory = new File(new File(target.getFilesDir(), "provider-library-artwork"),
-                encoded.substring(0, separator));
+        File outputFile = ArtworkRepository.retainedFile(target, reference);
+        assertNotNull("the artwork reference must map to a retained image", outputFile);
+        File directory = outputFile.getParentFile();
         assertTrue("artwork cache directory must be writable",
                 directory.isDirectory() || directory.mkdirs());
-        File outputFile = new File(directory, encoded.substring(separator + 1) + ".img");
         Bitmap bitmap = Bitmap.createBitmap(96, 54, Bitmap.Config.ARGB_8888);
         bitmap.eraseColor(color);
         try (FileOutputStream output = new FileOutputStream(outputFile)) {
@@ -654,6 +829,15 @@ public final class HomeCardSizingInstrumentationTest {
         } finally {
             bitmap.recycle();
         }
+        assertTrue("the retained artwork fixture must be a decodable image",
+                ArtworkRepository.isRetainedFileAvailable(target, reference));
+    }
+
+    private void measureAndLayout(View view) {
+        int width = activity.getResources().getDisplayMetrics().widthPixels;
+        view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        view.layout(0, 0, width, view.getMeasuredHeight());
     }
 
     private boolean hasLoadedArtwork(View card) {

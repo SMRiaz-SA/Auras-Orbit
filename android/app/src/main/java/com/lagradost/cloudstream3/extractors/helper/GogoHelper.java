@@ -37,6 +37,7 @@ import java.util.regex.Pattern;
 import javax.crypto.Cipher;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
+import kotlin.OptIn;
 import kotlin.ResultKt;
 import kotlin.Unit;
 import kotlin.coroutines.Continuation;
@@ -51,6 +52,7 @@ import kotlinx.coroutines.CoroutineScopeKt;
 import kotlinx.coroutines.CoroutineStart;
 import kotlinx.coroutines.Dispatchers;
 import kotlinx.coroutines.DisposableHandle;
+import kotlinx.coroutines.InternalCoroutinesApi;
 import kotlinx.coroutines.Job;
 import okhttp3.Call;
 import okhttp3.ConnectionPool;
@@ -138,7 +140,7 @@ public class GogoHelper {
                         return Unit.INSTANCE;
                     }
                 });
-        launchedJob.invokeOnCompletion(true, true, new Function1<Throwable, Unit>() {
+        invokeOnCancelling(launchedJob, new Function1<Throwable, Unit>() {
             @Override public Unit invoke(Throwable cause) {
                 Object outcome = cause == null
                         ? new Resource.Success<>(Unit.INSTANCE)
@@ -326,7 +328,7 @@ public class GogoHelper {
             Job job) throws Exception {
         final Thread worker = Thread.currentThread();
         final InterruptOnCancellation interrupt = new InterruptOnCancellation(worker);
-        DisposableHandle cancellation = job == null ? null : job.invokeOnCompletion(true, true,
+        DisposableHandle cancellation = job == null ? null : invokeOnCancelling(job,
                 new Function1<Throwable, Unit>() {
                     @Override public Unit invoke(Throwable cause) {
                         if (cause != null) interrupt.interrupt();
@@ -430,6 +432,12 @@ public class GogoHelper {
         }
     }
 
+    @OptIn(markerClass = InternalCoroutinesApi.class)
+    private static DisposableHandle invokeOnCancelling(Job job,
+            Function1<Throwable, Unit> handler) {
+        return job.invokeOnCompletion(true, true, handler);
+    }
+
     private static void ensureActive(Job job) {
         if (job != null && !job.isActive()) {
             throw new java.util.concurrent.CancellationException("Gogo extraction cancelled");
@@ -493,7 +501,7 @@ public class GogoHelper {
                     builder.header(entry.getKey(), entry.getValue());
                 }
                 Call call = client.newCall(builder.build());
-                DisposableHandle cancellation = job == null ? null : job.invokeOnCompletion(true, true,
+                DisposableHandle cancellation = job == null ? null : invokeOnCancelling(job,
                         new Function1<Throwable, Unit>() {
                             @Override public Unit invoke(Throwable cause) {
                                 if (cause != null) call.cancel();
@@ -578,7 +586,7 @@ public class GogoHelper {
             }
             return Collections.unmodifiableList(new ArrayList<>(values));
         });
-        DisposableHandle cancellation = job == null ? null : job.invokeOnCompletion(true, true,
+        DisposableHandle cancellation = job == null ? null : invokeOnCancelling(job,
                 new Function1<Throwable, Unit>() {
                     @Override public Unit invoke(Throwable cause) {
                         if (cause != null) future.cancel(true);

@@ -1,5 +1,6 @@
 package com.auras.orbit.extractors
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.http.SslError
 import android.os.Build
@@ -44,6 +45,14 @@ private const val FILEMOON_WEBVIEW_CSP =
         "connect-src https:; object-src 'none'; worker-src 'none'; " +
         "form-action https://filemoon.to https://filemoon.in https://filemoon.sx; " +
         "base-uri https://filemoon.to https://filemoon.in https://filemoon.sx"
+
+/** Filemoon needs its page scripts to discover the media URL; keep the lint exception local. */
+@SuppressLint("SetJavaScriptEnabled")
+private fun enableFilemoonPageScripts(settings: WebSettings) {
+    // This temporary view accepts only Filemoon HTTPS URLs, bounds all resource traffic through
+    // FilemoonWebViewRequestBudget, injects the strict CSP below, and has file/content access off.
+    settings.javaScriptEnabled = true
+}
 
 private const val FILEMOON_NETWORK_API_GUARD =
     "<script>(function(){'use strict';var a=['WebSocket','WebSocketStream','EventSource','WebTransport','RTCPeerConnection','webkitRTCPeerConnection'];" +
@@ -162,7 +171,7 @@ private class FilemoonCaptureSession(
             val view = WebView(context)
             webView = view
             view.settings.apply {
-                javaScriptEnabled = true
+                enableFilemoonPageScripts(this)
                 domStorageEnabled = true
                 javaScriptCanOpenWindowsAutomatically = false
                 setSupportMultipleWindows(false)
@@ -333,6 +342,10 @@ private class FilemoonCaptureSession(
     }
 
     private fun restoreServiceWorkerSettings(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            serviceWorkerSettingsSnapshot = null
+            return true
+        }
         val previous = serviceWorkerSettingsSnapshot ?: return true
         return try {
             val settings = ServiceWorkerController.getInstance().serviceWorkerWebSettings

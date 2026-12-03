@@ -9,6 +9,7 @@ import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.os.SystemClock;
 
+import androidx.core.provider.DocumentsContractCompat;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
@@ -77,7 +78,7 @@ public final class DownloadQueueConcurrencyInstrumentationTest {
         assertNotNull("select Download/Orbit Download Queue Fixture in Orbit > Downloads", raw);
         folder = Uri.parse(raw);
         assertTrue("the test may touch only the dedicated SAF tree",
-                DocumentsContract.isTreeUri(folder)
+                DocumentsContractCompat.isTreeUri(folder)
                         && "com.android.externalstorage.documents".equals(folder.getAuthority())
                         && TREE_DOCUMENT_ID.equals(DocumentsContract.getTreeDocumentId(folder)));
         boolean read = false;
@@ -463,7 +464,7 @@ public final class DownloadQueueConcurrencyInstrumentationTest {
         if (rawUri == null || rawUri.isEmpty()) return;
         Uri document = Uri.parse(rawUri);
         if (!folder.getAuthority().equals(document.getAuthority())
-                || !DocumentsContract.isTreeUri(document)
+                || !DocumentsContractCompat.isTreeUri(document)
                 || !TREE_DOCUMENT_ID.equals(DocumentsContract.getTreeDocumentId(document))) {
             throw new IOException("Refusing cleanup outside the exact synthetic SAF tree");
         }

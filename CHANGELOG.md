@@ -4,6 +4,10 @@ These notes cover published releases and local builds. Published versions are av
 
 ## [Unreleased]
 
+- Android keeps saved and Continue Watching artwork scoped to the matching profile, provider, title, and episode. Missing episode stills fall back to available title artwork, and playback progress no longer replaces the provider's declared poster URL.
+- Android TV keeps the visible Home shelf card and its position when another results page is appended, including right-to-left layouts.
+- Android provider playback, subtitle handling, metadata requests, and SAF download-folder access now use bounded, profile-aware and Android 23-compatible paths.
+
 ## 1.0.0.16 — Local build (2026-12-03)
 
 - Android no longer remembers provider source choices. A chosen source applies only to the current playback or download; future title and episode source lists follow provider quality and callback order.

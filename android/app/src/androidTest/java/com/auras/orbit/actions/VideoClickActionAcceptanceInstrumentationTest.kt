@@ -539,12 +539,12 @@ class VideoClickActionAcceptanceInstrumentationTest {
         }
         rejectsForeignMutation("listIterator.remove") {
             val iterator = registry.listIterator(indexA)
-            iterator.next()
+            assertSame("list iterator points to the committed owner action", actionA, iterator.next())
             iterator.remove()
         }
         rejectsForeignMutation("listIterator.set") {
             val iterator = registry.listIterator(indexA)
-            iterator.next()
+            assertSame("list iterator points to the committed owner action", actionA, iterator.next())
             iterator.set(FixtureAction("Iterator replacement"))
         }
         rejectsForeignMutation("subList.clear") { registry.subList(indexA, indexA + 1).clear() }
@@ -633,7 +633,7 @@ class VideoClickActionAcceptanceInstrumentationTest {
             }
         }
 
-        val completedJob = actionJob ?: throw AssertionError("runActionSafe did not return a Job")
+        val completedJob = actionJob
         assertTrue("the action completion is awaited before retrying unload", completedJob.isCompleted)
         assertTrue("NonCancellable cleanup completes after release",
             action.cleanupCompleted.await(0L, TimeUnit.MILLISECONDS))
@@ -1377,6 +1377,8 @@ class VideoClickActionAcceptanceInstrumentationTest {
         episode: MediaItem.EpisodeItem?,
         context: com.auras.orbit.providers.Cs3ActionContext?,
         action: VideoClickAction,
+        tmdbStillUrl: String = "",
+        startOver: Boolean = false,
     ): Any {
         val services = host ?: throw AssertionError("Orbit host services are unavailable")
         val token = services.getVideoClickActionGenerationToken(action)
@@ -1388,10 +1390,12 @@ class VideoClickActionAcceptanceInstrumentationTest {
             "com.auras.orbit.extensions.OrbitCs3HostServices\$VideoClickActionGenerationToken")
         val constructor: Constructor<*> = pendingType.getDeclaredConstructor(
             String::class.java, String::class.java, MediaItem::class.java,
-            MediaItem.EpisodeItem::class.java, com.auras.orbit.providers.Cs3ActionContext::class.java,
-            VideoClickAction::class.java, tokenType)
+            MediaItem.EpisodeItem::class.java, String::class.java,
+            com.auras.orbit.providers.Cs3ActionContext::class.java,
+            VideoClickAction::class.java, tokenType, Boolean::class.javaPrimitiveType)
         constructor.isAccessible = true
-        return constructor.newInstance(profileId, providerId, title, episode, context, action, token)
+        return constructor.newInstance(profileId, providerId, title, episode, tmdbStillUrl,
+            context, action, token, startOver)
     }
 
     private fun deliverExternalResult(activity: OrbitShellActivity, resultCode: Int, data: Intent?) {

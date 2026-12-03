@@ -31,9 +31,16 @@ public final class TmdbTrailerVideo {
 
     private static String bounded(String value, int maximum) {
         String cleaned = value == null ? "" : value.trim();
-        if (cleaned.length() > maximum || cleaned.chars().anyMatch(Character::isISOControl)) {
+        if (cleaned.length() > maximum || containsIsoControl(cleaned)) {
             return "";
         }
         return cleaned;
+    }
+
+    private static boolean containsIsoControl(String value) {
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isISOControl(value.charAt(index))) return true;
+        }
+        return false;
     }
 }

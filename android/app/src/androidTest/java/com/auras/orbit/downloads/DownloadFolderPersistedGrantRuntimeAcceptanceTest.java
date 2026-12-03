@@ -6,6 +6,7 @@ import android.content.UriPermission;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 
+import androidx.core.provider.DocumentsContractCompat;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
@@ -50,7 +51,8 @@ public final class DownloadFolderPersistedGrantRuntimeAcceptanceTest {
                 expectedTreeUri, storedTreeUri);
 
         Uri tree = Uri.parse(expectedTreeUri);
-        assertTrue("expectedTreeUri must be a SAF tree URI", DocumentsContract.isTreeUri(tree));
+        assertTrue("expectedTreeUri must be a SAF tree URI",
+                DocumentsContractCompat.isTreeUri(tree));
 
         ContentResolver resolver = target.getContentResolver();
         boolean hasExactPersistedWriteGrant = false;

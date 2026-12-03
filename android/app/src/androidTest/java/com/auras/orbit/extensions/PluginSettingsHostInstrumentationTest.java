@@ -11,11 +11,13 @@ import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.hardware.display.DisplayManager;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.KeyEvent;
+import android.view.Display;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
@@ -23,6 +25,7 @@ import android.widget.TextView;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.res.ResourcesCompat;
 import androidx.fragment.app.DialogFragment;
 import androidx.fragment.app.FragmentManager;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -360,7 +363,7 @@ public final class PluginSettingsHostInstrumentationTest {
         assertEquals("the attached table must resolve an Orbit-owned color entry", "orbit_base",
                 pluginResources.getResourceEntryName(R.color.orbit_base));
         assertTrue("the attached Orbit color must resolve to a visible color",
-                Color.alpha(pluginResources.getColor(R.color.orbit_base)) > 0);
+                Color.alpha(ResourcesCompat.getColor(pluginResources, R.color.orbit_base, null)) > 0);
         assertNotNull("the attached Orbit drawable must resolve", pluginResources.getDrawable(
                 R.drawable.auras_orbit_mark, target.getTheme()));
 
@@ -710,7 +713,7 @@ public final class PluginSettingsHostInstrumentationTest {
 
     private void exerciseHostRotationOrConfigurationChange(PluginSettingsHostActivity host,
             String liveToken) throws Exception {
-        int previousRotation = host.getWindowManager().getDefaultDisplay().getRotation();
+        int previousRotation = currentDisplayRotation(host);
         int requestedRotation = previousRotation == android.view.Surface.ROTATION_90
                 ? android.view.Surface.ROTATION_270 : android.view.Surface.ROTATION_90;
         Instrumentation.ActivityMonitor monitor = addHostMonitor();
@@ -723,7 +726,7 @@ public final class PluginSettingsHostInstrumentationTest {
             }
             long deadline = SystemClock.uptimeMillis() + 3000L;
             while (unavailableReason == null && SystemClock.uptimeMillis() < deadline) {
-                if (host.getWindowManager().getDefaultDisplay().getRotation() == requestedRotation) {
+                if (currentDisplayRotation(host) == requestedRotation) {
                     rotationApplied = true;
                     break;
                 }
@@ -763,14 +766,20 @@ public final class PluginSettingsHostInstrumentationTest {
             if (rotationApplied) {
                 long restoreDeadline = SystemClock.uptimeMillis() + 3000L;
                 while (SystemClock.uptimeMillis() < restoreDeadline
-                        && host.getWindowManager().getDefaultDisplay().getRotation() != previousRotation) {
+                        && currentDisplayRotation(host) != previousRotation) {
                     instrumentation.waitForIdleSync();
                     SystemClock.sleep(50L);
                 }
                 assertEquals("device rotation must return to its original value", previousRotation,
-                        host.getWindowManager().getDefaultDisplay().getRotation());
+                        currentDisplayRotation(host));
             }
         }
+    }
+
+    private int currentDisplayRotation(Activity host) {
+        DisplayManager displays = (DisplayManager) host.getSystemService(Context.DISPLAY_SERVICE);
+        Display display = displays == null ? null : displays.getDisplay(Display.DEFAULT_DISPLAY);
+        return display == null ? android.view.Surface.ROTATION_0 : display.getRotation();
     }
 
     private DialogFragment findDialog(PluginSettingsHostActivity host, String tag) {

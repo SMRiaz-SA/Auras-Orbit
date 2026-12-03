@@ -1,5 +1,6 @@
 package com.auras.orbit.network
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.os.Handler
 import android.os.Looper
@@ -37,6 +38,14 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+
+/** Provider pages need JavaScript for resolver discovery; keep the lint exception at this setter. */
+@SuppressLint("SetJavaScriptEnabled")
+private fun enableResolverPageScripts(settings: WebSettings) {
+    // Resolver views are short-lived; file/content access, mixed content, non-HTTP(S) navigation,
+    // popups, and TLS errors are blocked by the surrounding WebView configuration.
+    settings.javaScriptEnabled = true
+}
 
 /** Orbit-owned Android host for CloudStream's WebViewResolver API. */
 object OrbitWebViewResolverRuntime {
@@ -248,7 +257,7 @@ object OrbitWebViewResolverRuntime {
 
         private fun configure(view: WebView) {
             val settings = view.settings
-            settings.javaScriptEnabled = true
+            enableResolverPageScripts(settings)
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
             settings.allowContentAccess = false
@@ -343,8 +352,9 @@ object OrbitWebViewResolverRuntime {
             if (interceptUrl.containsMatchIn(url)) {
                 synchronized(capturedLock) { finalRequest = request }
                 try {
-                    requestCallback(request)
-                    finish(null)
+                    // A matching intercept URL completes resolution regardless of the callback's
+                    // return value; extra URLs use that value to decide whether to keep waiting.
+                    requestCallback(request).let { finish(null) }
                 } catch (error: Throwable) {
                     finish(error)
                 }
@@ -495,9 +505,9 @@ object OrbitWebViewResolverRuntime {
             val cleanup = Runnable {
                 val view = webView
                 if (view != null) {
-                    runCatching { view.stopLoading() }
+                    runCatching { view.stopLoading() }.fold(onSuccess = {}, onFailure = {})
                     (view.parent as? ViewGroup)?.removeView(view)
-                    runCatching { view.destroy() }
+                    runCatching { view.destroy() }.fold(onSuccess = {}, onFailure = {})
                     webView = null
                 }
                 removeSession(activity, this)
@@ -550,7 +560,7 @@ internal fun <T> registerCancelableResource(
     activeResources.add(resource)
     if (completed.get()) {
         activeResources.remove(resource)
-        runCatching { cancelResource(resource) }
+        runCatching { cancelResource(resource) }.fold(onSuccess = {}, onFailure = {})
         return false
     }
     return true

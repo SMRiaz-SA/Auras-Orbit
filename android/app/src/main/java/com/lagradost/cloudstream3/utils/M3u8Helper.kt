@@ -1,8 +1,9 @@
 package com.lagradost.cloudstream3.utils
 
-import android.net.Uri
+import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.DrmInitData
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParser
@@ -11,6 +12,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayInputStream
 import java.util.ArrayDeque
+import androidx.annotation.OptIn
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -42,6 +44,7 @@ class M3u8Helper {
         ): List<ExtractorLink> =
             generateM3u8Internal(source, streamUrl, referer, quality, headers, name, true)
 
+        @OptIn(markerClass = [UnstableApi::class])
         private suspend fun generateM3u8Internal(
             source: String,
             streamUrl: String,
@@ -82,6 +85,7 @@ class M3u8Helper {
         val headers: Map<String, String> = emptyMap(),
     )
 
+    @OptIn(markerClass = [UnstableApi::class])
     suspend fun m3u8Generation(
         m3u8: M3u8Stream,
         returnThis: Boolean? = true,
@@ -94,6 +98,7 @@ private const val MAX_PLAYLIST_VARIANTS = 64
 private const val PLAYLIST_DEADLINE_MILLIS = 30_000L
 private const val UNKNOWN_QUALITY = 400
 
+@UnstableApi
 private suspend fun expandPlaylist(
     input: M3u8Helper.M3u8Stream,
     returnThis: Boolean,
@@ -118,7 +123,7 @@ private suspend fun expandPlaylist(
 
             val parsed = try {
                 HlsPlaylistParser().parse(
-                    Uri.parse(playlist.url),
+                    playlist.url.toUri(),
                     ByteArrayInputStream(body.toByteArray(Charsets.UTF_8)),
                 )
             } catch (cancelled: CancellationException) {
@@ -208,6 +213,7 @@ private suspend fun expandPlaylist(
 }
 
 /** Validates all URI-bearing media-playlist fields exposed by the pinned Media3 model. */
+@UnstableApi
 private suspend fun validateHttpsMediaPlaylistTargets(playlist: HlsMediaPlaylist): Boolean {
     val validatedTargets = HashMap<String, Boolean>()
     suspend fun validateTarget(url: String?): Boolean {

@@ -171,7 +171,6 @@ public final class LocalPluginPickerRoundTripInstrumentationTest {
         try {
             return !root.findAccessibilityNodeInfosByText(text).isEmpty();
         } finally {
-            root.recycle();
         }
     }
 

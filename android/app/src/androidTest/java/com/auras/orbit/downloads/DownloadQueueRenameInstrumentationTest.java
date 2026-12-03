@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabase;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 
+import androidx.core.provider.DocumentsContractCompat;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
@@ -221,7 +222,7 @@ public final class DownloadQueueRenameInstrumentationTest {
             assertEquals("startup must persist the SAF document ID resolved under its selected tree",
                     DocumentsContract.getDocumentId(renamed), DocumentsContract.getDocumentId(storedUri));
             assertTrue("recovered URI must remain qualified by the item's exact selected tree",
-                    DocumentsContract.isTreeUri(storedUri));
+                    DocumentsContractCompat.isTreeUri(storedUri));
             assertEquals(TREE_DOCUMENT_ID, DocumentsContract.getTreeDocumentId(storedUri));
             assertEquals(storedUri, manager.getOfflineUri(id));
             assertArrayEquals(CONTENT, readDocument(Uri.parse(recovered.fileUri)));
@@ -628,7 +629,7 @@ public final class DownloadQueueRenameInstrumentationTest {
 
     private static boolean isFixtureTree(Uri candidate) {
         if (candidate == null || !STORAGE_AUTHORITY.equals(candidate.getAuthority())
-                || !DocumentsContract.isTreeUri(candidate)) return false;
+                || !DocumentsContractCompat.isTreeUri(candidate)) return false;
         try { return TREE_DOCUMENT_ID.equals(DocumentsContract.getTreeDocumentId(candidate)); }
         catch (IllegalArgumentException ignored) { return false; }
     }

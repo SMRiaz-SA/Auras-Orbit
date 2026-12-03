@@ -12,6 +12,8 @@ import android.os.Build;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 
+import androidx.core.content.ContextCompat;
+import androidx.core.provider.DocumentsContractCompat;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
@@ -736,7 +738,8 @@ public final class DownloadQueueLifecycleFailureInstrumentationTest {
             throw new AssertionError("host-selected tree argument is not a valid URI", malformed);
         }
         assertEquals("host selection must use a content URI", "content", tree.getScheme());
-        assertTrue("host selection must return a SAF tree URI", DocumentsContract.isTreeUri(tree));
+        assertTrue("host selection must return a SAF tree URI",
+                DocumentsContractCompat.isTreeUri(tree));
         assertEquals("host selection must use the queue lifecycle test provider",
                 QueueLifecycleDocumentsProvider.AUTHORITY, tree.getAuthority());
         assertEquals("host selection must match the expected fixture root", expectedRoot,
@@ -762,8 +765,8 @@ public final class DownloadQueueLifecycleFailureInstrumentationTest {
         };
         IntentFilter filter = new IntentFilter(QueueLifecycleTreeGrantActivity.ACTION_DELEGATE_RESULT);
         try {
-            if (Build.VERSION.SDK_INT >= 33) target.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            else target.registerReceiver(receiver, filter);
+            ContextCompat.registerReceiver(target, receiver, filter,
+                    ContextCompat.RECEIVER_EXPORTED);
             Intent delegate = new Intent(QueueLifecycleTreeGrantActivity.ACTION_DELEGATE_SELECTED_TREES)
                     .setClassName("com.auras.orbit.test",
                             "com.auras.orbit.downloads.QueueLifecycleTreeGrantActivity")
@@ -839,8 +842,8 @@ public final class DownloadQueueLifecycleFailureInstrumentationTest {
         };
         IntentFilter filter = new IntentFilter(QueueLifecycleTreeGrantActivity.ACTION_CLEANUP_RESULT);
         try {
-            if (Build.VERSION.SDK_INT >= 33) target.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
-            else target.registerReceiver(receiver, filter);
+            ContextCompat.registerReceiver(target, receiver, filter,
+                    ContextCompat.RECEIVER_EXPORTED);
             Intent cleanup = new Intent(QueueLifecycleTreeGrantActivity.ACTION_CLEANUP_ALL)
                     .setClassName("com.auras.orbit.test",
                             "com.auras.orbit.downloads.QueueLifecycleTreeGrantActivity")
@@ -907,7 +910,7 @@ public final class DownloadQueueLifecycleFailureInstrumentationTest {
         Uri found = null;
         for (UriPermission permission : context.getContentResolver().getPersistedUriPermissions()) {
             Uri candidate = permission.getUri();
-            if (!DocumentsContract.isTreeUri(candidate)
+            if (!DocumentsContractCompat.isTreeUri(candidate)
                     || !QueueLifecycleDocumentsProvider.AUTHORITY.equals(candidate.getAuthority())
                     || !expectedRoot.equals(DocumentsContract.getTreeDocumentId(candidate))) continue;
             assertTrue("Orbit's persisted fixture grant must include read access",

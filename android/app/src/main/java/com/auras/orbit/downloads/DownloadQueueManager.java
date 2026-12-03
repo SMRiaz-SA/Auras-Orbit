@@ -9,6 +9,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
 
+import androidx.core.provider.DocumentsContractCompat;
+
 import com.auras.orbit.player.PlaybackDnsPinning;
 import com.auras.orbit.providers.Cs3PlaybackHooks;
 
@@ -78,6 +80,8 @@ public final class DownloadQueueManager implements AutoCloseable {
     private static final String VERIFIER_STATE_TOKEN = "TOKEN";
     private static final String VERIFIER_STATE_LEGACY = "LEGACY";
     private static final int MAX_VERIFIER_TOKEN_BYTES = 64 * 1024;
+    private static final int VERIFIER_TOKEN_INT_BYTES = 4;
+    private static final int VERIFIER_TOKEN_SHORT_BYTES = 2;
 
     private final Context appContext;
     private final ContentResolver resolver;
@@ -1213,7 +1217,7 @@ public final class DownloadQueueManager implements AutoCloseable {
     }
 
     private void validateDestination(Uri tree) throws IOException {
-        if (tree == null || !DocumentsContract.isTreeUri(tree)) {
+        if (tree == null || !DocumentsContractCompat.isTreeUri(tree)) {
             throw new IOException("Choose a writable Android folder before adding a download.");
         }
         boolean writeGrant = false;
@@ -1575,7 +1579,7 @@ public final class DownloadQueueManager implements AutoCloseable {
     private TreeChildren listTreeChildren(Uri tree) {
         ArrayList<TreeChild> documents = new ArrayList<>();
         HashMap<String, TreeChild> byId = new HashMap<>();
-        if (tree == null || !DocumentsContract.isTreeUri(tree)) {
+        if (tree == null || !DocumentsContractCompat.isTreeUri(tree)) {
             return new TreeChildren(false, documents, byId);
         }
         try {
@@ -1605,7 +1609,7 @@ public final class DownloadQueueManager implements AutoCloseable {
         if (document == null || tree == null || children == null || !children.succeeded) return null;
         try {
             if (!tree.getAuthority().equals(document.getAuthority())) return null;
-            if (DocumentsContract.isTreeUri(document)
+            if (DocumentsContractCompat.isTreeUri(document)
                     && !DocumentsContract.getTreeDocumentId(tree)
                     .equals(DocumentsContract.getTreeDocumentId(document))) return null;
             String id = DocumentsContract.getDocumentId(document);
@@ -1626,7 +1630,7 @@ public final class DownloadQueueManager implements AutoCloseable {
         try {
             Uri document = Uri.parse(rawUri);
             if (!tree.getAuthority().equals(document.getAuthority())) return null;
-            if (DocumentsContract.isTreeUri(document)
+            if (DocumentsContractCompat.isTreeUri(document)
                     && !DocumentsContract.getTreeDocumentId(tree)
                     .equals(DocumentsContract.getTreeDocumentId(document))) return null;
             String id = DocumentsContract.getDocumentId(document);
@@ -1712,7 +1716,7 @@ public final class DownloadQueueManager implements AutoCloseable {
         if (isBlank(folderUri)) throw new IOException("Choose the file's selected folder again.");
         try {
             Uri tree = Uri.parse(folderUri);
-            if (!DocumentsContract.isTreeUri(tree)) throw new IOException("The saved file has no selected SAF folder.");
+            if (!DocumentsContractCompat.isTreeUri(tree)) throw new IOException("The saved file has no selected SAF folder.");
             return tree;
         } catch (IllegalArgumentException error) {
             throw new IOException("The saved file has no valid selected SAF folder.");
@@ -1749,7 +1753,7 @@ public final class DownloadQueueManager implements AutoCloseable {
     private DocumentLookup findReservedDocuments(String folderUri, String reservedName, String recoveryFileName) {
         ArrayList<Uri> documents = new ArrayList<>();
         HashSet<String> childDocumentIds = new HashSet<>();
-        if (isBlank(folderUri) || !DocumentsContract.isTreeUri(Uri.parse(folderUri))) {
+        if (isBlank(folderUri) || !DocumentsContractCompat.isTreeUri(Uri.parse(folderUri))) {
             return new DocumentLookup(false, documents, childDocumentIds);
         }
         Uri tree = Uri.parse(folderUri);
@@ -1817,9 +1821,9 @@ public final class DownloadQueueManager implements AutoCloseable {
         if (document == null || isBlank(folderUri)) return false;
         try {
             Uri tree = Uri.parse(folderUri);
-            if (!DocumentsContract.isTreeUri(tree)
+            if (!DocumentsContractCompat.isTreeUri(tree)
                     || !tree.getAuthority().equals(document.getAuthority())) return false;
-            if (!DocumentsContract.isTreeUri(document)) {
+            if (!DocumentsContractCompat.isTreeUri(document)) {
                 return isListedChild(document, listedChildIds);
             }
             return DocumentsContract.getTreeDocumentId(tree)
@@ -1955,7 +1959,7 @@ public final class DownloadQueueManager implements AutoCloseable {
                 token.apiName, token.pluginArchiveSha256, token.sourceId,
                 token.sourceUrlSha256, token.extractorData};
         byte[][] encoded = new byte[fields.length][];
-        long payloadLength = 1L + Integer.BYTES;
+        long payloadLength = 1L + VERIFIER_TOKEN_INT_BYTES;
         ByteBuffer output = null;
         try {
             for (int index = 0; index < fields.length; index++) {
@@ -1966,7 +1970,7 @@ public final class DownloadQueueManager implements AutoCloseable {
                 if (encoded[index].length > 0xffff) {
                     throw new IOException("The provider verifier token exceeds its storage limit.");
                 }
-                payloadLength += Short.BYTES + encoded[index].length;
+                payloadLength += VERIFIER_TOKEN_SHORT_BYTES + encoded[index].length;
             }
             if (payloadLength > MAX_VERIFIER_TOKEN_BYTES) {
                 throw new IOException("The provider verifier token exceeds its storage limit.");
@@ -2021,7 +2025,9 @@ public final class DownloadQueueManager implements AutoCloseable {
     private static DownloadProviderHookToken deserializeVerifierToken(byte[] clear) throws IOException {
         try {
             ByteBuffer input = ByteBuffer.wrap(clear).order(ByteOrder.BIG_ENDIAN);
-            if (input.remaining() < 1 + Integer.BYTES) throw new IOException("Invalid token.");
+            if (input.remaining() < 1 + VERIFIER_TOKEN_INT_BYTES) {
+                throw new IOException("Invalid token.");
+            }
             int version = input.get() & 0xff;
             int registrationIndex = input.getInt();
             String profileId = readTokenString(input, 128);
@@ -2043,7 +2049,7 @@ public final class DownloadQueueManager implements AutoCloseable {
     }
 
     private static String readTokenString(ByteBuffer input, int maximumCharacters) throws IOException {
-        if (input.remaining() < Short.BYTES) throw new IOException("Invalid token.");
+        if (input.remaining() < VERIFIER_TOKEN_SHORT_BYTES) throw new IOException("Invalid token.");
         int length = input.getShort() & 0xffff;
         if (length > input.remaining() || length > MAX_VERIFIER_TOKEN_BYTES) {
             throw new IOException("Invalid token.");

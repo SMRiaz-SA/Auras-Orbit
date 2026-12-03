@@ -151,6 +151,31 @@ public final class PlaybackRequestProviderQualityInstrumentationTest {
     }
 
     @Test
+    public void providerSeriesArtworkFallbackRoundTripsOnlyWithEpisodeHandoff() throws Exception {
+        String fallbackUrl = "https://art.example/series-background.jpg?size=wide";
+        PlaybackRequest.MediaMetadata media = new PlaybackRequest.MediaMetadata("series",
+                "provider", "Series", "Series", "", "", "", "", "", "", 0,
+                "", "", "", "", Collections.emptyMap(), "", Collections.emptyMap(),
+                fallbackUrl);
+        PlaybackRequest.EpisodeMetadata episode = new PlaybackRequest.EpisodeMetadata(
+                "episode-4", "Episode Four", 1, 4);
+        PlaybackRequest.Source source = new PlaybackRequest.Source("source", "Source",
+                "https://media.example/episode-4.mp4", "video/mp4", Collections.emptyMap(),
+                Collections.emptyList());
+        PlaybackRequest request = new PlaybackRequest("profile", media, episode,
+                Collections.singletonList(source), source.id, Collections.emptyList(),
+                Collections.emptyList(), 0L);
+
+        PlaybackRequest restored = decodeRequest(encodeRequest(request));
+
+        assertEquals("the title-page series fallback reaches the player handoff",
+                fallbackUrl, restored.media.providerFallbackArtworkUrl);
+        assertFalse("cleartext artwork URLs with query tokens must be rejected",
+                PlaybackRequest.isSafeProviderArtworkFallbackUrl(
+                        "http://art.example/series-background.jpg?token=secret"));
+    }
+
+    @Test
     public void providerUrlAndMagnetValuesStayStoredButAreRedactedFromLabels() {
         String urlLinkName = "https://labels.example/private-link";
         String magnetLinkName = "magnet:?xt=urn:btih:label-name";

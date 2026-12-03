@@ -16,6 +16,8 @@ import android.os.storage.StorageManager;
 import android.system.ErrnoException;
 import android.system.OsConstants;
 
+import androidx.core.provider.DocumentsContractCompat;
+
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -441,7 +443,7 @@ public final class QueueLifecycleDocumentsProvider extends DocumentsProvider {
 
     private static Bundle authorizedTreeArguments(Uri tree) {
         String rootId = null;
-        if (tree != null && DocumentsContract.isTreeUri(tree)
+        if (tree != null && DocumentsContractCompat.isTreeUri(tree)
                 && AUTHORITY.equals(tree.getAuthority())) {
             try { rootId = DocumentsContract.getTreeDocumentId(tree); }
             catch (IllegalArgumentException ignored) { }
@@ -457,7 +459,7 @@ public final class QueueLifecycleDocumentsProvider extends DocumentsProvider {
     static boolean isCanonicalTreeRoot(Uri tree, String expectedRoot) {
         if (tree == null || !isRoot(expectedRoot)) return false;
         try {
-            return DocumentsContract.isTreeUri(tree)
+            return DocumentsContractCompat.isTreeUri(tree)
                     && AUTHORITY.equals(tree.getAuthority())
                     && expectedRoot.equals(DocumentsContract.getTreeDocumentId(tree))
                     && DocumentsContract.buildTreeDocumentUri(AUTHORITY, expectedRoot).equals(tree);

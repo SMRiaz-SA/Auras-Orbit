@@ -48,7 +48,7 @@ fun MainAPI.newMovieSearchResponse(
     initializer: MovieSearchResponse.() -> Unit = {},
 ): MovieSearchResponse = MainAPIKt.newMovieSearchResponse(
     this, name, url, type, fix,
-    { value: Any? -> (value as MovieSearchResponse).apply(initializer); kotlin.Unit },
+    { value: Any? -> initializer(value as MovieSearchResponse) },
 )
 
 fun MainAPI.newTvSeriesSearchResponse(
@@ -59,7 +59,7 @@ fun MainAPI.newTvSeriesSearchResponse(
     initializer: TvSeriesSearchResponse.() -> Unit = {},
 ): TvSeriesSearchResponse = MainAPIKt.newTvSeriesSearchResponse(
     this, name, url, type, fix,
-    { value: Any? -> (value as TvSeriesSearchResponse).apply(initializer); kotlin.Unit },
+    { value: Any? -> initializer(value as TvSeriesSearchResponse) },
 )
 
 fun MainAPI.newEpisode(
@@ -67,7 +67,7 @@ fun MainAPI.newEpisode(
     initializer: Episode.() -> Unit = {},
 ): Episode = MainAPIKt.newEpisode(
     this, data,
-    { value: Any? -> (value as Episode).apply(initializer); kotlin.Unit },
+    { value: Any? -> initializer(value as Episode) },
 )
 
 suspend fun MainAPI.newMovieLoadResponse(

@@ -101,9 +101,16 @@ public final class IdentityProvenance {
     private static String bounded(String input, int max, String label) {
         if (input == null) throw new IllegalArgumentException(label);
         String value = input.trim();
-        if (value.isEmpty() || value.length() > max || value.chars().anyMatch(Character::isISOControl))
+        if (value.isEmpty() || value.length() > max || containsIsoControl(value))
             throw new IllegalArgumentException(label);
         return value;
+    }
+
+    private static boolean containsIsoControl(String value) {
+        for (int index = 0; index < value.length(); index++) {
+            if (Character.isISOControl(value.charAt(index))) return true;
+        }
+        return false;
     }
 
     /** Discards URL paths, queries, fragments and credentials from an unverified claimed reference. */

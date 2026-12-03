@@ -1379,8 +1379,10 @@ public final class JellyfinUiPlayerInstrumentationTest {
         field.setAccessible(true);
         Object value = field.get(playerActivity);
         assertTrue("player " + fieldName + " is a TextView", value instanceof android.widget.TextView);
-        float scaledDensity = target.getResources().getDisplayMetrics().scaledDensity;
-        return ((android.widget.TextView) value).getTextSize() / scaledDensity;
+        float pixelsPerSp = android.util.TypedValue.applyDimension(
+                android.util.TypedValue.COMPLEX_UNIT_SP, 1f,
+                target.getResources().getDisplayMetrics());
+        return ((android.widget.TextView) value).getTextSize() / pixelsPerSp;
     }
 
     private String describeTransportFocus() {
@@ -1976,7 +1978,6 @@ public final class JellyfinUiPlayerInstrumentationTest {
         for (int index = 0; index < node.getChildCount(); index++) {
             AccessibilityNodeInfo child = node.getChild(index);
             dumpAccessibilityNode(child, label, depth + 1, maxDepth);
-            if (child != null) child.recycle();
         }
     }
 

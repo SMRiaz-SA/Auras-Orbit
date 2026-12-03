@@ -1,5 +1,6 @@
 package com.auras.orbit.player;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
@@ -45,6 +46,7 @@ public final class SubtitleDocumentGrantManager {
     }
 
     /** Releases all stored grants not referenced by the current playback sources. */
+    @SuppressLint("ApplySharedPref")
     public static void releaseUnreferenced(Context context, Collection<String> referencedUris) {
         if (context == null) return;
         Set<String> referenced = referencedUris == null
@@ -63,6 +65,7 @@ public final class SubtitleDocumentGrantManager {
             }
         }
         if (changed) {
+            // Persist synchronously so a process stop cannot leave already-released grants stale.
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                     .edit().putStringSet(URIS_KEY, current).commit();
         }

@@ -51,7 +51,7 @@ public final class OrbitAppUpdater {
             if (responseCode != HttpURLConnection.HTTP_OK) {
                 throw new IOException("GitHub release check failed with HTTP " + responseCode + ".");
             }
-            long responseLength = connection.getContentLengthLong();
+            long responseLength = contentLength(connection);
             if (responseLength > MAX_RELEASE_RESPONSE_BYTES) {
                 throw new IOException("GitHub returned an unexpectedly large release list.");
             }
@@ -111,6 +111,18 @@ public final class OrbitAppUpdater {
         catch (NumberFormatException invalid) { throw new IllegalArgumentException("Invalid numeric Android version.", invalid); }
     }
 
+    /** Parses Content-Length directly to retain 64-bit sizes on Android 23. */
+    private static long contentLength(HttpURLConnection connection) {
+        String header = connection.getHeaderField("Content-Length");
+        if (header == null) return -1L;
+        try {
+            long value = Long.parseLong(header.trim());
+            return value < 0L ? -1L : value;
+        } catch (NumberFormatException invalid) {
+            return -1L;
+        }
+    }
+
     private static JSONObject selectApkAsset(JSONArray assets) {
         if (assets == null) return null;
         JSONObject firstApk = null;
@@ -152,7 +164,7 @@ public final class OrbitAppUpdater {
                 throw new IOException("The release APK download failed with HTTP " + responseCode + ".");
             }
             long contentLength = update.assetSize > 0L
-                    ? update.assetSize : connection.getContentLengthLong();
+                    ? update.assetSize : contentLength(connection);
             if (contentLength > 512L * 1024L * 1024L) {
                 throw new IOException("The release APK exceeds the allowed download size.");
             }
