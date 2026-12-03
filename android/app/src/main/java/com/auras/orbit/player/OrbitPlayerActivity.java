@@ -110,7 +110,6 @@ import com.auras.orbit.providers.ProviderOperationCoordinator;
 import com.auras.orbit.providers.ProviderOutcome;
 import com.auras.orbit.providers.ProviderLinkCandidate;
 import com.auras.orbit.providers.ProviderLinkLabelFormatter;
-import com.auras.orbit.providers.ProviderSourcePreferenceStore;
 import com.lagradost.cloudstream3.subtitles.AbstractSubtitleEntities;
 import com.lagradost.cloudstream3.subtitles.SubtitleResource;
 import com.lagradost.cloudstream3.syncproviders.AccountManager;
@@ -261,11 +260,9 @@ public final class OrbitPlayerActivity extends Activity {
     private Future<?> trailerResolutionTask;
     private int trailerResolutionGeneration;
     private ProviderOperationCoordinator providerOperationCoordinator;
-    private ProviderSourcePreferenceStore providerSourcePreferenceStore;
     private ProviderBatch<ProviderLinkResult> providerLinksBatch;
     private int providerResolutionGeneration;
     private boolean providerResolutionTerminal = true;
-    private boolean providerSourceManuallySelected;
     private ProviderBatch<ProviderLinkResult> queuedEpisodeLinksBatch;
     private int queuedEpisodeResolutionGeneration;
     private QueuedEpisodeResolution queuedEpisodeResolution;
@@ -1351,44 +1348,6 @@ public final class OrbitPlayerActivity extends Activity {
         if (sourceFailoverPending) continueSourceFailover();
     }
 
-    /** Applies a saved provider source/quality choice without changing fallback order. */
-    private boolean applySavedProviderSourcePreference(PlaybackRequest target,
-            ProviderLinkResult result, MediaProvider provider, String activeSourceId,
-            boolean manuallySelected) {
-        if (target == null || result == null || provider == null
-                || provider.descriptor() == null) return false;
-        String providerId = provider.descriptor().id;
-
-        if (TextUtils.isEmpty(target.profileId) || TextUtils.isEmpty(providerId)
-                || !TextUtils.equals(target.media.providerId, providerId)) return false;
-        try {
-            if (providerSourcePreferenceStore == null) {
-                providerSourcePreferenceStore = new ProviderSourcePreferenceStore(this);
-            }
-            ProviderSourcePreferenceStore.Preference preference =
-                    providerSourcePreferenceStore.getPreference(target.profileId, providerId);
-            Set<String> availableSourceIds = new HashSet<>();
-            for (PlaybackRequest.Source source : target.sources) {
-                availableSourceIds.add(source.id);
-            }
-            String selectedSourceId = activeSourceId == null
-                    ? ProviderSourcePreferenceSelection.selectDefaultSourceId(result,
-                            availableSourceIds, preference == null ? null : preference.source,
-                            preference == null ? 0 : preference.quality,
-                            target.defaultSourceId, manuallySelected)
-                    : ProviderSourcePreferenceSelection.selectProgressiveDefaultSourceId(result,
-                            availableSourceIds, preference == null ? null : preference.source,
-                            preference == null ? 0 : preference.quality,
-                            target.defaultSourceId, activeSourceId, manuallySelected);
-            if (TextUtils.equals(selectedSourceId, target.defaultSourceId)) return false;
-            target.defaultSourceId = selectedSourceId;
-            return true;
-        } catch (RuntimeException ignored) {
-            // Preference storage is optional; provider order remains the fallback behavior.
-            return false;
-        }
-    }
-
     private void consumeProviderLinkSnapshot(ProviderLinkResult result) {
         DeferredProviderPlayback pending = deferredProviderPlayback;
         if (pending == null || result == null) return;
@@ -1402,7 +1361,6 @@ public final class OrbitPlayerActivity extends Activity {
             } catch (IllegalArgumentException noPlayableCandidateYet) {
                 return;
             }
-            applySavedProviderSourcePreference(firstRequest, result, pending.provider, null, false);
             firstRequest.activateProviderHooks(providerOperationCoordinator);
             request = firstRequest;
             currentSource = request.getDefaultSource();
@@ -1416,24 +1374,10 @@ public final class OrbitPlayerActivity extends Activity {
         }
 
         PlaybackRequest.Source activeSource = currentSource;
-        String previousDefaultSourceId = request.defaultSourceId;
         List<PlaybackRequest.Subtitle> previousSubtitles = activeSource == null
                 ? Collections.emptyList() : new ArrayList<>(activeSource.subtitles);
         request.mergeProviderLinkResult(result, pending.provider.descriptor().name,
                 providerOperationCoordinator);
-        boolean preferredSourceArrived = applySavedProviderSourcePreference(request, result,
-                pending.provider, activeSource == null ? null : activeSource.id,
-                providerSourceManuallySelected);
-        if (preferredSourceArrived && !sourceFailoverPending && player != null
-                && activeSource != null && activeSource == currentSource
-                && TextUtils.equals(previousDefaultSourceId, activeSource.id)) {
-            PlaybackRequest.Source preferredSource = request.getDefaultSource();
-            if (preferredSource != activeSource) {
-                long resumePositionMs = Math.max(safeCurrentPositionForSourceChange(),
-                        request.initialPositionMs);
-                loadSource(preferredSource, resumePositionMs, player.getPlayWhenReady());
-            }
-        }
         refreshProviderSourceLabels();
         if (activeSource != null && activeSource == currentSource
                 && !sameProviderSubtitles(previousSubtitles, activeSource.subtitles)
@@ -2711,7 +2655,7 @@ public final class OrbitPlayerActivity extends Activity {
         return currentProviderForQueuedEpisode(resolution.item, resolution.profileId) != null;
     }
 
-    private PlaybackRequest createPreferredQueuedEpisodeRequest(
+    private PlaybackRequest createQueuedEpisodeRequest(
             QueuedEpisodeResolution resolution, ProviderLinkResult result) {
         if (resolution == null || request == null || result == null) {
             throw new IllegalArgumentException("Queued provider links are required.");
@@ -2720,7 +2664,6 @@ public final class OrbitPlayerActivity extends Activity {
         PlaybackRequest next = resolution.fromEpisodeCatalogue
                 ? request.startCatalogueEpisode(resolution.item, result, providerName, null)
                 : request.startNext(resolution.item, result, providerName, null);
-        applySavedProviderSourcePreference(next, result, resolution.provider, null, false);
         next.activateProviderHooks(providerOperationCoordinator);
         return next;
     }
@@ -2743,7 +2686,7 @@ public final class OrbitPlayerActivity extends Activity {
             if (!resolution.playbackStarted) {
                 PlaybackRequest nextRequest = null;
                 try {
-                    nextRequest = createPreferredQueuedEpisodeRequest(resolution, outcome.value);
+                    nextRequest = createQueuedEpisodeRequest(resolution, outcome.value);
                 } catch (RuntimeException notPlayableYet) {
                     // Progressive providers may publish metadata-only snapshots before links.
                 }
@@ -2786,25 +2729,10 @@ public final class OrbitPlayerActivity extends Activity {
     private void mergeQueuedEpisodeLinkSnapshot(QueuedEpisodeResolution resolution,
             ProviderLinkResult result) {
         PlaybackRequest.Source activeSource = currentSource;
-        String previousDefaultSourceId = request.defaultSourceId;
         List<PlaybackRequest.Subtitle> previousSubtitles = activeSource == null
                 ? Collections.emptyList() : new ArrayList<>(activeSource.subtitles);
         request.mergeProviderLinkResult(result, resolution.provider.descriptor().name,
                 providerOperationCoordinator);
-        boolean preferredSourceArrived = applySavedProviderSourcePreference(request, result,
-                resolution.provider, activeSource == null ? null : activeSource.id,
-                providerSourceManuallySelected);
-        if (preferredSourceArrived && !queuedEpisodeNaturalEndPending
-                && !sourceFailoverPending && player != null
-                && activeSource != null && activeSource == currentSource
-                && TextUtils.equals(previousDefaultSourceId, activeSource.id)) {
-            PlaybackRequest.Source preferredSource = request.getDefaultSource();
-            if (preferredSource != activeSource) {
-                long resumePositionMs = Math.max(safeCurrentPositionForSourceChange(),
-                        request.initialPositionMs);
-                loadSource(preferredSource, resumePositionMs, player.getPlayWhenReady());
-            }
-        }
         refreshProviderSourceLabels();
         if (activeSource != null && activeSource == currentSource
                 && !sameProviderSubtitles(previousSubtitles, activeSource.subtitles)
@@ -2854,7 +2782,6 @@ public final class OrbitPlayerActivity extends Activity {
         dismissSourcesDialog();
         PlaybackRequest previousRequest = request;
         request = nextRequest;
-        providerSourceManuallySelected = false;
         previousRequest.closeProviderHooks();
         releaseUnreferencedSubtitleDocumentGrants();
         attemptedSourceIds.clear();
@@ -2998,8 +2925,6 @@ public final class OrbitPlayerActivity extends Activity {
         Button apply = button("Apply & play", v -> {
             PlaybackRequest.Source chosenSource = dialogSource;
             String chosenSubtitle = dialogSubtitleId;
-            providerSourceManuallySelected = chosenSource != null;
-            rememberManualProviderSourceSelection(chosenSource);
             dialog.dismiss();
             boolean subtitleNeedsSourceReload = chosenSource == currentSource
                     && chosenSubtitle.startsWith("external:")
@@ -3140,23 +3065,6 @@ public final class OrbitPlayerActivity extends Activity {
         String selection = source == dialogSource ? "Selected source: " : "Source: ";
         String state = source == currentSource ? "Currently playing." : "Ready to play.";
         return selection + label + ". " + state;
-    }
-
-    private void rememberManualProviderSourceSelection(PlaybackRequest.Source source) {
-        if (request == null || request.ephemeral || source == null
-                || TextUtils.isEmpty(request.profileId)
-                || TextUtils.isEmpty(request.media.providerId)
-                || !source.providerLinkMetadataAvailable) return;
-        try {
-            if (providerSourcePreferenceStore == null) {
-                providerSourcePreferenceStore = new ProviderSourcePreferenceStore(this);
-            }
-            providerSourcePreferenceStore.rememberManualSelection(request.profileId,
-                    request.media.providerId, source.providerLinkSource,
-                    source.providerLinkQuality);
-        } catch (RuntimeException ignored) {
-            // Remembering a choice must not block playback from the selected link.
-        }
     }
 
     private void selectProviderSource(String sourceId) {

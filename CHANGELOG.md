@@ -4,6 +4,8 @@ These notes cover published releases and local builds. Published versions are av
 
 ## [Unreleased]
 
+- Android no longer remembers provider source choices. A chosen source applies only to the current playback or download; future title and episode source lists follow provider quality and callback order.
+
 ## 1.0.0.16 — Local build (2026-12-03)
 
 - Windows provider link lookup now honors each plugin's timeout setting within the supported 5-second to 8-minute range. A malformed or oversized link callback no longer stops later callbacks; oversized optional metadata is omitted while stream URLs, headers, playlist data, and DRM fields are preserved.

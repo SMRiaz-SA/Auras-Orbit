@@ -97,11 +97,11 @@ public final class ProviderLinkLabelFormatter {
         return formatFromName(candidate.name);
     }
 
-    /** Immutable label parts. Provider/source metadata remains available for non-display logic. */
+    /** Immutable label parts with sanitized provider/source callback metadata. */
     public static final class DisplayParts {
         /** Complete one-line user-visible label, in quality/name/format/size order. */
         public final String mainLabel;
-        /** Explicit provider-declared source, retained for provider preference matching. */
+        /** Explicit provider-declared source identifier, preserved as callback metadata. */
         public final String source;
         /** Known resolution as p-format, or empty when no reliable resolution is available. */
         public final String quality;

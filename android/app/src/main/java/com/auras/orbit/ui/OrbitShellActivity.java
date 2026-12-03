@@ -139,7 +139,6 @@ import com.auras.orbit.providers.ProviderOperationCoordinator;
 import com.auras.orbit.providers.ProviderOutcome;
 import com.auras.orbit.providers.ProviderLinkCandidate;
 import com.auras.orbit.providers.ProviderLinkLabelFormatter;
-import com.auras.orbit.providers.ProviderSourcePreferenceStore;
 import com.auras.orbit.providers.Cs3MediaProviderAdapter;
 import com.auras.orbit.providers.Cs3ProviderRegistry;
 import com.auras.orbit.providers.SearchRequest;
@@ -361,7 +360,6 @@ public final class OrbitShellActivity extends Activity implements
     private ShellState shellState;
     private LocalProfileStore profileStore;
     private ProviderSelectionStore providerSelectionStore;
-    private ProviderSourcePreferenceStore providerSourcePreferenceStore;
     private ProviderOperationCoordinator providerOperationCoordinator;
     private Cs3ProviderRegistry cs3ProviderRegistry;
     private boolean observingProviderMetadata;
@@ -924,7 +922,6 @@ public final class OrbitShellActivity extends Activity implements
         shellState = new ShellState();
         profileStore = orbitApplication.getLocalProfileStore();
         providerSelectionStore = orbitApplication.getProviderSelectionStore();
-        providerSourcePreferenceStore = new ProviderSourcePreferenceStore(this);
         providerOperationCoordinator = orbitApplication.getProviderOperationCoordinator();
         cs3ProviderRegistry = orbitApplication.getCs3ProviderRegistry();
         extensionManager = orbitApplication.getCloudStreamExtensionManager();
@@ -8950,7 +8947,7 @@ public final class OrbitShellActivity extends Activity implements
         if (result == null) return;
         boolean alreadyVisible = providerDetailsLinkDiscoveriesVisible;
         ArrayList<ProviderPlaybackCandidate> discoveries = new ArrayList<>();
-        for (Integer orderedIndex : orderedProviderSourceIndexes(provider, result)) {
+        for (Integer orderedIndex : result.orderedLinkIndexesByQuality()) {
             if (orderedIndex == null || orderedIndex < 0 || orderedIndex >= result.links.size()) continue;
             ProviderLinkCandidate candidate = result.links.get(orderedIndex);
             if (candidate == null) continue;
@@ -8986,7 +8983,7 @@ public final class OrbitShellActivity extends Activity implements
         ArrayList<ProviderPlaybackCandidate> playable = new ArrayList<>();
         ArrayList<ProviderPlaybackCandidate> downloadable = new ArrayList<>();
         int unsupportedCount = 0;
-        for (Integer orderedIndex : orderedProviderSourceIndexes(provider, result)) {
+        for (Integer orderedIndex : result.orderedLinkIndexesByQuality()) {
             if (orderedIndex == null || orderedIndex < 0 || orderedIndex >= result.links.size()) continue;
             int sourceIndex = orderedIndex;
             ProviderLinkCandidate candidate = result.links.get(sourceIndex);
@@ -9052,7 +9049,7 @@ public final class OrbitShellActivity extends Activity implements
         ArrayList<ProviderPlaybackCandidate> playable = new ArrayList<>();
         ArrayList<ProviderPlaybackCandidate> downloadable = new ArrayList<>();
         int unsupportedCount = 0;
-        for (Integer orderedIndex : orderedProviderSourceIndexes(provider, result)) {
+        for (Integer orderedIndex : result.orderedLinkIndexesByQuality()) {
             if (orderedIndex == null || orderedIndex < 0 || orderedIndex >= result.links.size()) continue;
             int sourceIndex = orderedIndex;
             ProviderLinkCandidate candidate = result.links.get(sourceIndex);
@@ -9107,38 +9104,6 @@ public final class OrbitShellActivity extends Activity implements
         providerDetailsStatus = appendProviderLinkMetadataDiagnostic(
                 appendRejectedSubtitleCallbackDiagnostic(status, result.rejectedSubtitleCount),
                 result.diagnostic);
-    }
-
-    private List<Integer> orderedProviderSourceIndexes(MediaProvider provider,
-            com.auras.orbit.providers.ProviderLinkResult result) {
-        if (result == null) return Collections.emptyList();
-        List<Integer> baseOrder = result.orderedLinkIndexesByQuality();
-        if (provider == null || provider.descriptor() == null
-                || TextUtils.isEmpty(providerDetailsProfileId)) return baseOrder;
-        try {
-            if (providerSourcePreferenceStore == null) {
-                providerSourcePreferenceStore = new ProviderSourcePreferenceStore(this);
-            }
-            return providerSourcePreferenceStore.orderLinkIndexes(providerDetailsProfileId,
-                    provider.descriptor().id, result.links, baseOrder);
-        } catch (RuntimeException unavailable) {
-            return baseOrder;
-        }
-    }
-
-    private void rememberManualProviderSourceSelection(MediaProvider provider,
-            ProviderPlaybackCandidate candidate) {
-        if (provider == null || provider.descriptor() == null || candidate == null
-                || candidate.providerCandidate == null || TextUtils.isEmpty(providerDetailsProfileId)) return;
-        try {
-            if (providerSourcePreferenceStore == null) {
-                providerSourcePreferenceStore = new ProviderSourcePreferenceStore(this);
-            }
-            providerSourcePreferenceStore.rememberManualSelection(providerDetailsProfileId,
-                    provider.descriptor().id, candidate.providerCandidate);
-        } catch (RuntimeException ignored) {
-            // A storage issue must not prevent the explicitly selected source from opening.
-        }
     }
 
     private String providerLinkFailureStatus(MediaProvider provider, boolean timedOut, boolean episode) {
@@ -9847,7 +9812,6 @@ public final class OrbitShellActivity extends Activity implements
                         renderProviderResultsPreservingViewport();
                         return;
                     }
-                    rememberManualProviderSourceSelection(providerDetailsProvider, candidate);
                     if (providerDetailsItem != null
                             && providerDetailsItem.kind == MediaKind.SERIES) {
                         launchProviderEpisodePlayback(providerDetailsProvider, providerDetailsItem,
@@ -13407,9 +13371,6 @@ public final class OrbitShellActivity extends Activity implements
         new AlertDialog.Builder(this).setTitle("Choose source")
                 .setAdapter(providerPlaybackSourceChooserAdapter(sources), (dialog, which) -> {
                     if (which < 0 || which >= sources.size()) return;
-                    if (sources.get(which).isPlayable()) {
-                        rememberManualProviderSourceSelection(provider, sources.get(which));
-                    }
                     if (title != null && title.kind == MediaKind.SERIES) {
                         launchProviderEpisodePlayback(provider, title, episode, sources.get(which));
                     } else launchProviderPlayback(provider, title, sources.get(which));
@@ -14046,7 +14007,6 @@ public final class OrbitShellActivity extends Activity implements
                 .setTitle("Choose download source")
                 .setItems(labels, (dialog, which) -> {
                     if (which >= 0 && which < candidates.size()) {
-                        rememberManualProviderSourceSelection(provider, candidates.get(which));
                         enqueueProviderDownload(provider, item, candidates.get(which));
                     }
                 })
@@ -14076,7 +14036,6 @@ public final class OrbitShellActivity extends Activity implements
                 .setTitle("Choose episode download source")
                 .setItems(labels, (dialog, which) -> {
                     if (which >= 0 && which < candidates.size()) {
-                        rememberManualProviderSourceSelection(provider, candidates.get(which));
                         enqueueProviderEpisodeDownload(provider, series, episode, candidates.get(which));
                     }
                 })

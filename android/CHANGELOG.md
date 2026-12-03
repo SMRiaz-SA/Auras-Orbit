@@ -4,6 +4,8 @@ These notes cover published Android releases and local builds. Published version
 
 ## [Unreleased]
 
+- Android no longer remembers provider source choices. A chosen source applies only to the current playback or download; future title and episode source lists follow provider quality and callback order.
+
 ## 1.0.0.16 — Local build (2026-12-03)
 
 - Provider sources appear as link callbacks arrive on title and episode pages. Details and season downloads use the provider's bounded link-resolution timeout, and partial results remain visible but unavailable if resolution ends early.
