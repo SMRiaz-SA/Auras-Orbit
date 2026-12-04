@@ -142,6 +142,110 @@ class HomeFeedRouteRetentionInstrumentationTest {
     }
 
     @Test
+    fun nonScrollableHomeRailLoadsNextPageOnDpadRightAndKeepsFocus() {
+        val profileId = fixtureProfileId
+            ?: throw AssertionError("the disposable profile was not prepared")
+        val pluginId = FIXTURE_PLUGIN_ID
+        assertFalse("the fixture plugin ID must not already be installed",
+            extensionManager.getInstalledPlugin(pluginId) != null)
+        assertFalse("the fixture plugin must not already own a runtime handle", runtime.isLoaded(pluginId))
+        assertFalse("APIHolder must not already contain this fixture provider",
+            APIHolder.INSTANCE.allProviders.any { it === fixtureApi })
+        fixtureApi.firstHomePageHasNext = true
+        fixtureApi.failFirstSecondHomePage = false
+
+        val markerDirectory = File(target.cacheDir, FIXTURE_DIRECTORY_NAME)
+        assertTrue("the provider runtime marker directory is app-private",
+            markerDirectory.mkdirs() || markerDirectory.isDirectory)
+        fixtureMarker = File(markerDirectory, "registration.fixture-marker")
+        assertTrue("the provider runtime marker is created", fixtureMarker!!.createNewFile())
+        fixtureExtensionWritten = true
+        addFixtureExtensionGrant(profileId, pluginId)
+
+        val plugin = object : BasePlugin() { }
+        fixtureTransaction = hostServices.beginPluginLoad(pluginId, fixtureMarker!!.absolutePath, plugin)
+        plugin.registerMainAPI(fixtureApi)
+        fixtureTransaction!!.commit()
+        seedLoadedPluginHandle(plugin, fixtureMarker!!, fixtureTransaction!!, pluginId)
+        assertEquals("the real registry publishes Home metadata for the fake provider",
+            Cs3ProviderRegistry.MetadataReadiness.READY,
+            registry.awaitProviderMetadata(profileId, pluginId, 0, 5_000L))
+
+        val providerId = "$PROVIDER_ID_PREFIX$pluginId:provider-0"
+        fixtureSelectionWritten = true
+        selectionStore.setOrderedProviderIds(profileId, listOf(providerId))
+        selectionStore.setSelectedProviderIds(profileId, listOf(providerId), listOf(providerId))
+        onMain { invokeRender(shell!!) }
+
+        await("the fixture provider must start its initial Home request") {
+            fixtureApi.homeRequests.size == 1
+        }
+        await("the one-item Home shelf must be mounted") {
+            findText(shell!!, SHELF_TITLE) != null
+                && findHomeRail(shell!!, SHELF_TITLE)?.adapter?.itemCount == 1
+        }
+        val rail = findHomeRail(shell!!, SHELF_TITLE)
+            ?: throw AssertionError("the one-item provider Home rail must be mounted")
+        onMain {
+            rail.layoutDirection = View.LAYOUT_DIRECTION_LTR
+            rail.requestLayout()
+        }
+        instrumentation.waitForIdleSync()
+        SystemClock.sleep(750L)
+        assertFalse("one card cannot scroll left", rail.canScrollHorizontally(-1))
+        assertFalse("one card cannot scroll right", rail.canScrollHorizontally(1))
+        assertEquals("attaching a non-scrollable shelf does not fetch its next page",
+            listOf("1:$MAIN_PAGE_NAME"), fixtureApi.homeRequests.toList())
+
+        fixtureApi.pauseSecondHomePage = true
+        val firstCard = onMainValue {
+            val layout = rail.layoutManager as? LinearLayoutManager
+                ?: throw AssertionError("the Home rail must use a horizontal layout manager")
+            val firstItem = layout.findViewByPosition(0)
+                ?: throw AssertionError("the first Home card must be attached")
+            findView(firstItem) { it.isFocusable && it.isClickable }
+                ?: throw AssertionError("the first Home card must be focusable")
+        }
+        onMain {
+            assertTrue("the first Home card can receive remote focus", firstCard.requestFocus())
+        }
+        val homeNavigationTarget = findTagged(shell!!, "nav_HOME")
+            ?: throw AssertionError("the Home navigation target must be mounted")
+        instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_LEFT)
+        assertSame("DPAD_LEFT at the LTR rail start returns to Home navigation",
+            homeNavigationTarget, onMainValue { shell!!.currentFocus })
+        onMain {
+            assertTrue("the first Home card can regain remote focus", firstCard.requestFocus())
+        }
+        instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
+        await("DPAD_RIGHT at a non-scrollable shelf end requests the next provider page") {
+            fixtureApi.homeRequests.size == 2
+        }
+        assertSame("focus stays on the one visible card while the page loads",
+            firstCard, onMainValue { shell!!.currentFocus })
+        assertEquals("the focused edge requests exactly page two",
+            listOf("1:$MAIN_PAGE_NAME", "2:$MAIN_PAGE_NAME"), fixtureApi.homeRequests.toList())
+
+        fixtureApi.releaseSecondHomePage()
+        await("the next page appends a new card to the same non-scrollable rail") {
+            rail.adapter?.itemCount == 2
+        }
+        val appendedCard = onMainValue {
+            val layout = rail.layoutManager as LinearLayoutManager
+            val appendedItem = layout.findViewByPosition(1)
+                ?: throw AssertionError("the appended Home card must be attached")
+            findView(appendedItem) { it.isFocusable && it.isClickable }
+                ?: throw AssertionError("the appended Home card must be focusable")
+        }
+        instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertSame("the newly appended card is the next rightward focus target",
+            appendedCard, onMainValue { shell!!.currentFocus })
+        instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertSame("DPAD_RIGHT at an exhausted rail stays on its final card",
+            appendedCard, onMainValue { shell!!.currentFocus })
+    }
+
+    @Test
     fun homeFeedSurvivesRoutesAndActivityStopsUntilMetadataChanges() {
         val profileId = fixtureProfileId
             ?: throw AssertionError("the disposable profile was not prepared")
@@ -377,6 +481,49 @@ class HomeFeedRouteRetentionInstrumentationTest {
         await("scrolling toward the end of an RTL Home rail loads its next page") {
             fixtureApi.homeRequests.size == 2
         }
+        val rtlLastCard = onMainValue {
+            val layout = rail.layoutManager as? LinearLayoutManager
+                ?: throw AssertionError("the Home rail must use a horizontal layout manager")
+            val lastItem = layout.findViewByPosition(HOME_ITEM_COUNT - 1)
+                ?: throw AssertionError("the last first-page card must be visible at the rail end")
+            findView(lastItem) { it.isFocusable && it.isClickable }
+                ?: throw AssertionError("the last first-page card must be focusable")
+        }
+        onMain {
+            assertTrue("the final RTL Home card can receive remote focus", rtlLastCard.requestFocus())
+        }
+        val towardRtlStartPosition = onMainValue {
+            val candidate = rtlLastCard.focusSearch(View.FOCUS_RIGHT)
+                ?: throw AssertionError("DPAD_RIGHT must find the previous card in the RTL rail")
+            val item = rail.findContainingItemView(candidate)
+                ?: throw AssertionError("the RTL previous-card focus target must remain in the rail")
+            rail.getChildAdapterPosition(item)
+        }
+        assertEquals("DPAD_RIGHT moves one card toward the RTL rail start",
+            HOME_ITEM_COUNT - 2, towardRtlStartPosition)
+        val endFocusCandidate = onMainValue { rtlLastCard.focusSearch(View.FOCUS_LEFT) }
+        assertSame("DPAD toward the logical rail end keeps focus on the last card while its page loads",
+            rtlLastCard, endFocusCandidate)
+        onMain {
+            (rail.layoutManager as LinearLayoutManager).scrollToPosition(0)
+            rail.requestLayout()
+        }
+        instrumentation.waitForIdleSync()
+        val rtlFirstCard = onMainValue {
+            val layout = rail.layoutManager as LinearLayoutManager
+            val firstItem = layout.findViewByPosition(0)
+                ?: throw AssertionError("the first RTL Home card must be visible at the rail start")
+            findView(firstItem) { it.isFocusable && it.isClickable }
+                ?: throw AssertionError("the first RTL Home card must be focusable")
+        }
+        val homeNavigationTarget = findTagged(shell!!, "nav_HOME")
+            ?: throw AssertionError("the Home navigation target must be mounted")
+        onMain {
+            assertTrue("the first RTL Home card can receive remote focus", rtlFirstCard.requestFocus())
+        }
+        val startFocusCandidate = onMainValue { rtlFirstCard.focusSearch(View.FOCUS_RIGHT) }
+        assertSame("DPAD_RIGHT at the RTL logical start exits to Home navigation",
+            homeNavigationTarget, startFocusCandidate)
         onMain {
             val viewAll = findHomeViewAllButton(shell!!, LONG_SHELF_TITLE)
                 ?: throw AssertionError("the target shelf View all action must be mounted")
@@ -1015,6 +1162,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
         @Volatile var heroBackgroundUrl = HERO_BACKGROUND_URL
         @Volatile var heroLogoUrl = ""
         @Volatile var firstHomePageHasNext = false
+        @Volatile var failFirstSecondHomePage = true
         @Volatile var pauseFirstHomePage = false
         @Volatile var pauseSecondHomePage = false
         @Volatile var pauseSecondHomePageRetry = false
@@ -1056,11 +1204,14 @@ class HomeFeedRouteRetentionInstrumentationTest {
                     "the fixture's Home page retry was not released"
                 }
             }
-            if (pageTwoAttempt == 1) {
+            if (pageTwoAttempt == 1 && failFirstSecondHomePage) {
                 throw IllegalStateException("fixture page-two failure before retry")
             }
+            val shortPageSuffix = if (page == 1) "" else " Page $page"
+            val shortPageUrl = if (page == 1) "$FIXTURE_TITLE_URL/short"
+                else "$FIXTURE_TITLE_URL/short-$page"
             val shortItem = MovieSearchResponse(
-                "$TITLE Short", "$FIXTURE_TITLE_URL/short", PROVIDER_NAME, TvType.Movie,
+                "$TITLE Short$shortPageSuffix", shortPageUrl, PROVIDER_NAME, TvType.Movie,
                 "https://images.fixture.invalid/hero-poster.jpg", null, null, null, emptyMap(), null,
             )
             val itemStart = if (page == 1) 0 else HOME_ITEM_COUNT

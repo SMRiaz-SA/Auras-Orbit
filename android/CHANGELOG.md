@@ -6,7 +6,7 @@ These notes cover published Android releases and local builds. Published version
 
 - My List preserves saved posters when a provider refresh omits artwork. Playback progress keeps the provider's poster URL separate from retained resume artwork, with artwork updates matched to the profile, provider, title, and episode.
 - Continue Watching fills a missing episode image from available episode artwork, then uses safe series background or poster artwork. Late artwork updates cannot replace a newer episode or cross provider/profile boundaries.
-- Android TV Home shelves preserve the same visible card and offset while retrying or appending provider results in both left-to-right and right-to-left layouts.
+- Android TV Home rails preserve focus while provider results append, load more titles when right is pressed at the rail edge even if the row cannot scroll, and keep left/right remote navigation predictable in both left-to-right and right-to-left layouts.
 - Provider episode playback carries validated series artwork as a fallback, keeps links arriving through callbacks available, and presents subtitle rows with readable labels while retaining the provider subtitle ID.
 - SAF folder validation and dynamic receiver registration use AndroidX compatibility APIs; WebView service-worker cleanup and updater response-size handling remain compatible with the supported Android versions.
 - Android dependencies and platform API usage were updated while retaining API 23 support. Lint reports no new issues; the baseline filters 13 dependency advisories that require newer Android APIs or are not published.

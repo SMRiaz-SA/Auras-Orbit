@@ -5288,6 +5288,60 @@ public final class OrbitShellActivity extends Activity implements
         }
     }
 
+    /**
+     * Keeps D-pad navigation inside provider Home rails at their horizontal edge. The normal
+     * RecyclerView focus search falls back to nearby controls when there is no attached child
+     * in the requested direction, which can move TV focus into the next rail's View all button.
+     */
+    private final class ProviderHomeRailLayoutManager extends LinearLayoutManager {
+        private final HomeRailState homeRailState;
+        private RecyclerView attachedRail;
+
+        ProviderHomeRailLayoutManager(HomeRailState homeRailState) {
+            super(OrbitShellActivity.this, RecyclerView.HORIZONTAL, false);
+            this.homeRailState = homeRailState;
+        }
+
+        @Override public void onAttachedToWindow(RecyclerView view) {
+            super.onAttachedToWindow(view);
+            attachedRail = view;
+        }
+
+        @Override public void onDetachedFromWindow(RecyclerView view,
+                RecyclerView.Recycler recycler) {
+            if (attachedRail == view) attachedRail = null;
+            super.onDetachedFromWindow(view, recycler);
+        }
+
+        @Override public View onInterceptFocusSearch(View focused, int direction) {
+            RecyclerView rail = attachedRail;
+            if (homeRailState == null || rail == null || !rail.isAttachedToWindow()) return null;
+            View itemView = rail.findContainingItemView(focused);
+            if (itemView == null) return null;
+            int position = rail.getChildAdapterPosition(itemView);
+            int itemCount = rail.getAdapter() == null ? 0 : rail.getAdapter().getItemCount();
+            if (position == RecyclerView.NO_POSITION || itemCount == 0) return null;
+
+            boolean rightToLeft = rail.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
+            int logicalStartDirection = rightToLeft ? View.FOCUS_RIGHT : View.FOCUS_LEFT;
+            int logicalEndDirection = rightToLeft ? View.FOCUS_LEFT : View.FOCUS_RIGHT;
+            if (direction == logicalEndDirection && position == itemCount - 1) {
+                // A rightward D-pad attempt is also the continuation trigger. This covers short
+                // pages that fit in the viewport and therefore never emit a non-zero scroll delta.
+                if (!homeRailState.loading && !homeRailState.failed && !homeRailState.exhausted
+                        && !TextUtils.isEmpty(homeRailState.nextCursor)) {
+                    requestNextHomeRailPage(homeRailState);
+                }
+                return focused;
+            }
+            if (direction == logicalStartDirection && position == 0) {
+                View homeNavigation = findTaggedView(getWindow().getDecorView(), "nav_HOME");
+                return homeNavigation == null ? focused : homeNavigation;
+            }
+            return null;
+        }
+    }
+
     private void addProviderHomeSectionHeading(LinearLayout parent, HomeRailState state,
             boolean television) {
         LinearLayout row = new LinearLayout(this);
@@ -5781,8 +5835,8 @@ public final class OrbitShellActivity extends Activity implements
         scroll.setItemViewCacheSize(2);
         String railViewTag = "provider_rail_view_" + Integer.toHexString(railKey.hashCode());
         scroll.setTag(railViewTag);
-        LinearLayoutManager layoutManager = new LinearLayoutManager(
-                this, RecyclerView.HORIZONTAL, false);
+        LinearLayoutManager layoutManager = new ProviderHomeRailLayoutManager(
+                television && route == ShellRoute.HOME ? homeRailState : null);
         layoutManager.setRecycleChildrenOnDetach(true);
         scroll.setLayoutManager(layoutManager);
         ProviderMediaRailAdapter adapter = new ProviderMediaRailAdapter(items,
