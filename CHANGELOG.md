@@ -1,10 +1,10 @@
 # Release history
 
-These notes cover published releases and the current local release candidate. Published versions are available from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases). Version 1.0.0.16 is prepared locally and has not been published.
+These notes cover published releases available from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases).
 
 ## [Unreleased]
 
-## 1.0.0.16 — 2026-12-05
+## [1.0.0.16](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.16) — 2026-12-05
 
 - Android TV shelves move reliably in either direction and load more titles at the end. Returning to a shelf keeps your place and artwork ready.
 - Android quick search has a larger, easier-to-read input, and key screens keep your place and remote selection when the display changes.

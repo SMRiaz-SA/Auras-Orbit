@@ -2,9 +2,9 @@
 
 ## Release state
 
-The latest public release is **1.0.0.15**. The coordinated local source version is **1.0.0.16**, with Android version code **100000016**. The `.16` candidate is not yet pushed or tagged. `origin/main` was fetched and has not advanced beyond the seven commits already present on local `main`; there are also uncommitted source and documentation changes in the worktree.
+The latest public release is [**1.0.0.16**](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.16), with Android version code **100000016** and minimum Android API 23. The release source commit `7ecfb0186c3c0f899cd1317e8854f34d02103133` was pushed to `main` and tagged `v1.0.0.16`.
 
-The repository's release workflow is tag based: after local packaging and verification, push the verified `main` commit and then push `v1.0.0.16`. The tag workflow checks version alignment and builds the Windows distributions and signed Android APK before publishing a GitHub Release. No release tag has been created yet.
+The tag-based GitHub Actions release workflow completed successfully (run `47493261574`); version checks, formatting, JVM/native tests, distribution verification, Android APK verification, installer and portable packaging, and release publication all passed. The release provides the Android APKs, Windows installer, and portable ZIP. This status report and current-version documentation are being reconciled in a follow-up `main` commit; the release tag remains on the verified release source commit.
 
 ## Warning audit
 
@@ -44,10 +44,10 @@ The final `build-local-deliverables.ps1 -ForceArchives` run completed all format
 - `Auras-Orbit-Source-1.0.0.16.zip` — 94,683,911 bytes; SHA-256 `9D1DB4E2F0C307E3583A8A8D7DF614B66EF04062E0037C6780C61B9C385F3862`.
 - `Auras-Orbit.apk` and `1.0.0.16.apk` — 71,680,227 bytes each; SHA-256 `543B5D7C4B6700239766DF9FE2E3678D7966E7F9EBBC649F7BCFCABCB6F38C32`.
 
-The deliverable output folders contain only version `.16` release files; no older numbered release artifacts remain there. The local `.16` artifacts are ready, but have not been pushed or published.
+The deliverable output folders contain only version `.16` release files; no older numbered release artifacts remain there. These are local build outputs from the verified `.16` release source. The GitHub release workflow independently rebuilt and published the installer, portable ZIP, and APKs; the source ZIP remains a local deliverable.
 
 ## Worktree and emulator
 
-The worktree contains local `.16` changes and remains uncommitted pending GitHub publication. No content push or release tag has been made. The isolated incoming-request test used the separate `com.auras.orbit.debug` package and a disposable `OrbitAudit` profile; it did not alter the regular Orbit profile.
+The release source and `v1.0.0.16` tag are published on GitHub. The isolated incoming-request test used the separate `com.auras.orbit.debug` package and a disposable `OrbitAudit` profile; it did not alter the regular Orbit profile.
 
 User-facing changes are recorded in the [root changelog](CHANGELOG.md) and [Android changelog](android/CHANGELOG.md). Historical feature-gap notes remain in [ANDROID_FEATURE_GAP_REGISTER.md](ANDROID_FEATURE_GAP_REGISTER.md).
