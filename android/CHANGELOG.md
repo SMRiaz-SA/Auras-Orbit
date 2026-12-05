@@ -1,24 +1,21 @@
 # Android release history
 
-These notes cover published Android releases and local builds. Published versions are available from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases). Version 1.0.0.16 below is a local build and has not been published.
+These notes cover published Android releases and the current local release candidate. Published versions are available from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases). Version 1.0.0.16 is prepared locally and has not been published.
 
 ## [Unreleased]
 
-- My List preserves saved posters when a provider refresh omits artwork. Playback progress keeps the provider's poster URL separate from retained resume artwork, with artwork updates matched to the profile, provider, title, and episode.
-- Continue Watching fills a missing episode image from available episode artwork, then uses safe series background or poster artwork. Late artwork updates cannot replace a newer episode or cross provider/profile boundaries.
-- Android TV Home rails preserve focus while provider results append, load more titles when right is pressed at the rail edge even if the row cannot scroll, and keep left/right remote navigation predictable in both left-to-right and right-to-left layouts.
-- Provider episode playback carries validated series artwork as a fallback, keeps links arriving through callbacks available, and presents subtitle rows with readable labels while retaining the provider subtitle ID.
-- SAF folder validation and dynamic receiver registration use AndroidX compatibility APIs; WebView service-worker cleanup and updater response-size handling remain compatible with the supported Android versions.
-- Android dependencies and platform API usage were updated while retaining API 23 support. Lint reports no new issues; the baseline filters 13 dependency advisories that require newer Android APIs or are not published.
+## 1.0.0.16 — 2026-12-05
 
-## 1.0.0.16 — Local build (2026-12-03)
-
-- Android no longer remembers provider source choices. A chosen source applies only to the current playback or download; future title and episode source lists follow provider quality and callback order.
-- My List preserves an existing poster and title details when provider refresh results are partial; quick-save can fall back to title details or already-linked catalog artwork.
-- Continue Watching can fill a missing episode image from available episode artwork and keeps that image attached to the episode whose progress is current.
-- Provider sources appear as link callbacks arrive on title and episode pages. Details and season downloads use the provider's bounded link-resolution timeout, and partial results remain visible but unavailable if resolution ends early.
-- DRM-protected provider links remain visible with a clear unavailable explanation; Orbit Android does not offer them as ordinary playable streams.
-- TV AVD acceptance verified Star Trek: Strange New Worlds saved with its poster in Watching, S01E04 playback start, and its episode still in Continue Watching.
+- Android TV shelves move more reliably left and right, load more titles at the end, and keep your place when you return. Shelf artwork is ready as you scroll.
+- Quick search has a larger, easier-to-read input. Settings, Library, and title details keep your place and remote selection when the display changes.
+- Incoming requests on Android TV are brought into view, with remote selection moved to an available action.
+- Repository links that use HTTP and bulk plugin updates show clearer confirmation details before you proceed.
+- My List keeps saved posters when a provider has incomplete details. Continue Watching uses episode artwork when available and falls back to title artwork when it is missing.
+- Episode pages show each episode's own runtime when available. Track-selection and actor-title dialogs close when you leave their screens.
+- Changing an audio track or recovering from a failed optional track preserves the current pause or play state.
+- Source searches follow each provider's configured wait time and show links as they arrive. Unresolved links remain visible as unavailable, and protected links are clearly marked.
+- A source you choose applies to the current playback or download; Orbit no longer carries that choice to later titles or episodes.
+- Episode artwork falls back to available title artwork when needed, and subtitle options use clearer names.
 
 ## [1.0.0.15](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.15)
 

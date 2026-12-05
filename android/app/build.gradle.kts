@@ -269,7 +269,7 @@ android {
 
     lint {
         // Baseline only dependency advisories that conflict with Android 23 support:
-        // Compose 1.13 needs API 24, Jackson 2.14+ needs API 26, and TMDB 2.14.0 is not published.
+        // Compose 1.13 needs API 24, and Jackson 2.14+ needs API 26.
         baseline = file("lint-baseline.xml")
         // Android 17 target SDK adds a runtime LAN permission needed by network provider plugins.
         disable += "OldTargetApi"

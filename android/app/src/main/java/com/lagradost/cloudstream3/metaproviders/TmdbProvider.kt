@@ -146,6 +146,7 @@ open class TmdbProvider : MainAPI() {
     private suspend fun TvShow.toLoadResponse(): TvSeriesLoadResponse {
         val tvSeasonsService = tmdb.tvSeasonsService()
         val episodes = mutableListOf<Episode>()
+        val episodeRuntimes = mutableListOf<Int>()
 
         val validSeasons = this.seasons?.filter { !disableSeasonZero || (it.season_number ?: 0) != 0 } ?: emptyList()
         for (season in validSeasons) {
@@ -158,6 +159,8 @@ open class TmdbProvider : MainAPI() {
             val fullSeason = response.body() ?: continue
 
             fullSeason.episodes?.forEach { episode ->
+                val episodeRuntime = episode.runtime?.takeIf { it > 0 }
+                episodeRuntime?.let(episodeRuntimes::add)
                 episodes += newEpisode(
                     TmdbLink(
                         episode.external_ids?.imdb_id ?: this.external_ids?.imdb_id,
@@ -173,6 +176,7 @@ open class TmdbProvider : MainAPI() {
                     this.score = Score.from10(episode.vote_average)
                     this.description = episode.overview
                     this.date = episode.air_date?.time
+                    this.runTime = episodeRuntime
                     this.posterUrl = getImageUrl(episode.still_path)
                 }
             }
@@ -193,7 +197,7 @@ open class TmdbProvider : MainAPI() {
             plot = overview
             addImdbId(external_ids?.imdb_id)
             tags = genres?.mapNotNull { it.name }
-            duration = episode_run_time?.average()?.toInt()
+            duration = episodeRuntimes.takeIf { it.isNotEmpty() }?.average()?.toInt()
             score = Score.from10(vote_average)
             addTrailer(videos.toTrailers())
             recommendations = (this@toLoadResponse.recommendations

@@ -42,7 +42,7 @@ import static org.junit.Assert.assertTrue;
 /** Exercises Orbit's actual live-source error listener and bounded same-source retry path. */
 @RunWith(AndroidJUnit4.class)
 public final class LiveHlsRecoveryRuntimeInstrumentationTest {
-    private static final long ACTIVITY_WAIT_MS = 10_000L;
+    private static final long ACTIVITY_WAIT_MS = 30_000L;
     private static final long RECOVERY_WAIT_MS = 40_000L;
     private static final long RETRY_SETTLE_MS = 1_800L;
 

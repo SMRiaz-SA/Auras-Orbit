@@ -47,17 +47,6 @@
 
     <issue
         id="NewerVersionAvailable"
-        message="A newer version of com.uwetrottmann.tmdb2:tmdb-java than 2.13.0 is available: 2.14.0"
-        errorLine1="tmdbJava = &quot;2.13.0&quot;"
-        errorLine2="           ~~~~~~~~">
-        <location
-            file="../gradle/libs.versions.toml"
-            line="27"
-            column="12"/>
-    </issue>
-
-    <issue
-        id="NewerVersionAvailable"
         message="A newer version of org.jetbrains.compose.material3:material3 than 1.12.0-alpha03 is available: 1.13.0"
         errorLine1="composeMaterial3 = &quot;1.12.0-alpha03&quot;"
         errorLine2="                   ~~~~~~~~~~~~~~~~">

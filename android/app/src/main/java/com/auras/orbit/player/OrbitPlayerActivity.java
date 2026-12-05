@@ -2100,6 +2100,8 @@ public final class OrbitPlayerActivity extends Activity {
                         && recoverBehindLiveWindow()) return;
                 if (!selectedExternalAudioTrackId.isEmpty()) {
                     // An optional external audio file must never strand an otherwise playable video.
+                    boolean playWhenReady = player != null && player.getPlayWhenReady();
+                    long resumePositionMs = safeCurrentPositionForSourceChange();
                     selectedExternalAudioTrackId = "";
                     externalAudioTrackGroup = null;
                     pendingExternalAudioTrackSelection = false;
@@ -2108,7 +2110,7 @@ public final class OrbitPlayerActivity extends Activity {
                     pendingNativeAudioTrackIndex = -1;
                     resetAudioSelectionOverrides();
                     showStatus("External audio is unavailable; continuing with video audio.");
-                    loadSource(currentSource, Math.max(0L, player.getCurrentPosition()), true);
+                    loadSource(currentSource, resumePositionMs, playWhenReady);
                     return;
                 }
                 if (nativeAudioTrackSelected) {
@@ -3783,11 +3785,13 @@ public final class OrbitPlayerActivity extends Activity {
                 externalAudioTrackGroup = external;
                 pendingExternalAudioTrackSelection = false;
             } else if (ready) {
+                boolean playWhenReady = player.getPlayWhenReady();
+                long resumePositionMs = safeCurrentPositionForSourceChange();
                 selectedExternalAudioTrackId = "";
                 externalAudioTrackGroup = null;
                 pendingExternalAudioTrackSelection = false;
                 showStatus("External audio is unavailable; continuing with video audio.");
-                loadSource(currentSource, Math.max(0L, player.getCurrentPosition()), true);
+                loadSource(currentSource, resumePositionMs, playWhenReady);
                 return;
             }
         }
@@ -3815,6 +3819,9 @@ public final class OrbitPlayerActivity extends Activity {
     private void openAudioTracksDialog() {
         main.removeCallbacks(hideControlsTask);
         if (player == null || currentSource == null) return;
+        if (audioTracksDialog != null && audioTracksDialog.isShowing()) {
+            audioTracksDialog.dismiss();
+        }
         List<TrackChoice> video = getTrackChoices(C.TRACK_TYPE_VIDEO);
         List<TrackChoice> audio = getTrackChoices(C.TRACK_TYPE_AUDIO);
         ArrayList<PlaybackRequest.AudioTrack> externalAudio = new ArrayList<>();
@@ -4010,6 +4017,8 @@ public final class OrbitPlayerActivity extends Activity {
     private void applyAudioTrackChoice(int selection, List<TrackChoice> choices,
             List<PlaybackRequest.AudioTrack> externalAudio) {
         if (player == null || currentSource == null) return;
+        boolean playWhenReady = player.getPlayWhenReady();
+        long resumePositionMs = safeCurrentPositionForSourceChange();
         if (selection == 0) {
             if (!selectedExternalAudioTrackId.isEmpty()) {
                 selectedExternalAudioTrackId = "";
@@ -4020,7 +4029,7 @@ public final class OrbitPlayerActivity extends Activity {
                 pendingNativeAudioTrackIndex = -1;
                 nativeAudioTrackSelected = false;
                 resetAudioSelectionOverrides();
-                loadSource(currentSource, Math.max(0L, player.getCurrentPosition()), true);
+                loadSource(currentSource, resumePositionMs, playWhenReady);
             } else {
                 nativeAudioTrackSelected = false;
                 TrackSelectionParameters.Builder builder = player.getTrackSelectionParameters().buildUpon()
@@ -4051,7 +4060,7 @@ public final class OrbitPlayerActivity extends Activity {
                 builder.addOverride(new TrackSelectionOverride(
                         choice.group.getMediaTrackGroup(), Collections.singletonList(choice.trackIndex)));
                 player.setTrackSelectionParameters(builder.build());
-                loadSource(currentSource, Math.max(0L, player.getCurrentPosition()), true);
+                loadSource(currentSource, resumePositionMs, playWhenReady);
             } else {
                 nativeAudioTrackSelected = true;
                 builder.addOverride(new TrackSelectionOverride(choice.group.getMediaTrackGroup(),
@@ -4068,7 +4077,7 @@ public final class OrbitPlayerActivity extends Activity {
                 pendingNativeAudioGroupId = "";
                 pendingNativeAudioTrackIndex = -1;
                 nativeAudioTrackSelected = false;
-                loadSource(currentSource, Math.max(0L, player.getCurrentPosition()), true);
+                loadSource(currentSource, resumePositionMs, playWhenReady);
             }
         }
     }
@@ -7904,6 +7913,7 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        dismissSourcesDialog();
         unregisterApi33BackCallback();
         cancelMediaLogoLoad();
         episodeArtworkGeneration++;

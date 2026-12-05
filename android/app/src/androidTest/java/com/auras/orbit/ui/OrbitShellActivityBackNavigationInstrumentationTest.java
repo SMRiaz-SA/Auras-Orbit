@@ -6,6 +6,7 @@ import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.os.SystemClock;
@@ -14,6 +15,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
+import android.widget.ScrollView;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
@@ -28,6 +30,7 @@ import com.auras.orbit.profile.LocalProfileStore.Profile;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.junit.Assume;
 import org.junit.runner.RunWith;
 
 import java.lang.reflect.Field;
@@ -254,6 +257,65 @@ public final class OrbitShellActivityBackNavigationInstrumentationTest {
         assertEquals("Back after recreation must remain in Settings",
                 ShellRoute.SETTINGS, currentRoute());
         assertTvFocusReturnsTo(appearanceTag);
+    }
+
+    @Test public void configurationChangePreservesScrolledNestedSettingsAndTvFocus() {
+        Assume.assumeTrue("nested Settings focus restoration requires Android TV",
+                isTelevision());
+        openRoute(ShellRoute.SETTINGS);
+        View extensionsCategory = findTag("settings_category_Extensions");
+        assertNotNull("Settings exposes its Extensions category", extensionsCategory);
+        click(extensionsCategory);
+        String focusTag = "settings_extension_repositories";
+        awaitUi("nested Extensions settings", () -> findTag(focusTag) != null
+                && readBooleanField("settingsDetailOpen"));
+
+        ScrollView oldScroll = (ScrollView) findTag("route_page_scroll");
+        ViewGroup oldPage = (ViewGroup) oldScroll.getChildAt(0);
+        View oldFocusTarget = findTag(focusTag);
+        assertNotNull("the nested Settings action is a real focus target", oldFocusTarget);
+        float density = target.getResources().getDisplayMetrics().density;
+        int minimumPageHeight = Math.round(1600f * density);
+        int expectedScrollY = Math.round(64f * density);
+        instrumentation.runOnMainSync(() -> {
+            oldPage.setMinimumHeight(minimumPageHeight);
+            oldPage.requestLayout();
+            assertTrue("the current nested Settings action receives TV focus",
+                    oldFocusTarget.requestFocus());
+            oldScroll.requestLayout();
+        });
+        instrumentation.waitForIdleSync();
+        instrumentation.runOnMainSync(() -> oldScroll.scrollTo(0, expectedScrollY));
+        awaitUi("nested Settings scrolls below its top edge", () ->
+                oldScroll.getScrollY() == expectedScrollY
+                        && currentFocusHasTag(focusTag));
+
+        Configuration changed = new Configuration(activity.getResources().getConfiguration());
+        changed.screenWidthDp = Math.max(1, changed.screenWidthDp - 120);
+        OrbitShellActivity oldActivity = activity;
+        AtomicReference<ScrollView> replacementScroll = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            oldActivity.onConfigurationChanged(changed);
+            ScrollView replacement = (ScrollView) findTag(
+                    oldActivity.getWindow().getDecorView(), "route_page_scroll");
+            assertNotNull("configuration rebuild mounts the nested Settings viewport", replacement);
+            View child = replacement.getChildAt(0);
+            assertNotNull("configuration rebuild mounts the Settings page child", child);
+            child.setMinimumHeight(minimumPageHeight);
+            child.requestLayout();
+            replacementScroll.set(replacement);
+        });
+
+        awaitUi("configuration rebuild restores nested scroll and TV focus", () ->
+                replacementScroll.get() != null
+                        && replacementScroll.get() != oldScroll
+                        && replacementScroll.get().getScrollY() == expectedScrollY
+                        && currentFocusHasTag(focusTag));
+        assertTrue("the Settings detail remains open after the configuration rebuild",
+                readBooleanField("settingsDetailOpen"));
+        assertEquals("the rebuilt Settings viewport restores its exact scroll offset",
+                expectedScrollY, replacementScroll.get().getScrollY());
+        assertTvFocusReturnsTo(focusTag);
     }
 
     @Test public void continueWatchingEmptyStateHasNoCardBackground() {
@@ -484,6 +546,15 @@ public final class OrbitShellActivityBackNavigationInstrumentationTest {
         AtomicReference<Boolean> focused = new AtomicReference<>(false);
         instrumentation.runOnMainSync(() -> focused.set(targetView.hasFocus()));
         return focused.get();
+    }
+
+    private boolean currentFocusHasTag(String expectedTag) {
+        AtomicReference<Object> tag = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            View focused = activity.getCurrentFocus();
+            tag.set(focused == null ? null : focused.getTag());
+        });
+        return expectedTag.equals(tag.get());
     }
 
     private String currentFocusDescription() {

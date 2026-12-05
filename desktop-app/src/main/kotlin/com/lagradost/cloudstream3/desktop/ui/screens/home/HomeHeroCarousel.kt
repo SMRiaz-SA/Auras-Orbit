@@ -50,6 +50,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
 @Composable
+@OptIn(coil3.annotation.ExperimentalCoilApi::class)
 fun HomeHeroCarousel(
     items: List<SearchResponse>,
     provider: MainAPI?,
@@ -99,7 +100,7 @@ fun HomeHeroCarousel(
     LaunchedEffect(currentIndex, selectedItem?.url, selectedMeta?.backdropUrl, selectedMeta != null) {
         val backdrop = selectedMeta?.backdropUrl?.takeIf { it.isNotBlank() }
         val colorSourceUrl = backdrop
-            ?: if (selectedMeta != null) provider?.fixUrlNull(selectedItem?.posterUrl) else null
+            ?: if (selectedMeta != null) provider?.fixUrlNull(selectedItem.posterUrl) else null
         onHeroBackgroundChanged(colorSourceUrl)
     }
 

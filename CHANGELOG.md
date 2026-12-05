@@ -1,21 +1,20 @@
 # Release history
 
-These notes cover published releases and local builds. Published versions are available from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases). Version 1.0.0.16 below is a local build and has not been published.
+These notes cover published releases and the current local release candidate. Published versions are available from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases). Version 1.0.0.16 is prepared locally and has not been published.
 
 ## [Unreleased]
 
-- Android keeps saved and Continue Watching artwork scoped to the matching profile, provider, title, and episode. Missing episode stills fall back to available title artwork, and playback progress no longer replaces the provider's declared poster URL.
-- Android TV Home rails preserve the focused card as provider results append, load another page when right is pressed at the rail edge even if the row cannot scroll, and keep left/right navigation inside the rail across left-to-right and right-to-left layouts.
-- Android provider playback, subtitle handling, metadata requests, and SAF download-folder access now use bounded, profile-aware and Android 23-compatible paths.
+## 1.0.0.16 — 2026-12-05
 
-## 1.0.0.16 — Local build (2026-12-03)
-
-- Android no longer remembers provider source choices. A chosen source applies only to the current playback or download; future title and episode source lists follow provider quality and callback order.
-- Android keeps saved posters and title details when provider responses are incomplete, and uses available title or episode artwork more consistently in My List and Continue Watching.
-- Windows provider link lookup now honors each plugin's timeout setting within the supported 5-second to 8-minute range. A malformed or oversized link callback no longer stops later callbacks; oversized optional metadata is omitted while stream URLs, headers, playlist data, and DRM fields are preserved.
-- Android title and episode pages show provider links as callbacks arrive, apply provider-specific timeouts to link lookup and season downloads, and retain unconfirmed discoveries as unavailable if lookup ends early.
-- Android marks DRM-protected provider links unavailable with a clear explanation instead of treating them as ordinary streams.
-- Local release packaging can run offline without test tasks and compile the Windows JNI bridge with installed Visual Studio C++ Build Tools when the pinned compiler is absent.
+- Android TV shelves move reliably in either direction and load more titles at the end. Returning to a shelf keeps your place and artwork ready.
+- Android quick search has a larger, easier-to-read input, and key screens keep your place and remote selection when the display changes.
+- Android TV brings incoming requests into view and moves remote selection to an available action.
+- Android gives clearer confirmation before opening repository links that use HTTP or applying bulk plugin updates.
+- Saved titles and Continue Watching keep available poster and episode artwork when provider details are incomplete.
+- Android episode pages show each episode's own runtime when available, and playback or title-search dialogs close cleanly when you leave those screens.
+- Changing or recovering an optional audio track keeps playback paused when you had paused it.
+- Provider source searches follow each provider's configured wait time, show links as they arrive, and mark unresolved links unavailable. Windows keeps processing valid links when a provider returns an incomplete one.
+- A manually selected Android source applies to the current playback or download and is no longer carried over to later titles or episodes.
 
 ## [1.0.0.15](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.15)
 

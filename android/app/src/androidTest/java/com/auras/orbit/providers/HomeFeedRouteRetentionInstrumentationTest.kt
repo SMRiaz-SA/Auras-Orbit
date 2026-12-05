@@ -7,11 +7,18 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
+import android.os.Debug
 import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
+import android.view.MotionEvent
 import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ImageView
 import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -65,6 +72,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.junit.Assume.assumeTrue
 
 /** Verifies a completed Home feed remains available until its provider metadata changes. */
 @RunWith(AndroidJUnit4::class)
@@ -142,7 +150,421 @@ class HomeFeedRouteRetentionInstrumentationTest {
     }
 
     @Test
+    fun televisionHomeRecyclerContinuationTracksOnlyCapturedFingerScrolls() {
+        val viewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+            ?: throw AssertionError("TV Home exposes the vertical RecyclerView viewport")
+        val oldGestureId = onMainValue { readField(shell!!, "homeScrollGestureId") as Long }
+        onMain {
+            viewport.scrollToPosition(0)
+            viewport.requestLayout()
+        }
+        instrumentation.waitForIdleSync()
+        assertEquals("programmatic row positioning does not begin a user gesture",
+            oldGestureId, onMainValue { readField(shell!!, "homeScrollGestureId") as Long })
+        assertFalse("programmatic row positioning does not count as downward user movement",
+            onMainValue { readField(shell!!, "homeScrollGestureScrolledDown") as Boolean })
+
+        dispatchVerticalSwipe(viewport)
+        var capturedGestureId = -1L
+        await("the Home RecyclerView captures and scopes a downward finger scroll") {
+            onMainValue {
+                val gestureId = readField(shell!!, "homeScrollGestureId") as Long
+                val activeGestureId = readField(shell!!, "homeScrollActiveGestureId") as Long
+                if (readField(shell!!, "homeScrollGestureScrolledDown") as Boolean
+                    && gestureId > oldGestureId && activeGestureId == gestureId) {
+                    capturedGestureId = activeGestureId
+                    true
+                } else false
+            }
+        }
+        assertTrue("the captured gesture remains scoped to Home", capturedGestureId > oldGestureId)
+        assertTrue("no provider is required to exercise the gesture gate",
+            fixtureApi.homeRequests.isEmpty())
+    }
+
+    @Test
+    fun rebindingUnchangedTvHomeRowLayoutParamsDoesNotRequestLayout() {
+        val activity = shell ?: throw AssertionError("the TV shell must be launched")
+        val viewport = findTagged(activity, "route_page_scroll") as? RecyclerView
+            ?: throw AssertionError("TV Home exposes its vertical row viewport")
+        val adapter = viewport.adapter
+            ?: throw AssertionError("TV Home exposes its semantic row adapter")
+        await("the featured row has completed its initial layout") {
+            onMainValue {
+                val holder = viewport.findViewHolderForAdapterPosition(0)
+                holder != null && (holder.itemView as? ViewGroup)?.childCount == 1
+                    && !holder.itemView.isLayoutRequested
+            }
+        }
+        val holder = onMainValue {
+            viewport.findViewHolderForAdapterPosition(0)
+                ?: throw AssertionError("the featured row must remain attached for rebinding")
+        }
+        val contentHost = holder.itemView as? ViewGroup
+            ?: throw AssertionError("the featured row uses a ViewGroup host")
+        val originalContent = contentHost.getChildAt(0)
+            ?: throw AssertionError("the featured row has one stable content child")
+        val originalParams = holder.itemView.layoutParams as? RecyclerView.LayoutParams
+            ?: throw AssertionError("the attached row has RecyclerView layout parameters")
+        val originalDimensionsAndMargins = listOf(
+            originalParams.width, originalParams.height, originalParams.topMargin,
+            originalParams.bottomMargin, originalParams.leftMargin, originalParams.rightMargin,
+        )
+        onMain {
+            assertFalse("the original row layout has settled", holder.itemView.isLayoutRequested)
+            adapter.notifyItemChanged(0)
+        }
+        awaitNextAnimationFrame(holder.itemView)
+        onMain {
+            assertSame("a same-key, same-token bind retains the existing row content",
+                originalContent, contentHost.getChildAt(0))
+            assertSame("unchanged row binding retains its existing LayoutParams object",
+                originalParams, holder.itemView.layoutParams)
+            val reboundParams = holder.itemView.layoutParams as RecyclerView.LayoutParams
+            assertEquals("unchanged row binding retains its dimensions and margins",
+                originalDimensionsAndMargins, listOf(
+                    reboundParams.width, reboundParams.height, reboundParams.topMargin,
+                    reboundParams.bottomMargin, reboundParams.leftMargin, reboundParams.rightMargin,
+                ))
+            assertFalse("unchanged row LayoutParams do not request another layout",
+                holder.itemView.isLayoutRequested)
+        }
+    }
+
+    @Test
+    fun reattachingHomeRailSkipsUnchangedStatusLayoutAndPreservesRetryControl() {
+        val activity = shell ?: throw AssertionError("the TV shell must be launched")
+        val viewport = findTagged(activity, "route_page_scroll") as? RecyclerView
+            ?: throw AssertionError("TV Home exposes its vertical row viewport")
+        val adapter = viewport.adapter
+            ?: throw AssertionError("TV Home exposes its row adapter")
+        val key = "instrumentation:unchanged-status"
+        val stateClass = Class.forName("${OrbitShellActivity::class.java.name}\$HomeRailState")
+        val state = stateClass.declaredConstructors.single().apply { isAccessible = true }
+            .newInstance(key, fixtureProfileId, null, "fixture-section", "Fixture shelf",
+                "home_fixture_", 0)
+        mutableListField(state, "items").add(null)
+
+        val decor = activity.window.decorView as ViewGroup
+        val hostParent = LinearLayout(activity)
+        hostParent.clipChildren = false
+        hostParent.clipToPadding = false
+        val hostMap = mutableMapField(activity, "homeRailStatusHosts")
+        val railViews = mutableMapField(activity, "homeRailViews")
+        val synchronizedCounts = mutableMapField(activity, "homeRailSynchronizedItemCounts")
+        val addStatusHost = OrbitShellActivity::class.java.getDeclaredMethod(
+            "addHomeRailStatusHost", LinearLayout::class.java, Boolean::class.javaPrimitiveType,
+            stateClass).apply { isAccessible = true }
+        val updateStatus = OrbitShellActivity::class.java.getDeclaredMethod(
+            "updateHomeRailStatusInPlace", stateClass, Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+
+        try {
+            onMain {
+                decor.addView(hostParent, ViewGroup.LayoutParams(1, 1))
+                addStatusHost.invoke(activity, hostParent, true, state)
+                setField(state, "failed", true)
+                setField(state, "error", "Fixture page failed")
+                updateStatus.invoke(activity, state, true)
+                railViews[key] = RecyclerView(activity)
+                synchronizedCounts[key] = 1
+            }
+            instrumentation.waitForIdleSync()
+
+            val statusHost = hostMap[key] as? ViewGroup
+                ?: throw AssertionError("the real status renderer must attach a host")
+            assertTrue("the fixture status host is attached", statusHost.isAttachedToWindow)
+            val retry = findView(statusHost) {
+                it is Button && it.text?.toString() == "Retry"
+            } ?: throw AssertionError("failed status exposes its Retry control")
+            assertFalse("the initial failed status layout has settled",
+                onMainValue { statusHost.isLayoutRequested })
+
+            val rowClass = Class.forName("${OrbitShellActivity::class.java.name}\$TvHomeRowSpec")
+            val row = rowClass.declaredConstructors.single().apply { isAccessible = true }
+                .newInstance(activity, key, "Fixture shelf", state, "home_fixture_",
+                    "fixture-status", 0, 0, null)
+            val createHolder = adapter.javaClass.getMethod(
+                "onCreateViewHolder", ViewGroup::class.java, Int::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+            val holder = createHolder.invoke(adapter, viewport, 0) as RecyclerView.ViewHolder
+            setField(holder, "boundRow", row)
+            val attach = adapter.javaClass.getMethod(
+                "onViewAttachedToWindow", RecyclerView.ViewHolder::class.java)
+                .apply { isAccessible = true }
+
+            onMain {
+                attach.invoke(adapter, holder)
+                assertSame("reattaching an unchanged failed shelf keeps its Retry control",
+                    retry, findView(statusHost) {
+                        it is Button && it.text?.toString() == "Retry"
+                    })
+                assertFalse("unchanged attached status does not request another layout",
+                    statusHost.isLayoutRequested)
+            }
+
+            setField(state, "error", "Updated fixture failure")
+            onMain { updateStatus.invoke(activity, state, true) }
+            instrumentation.waitForIdleSync()
+            val updatedRetry = findView(statusHost) {
+                it is Button && it.text?.toString() == "Retry"
+            } ?: throw AssertionError("updated failed status keeps its Retry control")
+            assertFalse("a changed error leaves one current Retry control", updatedRetry === retry)
+            assertNotNull("the changed failure message is rendered",
+                findView(statusHost) {
+                    it is TextView && it.text?.toString() == "Updated fixture failure"
+                })
+
+            setField(state, "loading", true)
+            onMain { updateStatus.invoke(activity, state, true) }
+            instrumentation.waitForIdleSync()
+            assertNull("loading status removes the Retry control",
+                findView(statusHost) {
+                    it is Button && it.text?.toString() == "Retry"
+                })
+
+            setField(state, "loading", false)
+            setField(state, "failed", false)
+            setField(state, "error", "")
+            onMain { updateStatus.invoke(activity, state, true) }
+            instrumentation.waitForIdleSync()
+            assertEquals("successful status clears its transient children", 0,
+                onMainValue { statusHost.childCount })
+        } finally {
+            onMain {
+                hostMap.remove(key)
+                railViews.remove(key)
+                synchronizedCounts.remove(key)
+                if (hostParent.parent is ViewGroup) {
+                    (hostParent.parent as ViewGroup).removeView(hostParent)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun tvHomeRowAttachDefersRailCountAndHeroRefreshes() {
+        val activity = shell ?: throw AssertionError("the TV shell must be launched")
+        val viewport = findTagged(activity, "route_page_scroll") as? RecyclerView
+            ?: throw AssertionError("TV Home exposes its vertical row viewport")
+        val outerAdapter = viewport.adapter
+            ?: throw AssertionError("TV Home exposes its row adapter")
+        val key = "instrumentation:deferred-attach-count"
+        val stateClass = Class.forName("${OrbitShellActivity::class.java.name}\$HomeRailState")
+        val state = stateClass.declaredConstructors.single().apply { isAccessible = true }
+            .newInstance(key, fixtureProfileId, null, "fixture-section", "Fixture shelf",
+                "home_fixture_", 0)
+        val railItems = mutableListField(state, "items")
+
+        val decor = activity.window.decorView as ViewGroup
+        val fixtureParent = LinearLayout(activity)
+        fixtureParent.clipChildren = false
+        fixtureParent.clipToPadding = false
+        val section = LinearLayout(activity)
+        val sectionTagMethod = OrbitShellActivity::class.java.getDeclaredMethod(
+            "homeRailSectionHostTag", stateClass).apply { isAccessible = true }
+        section.tag = sectionTagMethod.invoke(null, state)
+        val rail = RecyclerView(activity).apply {
+            tag = "provider_rail_view_instrumentation"
+            layoutManager = LinearLayoutManager(activity, RecyclerView.HORIZONTAL, false)
+        }
+        val railAdapterClass = Class.forName(
+            "${OrbitShellActivity::class.java.name}\$ProviderMediaRailAdapter")
+        val railAdapter = railAdapterClass.declaredConstructors.single()
+            .apply { isAccessible = true }
+            .newInstance(activity, railItems, 0, 1, true, false, 94, false, state)
+            as RecyclerView.Adapter<*>
+        rail.adapter = railAdapter
+        section.addView(rail, LinearLayout.LayoutParams(100, 100))
+
+        val rowClass = Class.forName("${OrbitShellActivity::class.java.name}\$TvHomeRowSpec")
+        val row = rowClass.declaredConstructors.single().apply { isAccessible = true }
+            .newInstance(activity, key, "Fixture shelf", state, "home_fixture_",
+                "fixture-count", 0, 0, null)
+        val createHolder = outerAdapter.javaClass.getMethod(
+            "onCreateViewHolder", ViewGroup::class.java, Int::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        val holder = createHolder.invoke(outerAdapter, viewport, 0) as RecyclerView.ViewHolder
+        setField(holder, "boundRow", row)
+        (holder.itemView as ViewGroup).addView(section)
+        fixtureParent.addView(holder.itemView, LinearLayout.LayoutParams(100, 100))
+
+        val attach = outerAdapter.javaClass.getMethod(
+            "onViewAttachedToWindow", RecyclerView.ViewHolder::class.java)
+            .apply { isAccessible = true }
+        val synchronizedCounts = mutableMapField(activity, "homeRailSynchronizedItemCounts")
+        val railViews = mutableMapField(activity, "homeRailViews")
+        val railAdapters = mutableMapField(activity, "homeRailAdapters")
+        val railStates = mutableMapField(activity, "homeRailStates")
+        val pendingRailSyncs = mutableMapField(activity, "pendingHomeRailAdapterSyncs")
+        val pendingHeroRefreshes = mutableMapField(activity, "pendingHomeFeaturedRefreshes")
+        val changes = AtomicInteger()
+        val changeEvents = java.util.Collections.synchronizedList(ArrayList<String>())
+        val observer = object : RecyclerView.AdapterDataObserver() {
+            override fun onChanged() {
+                changes.incrementAndGet()
+                changeEvents.add("changed")
+            }
+            override fun onItemRangeInserted(positionStart: Int, itemCount: Int) {
+                changes.incrementAndGet()
+                changeEvents.add("inserted:$positionStart:$itemCount")
+            }
+            override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) {
+                changes.incrementAndGet()
+                changeEvents.add("removed:$positionStart:$itemCount")
+            }
+        }
+        railAdapter.registerAdapterDataObserver(observer)
+
+        val previousHeroNeedsRefresh = readField(activity, "homeFeaturedNeedsRefresh") as Boolean
+        val previousHeroGeneration = readField(activity, "homeFeaturedSelectionGeneration") as Int
+        val heroRefreshToken = readField(activity, "homeFeaturedContentHost")
+        var railRefreshWasDeferred = false
+        var staleRailRefreshWasIgnored = false
+        var currentRailRefreshApplied = false
+        var heroRefreshWasDeferred = false
+        var staleHeroRefreshWasIgnored = false
+        var currentHeroRefreshApplied = false
+
+        try {
+            onMain {
+                decor.addView(fixtureParent, ViewGroup.LayoutParams(1, 1))
+                railStates[key] = state
+                synchronizedCounts[key] = 0
+            }
+            instrumentation.waitForIdleSync()
+            assertTrue("the fixture rail is attached to the window",
+                onMainValue { rail.isAttachedToWindow })
+            val findProviderRail = OrbitShellActivity::class.java.getDeclaredMethod(
+                "findProviderRailView", View::class.java).apply { isAccessible = true }
+            assertSame("the row attach callback can discover its nested provider rail", rail,
+                onMainValue { findProviderRail.invoke(activity, holder.itemView) })
+            assertFalse("the fixture rail starts without a pending layout",
+                onMainValue { rail.isLayoutRequested })
+
+            onMain {
+                railItems.add(null)
+                attach.invoke(outerAdapter, holder)
+                railRefreshWasDeferred = changes.get() == 0
+                        && synchronizedCounts[key] == 0 && !rail.isLayoutRequested
+                        && pendingRailSyncs[rail] != null
+                setField(state, "requestGeneration", 1)
+            }
+            await("the stale rail refresh is discarded after its generation changes") {
+                onMainValue {
+                    pendingRailSyncs[rail] == null
+                            && changes.get() == 0 && synchronizedCounts[key] == 0
+                }
+            }
+
+            onMain {
+                setField(state, "requestGeneration", 1)
+                attach.invoke(outerAdapter, holder)
+                attach.invoke(outerAdapter, holder)
+                currentRailRefreshApplied = changes.get() == 0 && synchronizedCounts[key] == 0
+            }
+            await("the current rail count is applied once after row attach") {
+                currentRailRefreshApplied && onMainValue {
+                    changes.get() == 1 && synchronizedCounts[key] == 1
+                }
+            }
+            assertEquals("attaching a rail appends only its newly added item",
+                listOf("inserted:0:1"), changeEvents.toList())
+            staleRailRefreshWasIgnored = true
+
+            onMain { viewport.scrollToPosition(0) }
+            await("the current Home featured row remains attached for its refresh check") {
+                val hero = findTagged(activity, "home_featured_host")
+                hero != null && hero.isAttachedToWindow
+                    && viewport.findViewHolderForAdapterPosition(0) != null
+            }
+            val hero = findTagged(activity, "home_featured_host") as? ViewGroup
+                ?: throw AssertionError("the current Home hero remains mounted")
+            val heroHolder = onMainValue {
+                viewport.findViewHolderForAdapterPosition(0)
+                    ?: throw AssertionError("the featured row holder remains attached")
+            }
+            val heroChildCount = hero.childCount
+            val heroFirstChild = hero.getChildAt(0)
+            onMain {
+                setField(activity, "homeFeaturedNeedsRefresh", true)
+                attach.invoke(outerAdapter, heroHolder)
+                heroRefreshWasDeferred = readField(activity, "homeFeaturedNeedsRefresh") == true
+                        && hero.childCount == heroChildCount
+                        && hero.getChildAt(0) === heroFirstChild
+                        && !hero.isLayoutRequested && pendingHeroRefreshes[hero] != null
+                setField(activity, "homeFeaturedSelectionGeneration", previousHeroGeneration + 1)
+            }
+            await("the stale hero refresh is discarded after selection changes") {
+                onMainValue {
+                    pendingHeroRefreshes[hero] == null
+                            && readField(activity, "homeFeaturedNeedsRefresh") == true
+                            && hero.childCount == heroChildCount
+                            && hero.getChildAt(0) === heroFirstChild
+                }
+            }
+            staleHeroRefreshWasIgnored = onMainValue {
+                readField(activity, "homeFeaturedNeedsRefresh") == true
+                        && hero.childCount == heroChildCount
+                        && hero.getChildAt(0) === heroFirstChild
+            }
+
+            onMain {
+                setField(activity, "homeFeaturedSelectionGeneration", previousHeroGeneration)
+                attach.invoke(outerAdapter, heroHolder)
+                currentHeroRefreshApplied = readField(activity, "homeFeaturedNeedsRefresh") == true
+            }
+            await("the current hero refresh applies after row attach") {
+                currentHeroRefreshApplied && onMainValue {
+                    readField(activity, "homeFeaturedNeedsRefresh") == false
+                }
+            }
+            currentHeroRefreshApplied = onMainValue {
+                readField(activity, "homeFeaturedNeedsRefresh") == false
+            }
+
+            val failures = buildList {
+                if (!railRefreshWasDeferred) add("rail count refresh ran during row attach")
+                if (!staleRailRefreshWasIgnored) add("stale rail generation was applied")
+                if (!currentRailRefreshApplied) add("current rail count was not applied once")
+                if (!heroRefreshWasDeferred) add("hero refreshed during row attach")
+                if (!staleHeroRefreshWasIgnored) add("stale hero generation was applied")
+                if (!currentHeroRefreshApplied) add("current hero refresh was not applied")
+            }
+            val diagnostics = onMainValue {
+                "railAttached=${rail.isAttachedToWindow}, railPending=${pendingRailSyncs[rail]}, " +
+                    "railMapped=${railViews[key] === rail}, " +
+                    "adapterMapped=${railAdapters[key] === railAdapter}, " +
+                    "stateMapped=${railStates[key] === state}, " +
+                    "railChanges=${changes.get()}, synchronized=${synchronizedCounts[key]}, " +
+                    "heroAttached=${hero.isAttachedToWindow}, " +
+                    "heroIsCurrent=${readField(activity, "homeFeaturedContentHost") === hero}, " +
+                    "heroPending=${pendingHeroRefreshes[hero]}, " +
+                    "heroNeedsRefresh=${readField(activity, "homeFeaturedNeedsRefresh")}, " +
+                    "heroGeneration=${readField(activity, "homeFeaturedSelectionGeneration")}, " +
+                    "selectedProfile=${readField(activity, "selectedProfileId")}"
+            }
+            assertTrue("Home row attach deferral failures: ${failures.joinToString()}; $diagnostics",
+                failures.isEmpty())
+        } finally {
+            onMain {
+                setField(activity, "homeFeaturedSelectionGeneration", previousHeroGeneration)
+                setField(activity, "homeFeaturedNeedsRefresh", previousHeroNeedsRefresh)
+                if (heroRefreshToken != null) setField(activity, "homeFeaturedContentHost", heroRefreshToken)
+                synchronizedCounts.remove(key)
+                railViews.remove(key)
+                railAdapters.remove(key)
+                railStates.remove(key)
+                if (fixtureParent.parent is ViewGroup) {
+                    (fixtureParent.parent as ViewGroup).removeView(fixtureParent)
+                }
+            }
+        }
+    }
+
+    @Test
     fun nonScrollableHomeRailLoadsNextPageOnDpadRightAndKeepsFocus() {
+        Log.i("OrbitNonScrollableRail", "stage=start")
         val profileId = fixtureProfileId
             ?: throw AssertionError("the disposable profile was not prepared")
         val pluginId = FIXTURE_PLUGIN_ID
@@ -176,21 +598,48 @@ class HomeFeedRouteRetentionInstrumentationTest {
         selectionStore.setOrderedProviderIds(profileId, listOf(providerId))
         selectionStore.setSelectedProviderIds(profileId, listOf(providerId), listOf(providerId))
         onMain { invokeRender(shell!!) }
+        Log.i("OrbitNonScrollableRail", "stage=render-requested")
 
         await("the fixture provider must start its initial Home request") {
             fixtureApi.homeRequests.size == 1
         }
-        await("the one-item Home shelf must be mounted") {
-            findText(shell!!, SHELF_TITLE) != null
-                && findHomeRail(shell!!, SHELF_TITLE)?.adapter?.itemCount == 1
+        Log.i("OrbitNonScrollableRail", "stage=home-request-started")
+        await("the one-item Home shelf must enter the semantic row model") {
+            val viewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+                ?: return@await false
+            val adapter = viewport.adapter ?: return@await false
+            val rows = readField(adapter, "rows") as? List<*> ?: return@await false
+            rows.any { row -> row != null && readField(row, "title") == SHELF_TITLE }
         }
-        val rail = findHomeRail(shell!!, SHELF_TITLE)
+        scrollHomeShelfIntoView(shell!!, SHELF_TITLE)
+        var mountedRail: RecyclerView? = null
+        await("the one-item Home shelf and its rail must be attached together") {
+            onMainValue {
+                val candidate = findHomeRailAttached(shell!!, SHELF_TITLE)
+                if (candidate?.adapter?.itemCount == 1) {
+                    mountedRail = candidate
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        Log.i("OrbitNonScrollableRail", "stage=shelf-mounted")
+        val rail = mountedRail
             ?: throw AssertionError("the one-item provider Home rail must be mounted")
         onMain {
             rail.layoutDirection = View.LAYOUT_DIRECTION_LTR
             rail.requestLayout()
         }
-        instrumentation.waitForIdleSync()
+        await("the one-card rail finishes its LTR layout") {
+            onMainValue {
+                val layout = rail.layoutManager as? LinearLayoutManager
+                    ?: return@onMainValue false
+                rail.layoutDirection == View.LAYOUT_DIRECTION_LTR
+                    && rail.isAttachedToWindow
+                    && layout.findViewByPosition(0)?.let { it.isLaidOut && it.width > 0 } == true
+            }
+        }
         SystemClock.sleep(750L)
         assertFalse("one card cannot scroll left", rail.canScrollHorizontally(-1))
         assertFalse("one card cannot scroll right", rail.canScrollHorizontally(1))
@@ -206,21 +655,33 @@ class HomeFeedRouteRetentionInstrumentationTest {
             findView(firstItem) { it.isFocusable && it.isClickable }
                 ?: throw AssertionError("the first Home card must be focusable")
         }
+        awaitHomeRailFocusReady(shell!!, rail, firstCard, 0,
+            "the first Home card is attached, laid out, and eligible for remote focus")
+        Log.i("OrbitNonScrollableRail", "stage=focus-ready")
+        val firstCardFocusState = homeRailFocusDiagnostics(shell!!, rail, firstCard)
         onMain {
-            assertTrue("the first Home card can receive remote focus", firstCard.requestFocus())
+            assertTrue("the attached first Home card can receive remote focus; $firstCardFocusState",
+                firstCard.requestFocus())
         }
         val homeNavigationTarget = findTagged(shell!!, "nav_HOME")
             ?: throw AssertionError("the Home navigation target must be mounted")
         instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_LEFT)
         assertSame("DPAD_LEFT at the LTR rail start returns to Home navigation",
             homeNavigationTarget, onMainValue { shell!!.currentFocus })
+        Log.i("OrbitNonScrollableRail", "stage=left-edge-focus")
+        awaitHomeRailFocusReady(shell!!, rail, firstCard, 0,
+            "the first Home card remains focus eligible after focus returns from navigation")
+        val regainedFocusState = homeRailFocusDiagnostics(shell!!, rail, firstCard)
         onMain {
-            assertTrue("the first Home card can regain remote focus", firstCard.requestFocus())
+            assertTrue("the first Home card can regain remote focus; $regainedFocusState",
+                firstCard.requestFocus())
         }
         instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
+        Log.i("OrbitNonScrollableRail", "stage=right-edge-key")
         await("DPAD_RIGHT at a non-scrollable shelf end requests the next provider page") {
             fixtureApi.homeRequests.size == 2
         }
+        Log.i("OrbitNonScrollableRail", "stage=page-two-requested")
         assertSame("focus stays on the one visible card while the page loads",
             firstCard, onMainValue { shell!!.currentFocus })
         assertEquals("the focused edge requests exactly page two",
@@ -230,6 +691,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
         await("the next page appends a new card to the same non-scrollable rail") {
             rail.adapter?.itemCount == 2
         }
+        Log.i("OrbitNonScrollableRail", "stage=page-two-appended")
         val appendedCard = onMainValue {
             val layout = rail.layoutManager as LinearLayoutManager
             val appendedItem = layout.findViewByPosition(1)
@@ -243,6 +705,577 @@ class HomeFeedRouteRetentionInstrumentationTest {
         instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
         assertSame("DPAD_RIGHT at an exhausted rail stays on its final card",
             appendedCard, onMainValue { shell!!.currentFocus })
+
+        val homeViewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+            ?: throw AssertionError("TV Home uses its vertical RecyclerView for catalog continuation")
+        Log.i("OrbitNonScrollableRail", "stage=horizontal-focus-contract-passed")
+        val catalogStates = (readField(shell!!, "homeCatalogContinuationStates") as? Map<*, *>)
+            ?: throw AssertionError("Home exposes provider-level continuation state")
+        val catalogState = catalogStates.values.singleOrNull()
+            ?: throw AssertionError("the fixture provider has one catalog continuation state")
+        val providerCursor = readField(catalogState, "nextCursor") as? String
+        assertEquals("CS3 HomePageResponse.hasNext supplies shelf paging, not a catalog cursor",
+            "", providerCursor)
+        assertTrue("the CS3 fixture has no provider catalog continuation",
+            readField(catalogState, "exhausted") as Boolean)
+
+        val requestCountBeforeVerticalGesture = fixtureApi.homeRequests.size
+        val gestureIdBeforeVerticalSwipe = onMainValue {
+            readField(shell!!, "homeScrollGestureId") as Long
+        }
+        onMain {
+            val adapter = homeViewport.adapter
+                ?: throw AssertionError("TV Home keeps its semantic row adapter mounted")
+            homeViewport.scrollToPosition(adapter.itemCount - 1)
+        }
+        await("the final semantic Home row attaches after programmatic positioning") {
+            onMainValue {
+                val adapter = homeViewport.adapter ?: return@onMainValue false
+                val layout = homeViewport.layoutManager as? LinearLayoutManager
+                    ?: return@onMainValue false
+                adapter.itemCount > 0
+                    && layout.findViewByPosition(adapter.itemCount - 1)?.isLaidOut == true
+            }
+        }
+        SystemClock.sleep(100L)
+        assertEquals("programmatic positioning at Home's end does not fetch a continuation",
+            requestCountBeforeVerticalGesture, fixtureApi.homeRequests.size)
+        dispatchVerticalSwipe(homeViewport)
+        assertTrue("the vertical finger swipe reaches the Home gesture gate",
+            onMainValue {
+                (readField(shell!!, "homeScrollGestureId") as Long) > gestureIdBeforeVerticalSwipe
+                    && readField(shell!!, "homeScrollMovePending") as Boolean
+                    && !(readField(shell!!, "homeScrollTouchActive") as Boolean)
+            })
+        SystemClock.sleep(750L)
+        val gestureDiagnostics = onMainValue {
+            "gestureId=${readField(shell!!, "homeScrollGestureId")}, " +
+                "activeGesture=${readField(shell!!, "homeScrollActiveGestureId")}, " +
+                "scrolledDown=${readField(shell!!, "homeScrollGestureScrolledDown")}, " +
+                "providerCursor=$providerCursor, exhausted=${readField(catalogState, "exhausted")}, " +
+                "requests=${fixtureApi.homeRequests.toList()}"
+        }
+        assertEquals("the captured swipe cannot request catalog page two without a provider cursor; "
+                + gestureDiagnostics,
+            requestCountBeforeVerticalGesture, fixtureApi.homeRequests.size)
+    }
+
+    @Test
+    fun rapidHorizontalRecycleReusesCachedProviderArtwork() {
+        Log.i("OrbitRapidHomeRail", "stage=start")
+        val profileId = fixtureProfileId
+            ?: throw AssertionError("the disposable profile was not prepared")
+        val pluginId = FIXTURE_PLUGIN_ID
+        assertFalse("the fixture plugin ID must not already be installed",
+            extensionManager.getInstalledPlugin(pluginId) != null)
+        assertFalse("the fixture plugin must not already own a runtime handle", runtime.isLoaded(pluginId))
+        assertFalse("APIHolder must not already contain this fixture provider",
+            APIHolder.INSTANCE.allProviders.any { it === fixtureApi })
+
+        heroArtworkFixture = HeroArtworkFixtureServer()
+        fixtureApi.heroBackgroundUrl = heroArtworkFixture!!.url("/hero-background.png")
+        fixtureApi.heroLogoUrl = heroArtworkFixture!!.url("/hero-logo.png")
+        fixtureApi.railPosterUrls = (0 until HOME_ITEM_COUNT).map { index ->
+            heroArtworkFixture!!.url("/rail-poster-$index.png")
+        }
+        fixtureApi.firstHomePageHasNext = false
+        fixtureApi.pauseFirstHomePage = false
+        fixtureApi.additionalHomeShelfCount = 0
+
+        val markerDirectory = File(target.cacheDir, FIXTURE_DIRECTORY_NAME)
+        assertTrue("the provider runtime marker directory is app-private",
+            markerDirectory.mkdirs() || markerDirectory.isDirectory)
+        fixtureMarker = File(markerDirectory, "registration.fixture-marker")
+        assertTrue("the provider runtime marker is created", fixtureMarker!!.createNewFile())
+        fixtureExtensionWritten = true
+        addFixtureExtensionGrant(profileId, pluginId)
+
+        val plugin = object : BasePlugin() { }
+        fixtureTransaction = hostServices.beginPluginLoad(pluginId, fixtureMarker!!.absolutePath, plugin)
+        plugin.registerMainAPI(fixtureApi)
+        fixtureTransaction!!.commit()
+        seedLoadedPluginHandle(plugin, fixtureMarker!!, fixtureTransaction!!, pluginId)
+        assertEquals("the real registry publishes Home metadata for the fake provider",
+            Cs3ProviderRegistry.MetadataReadiness.READY,
+            registry.awaitProviderMetadata(profileId, pluginId, 0, 5_000L))
+
+        val providerId = "$PROVIDER_ID_PREFIX$pluginId:provider-0"
+        fixtureSelectionWritten = true
+        selectionStore.setOrderedProviderIds(profileId, listOf(providerId))
+        selectionStore.setSelectedProviderIds(profileId, listOf(providerId), listOf(providerId))
+        onMain { invokeRender(shell!!) }
+        Log.i("OrbitRapidHomeRail", "stage=render-requested")
+        await("the fixture provider starts its Home request") {
+            fixtureApi.homeRequests.size == 1
+        }
+        Log.i("OrbitRapidHomeRail", "stage=home-request-started")
+        val homeViewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+            ?: throw AssertionError("TV Home exposes its vertical RecyclerView")
+        val homeRowsAdapter = homeViewport.adapter
+            ?: throw AssertionError("TV Home exposes its row adapter")
+        await("the long provider shelf row enters the Home model; " +
+                "requests=${fixtureApi.homeRequests.toList()}") {
+            val rows = readField(homeRowsAdapter, "rows") as? List<*>
+                ?: return@await false
+            rows.any { row -> row != null && readField(row, "title") == LONG_SHELF_TITLE }
+        }
+        val homeRows = readField(homeRowsAdapter, "rows") as? List<*>
+            ?: throw AssertionError("the Home row adapter exposes its row model")
+        val targetRowPosition = homeRows.indexOfFirst { row ->
+            row != null && readField(row, "title") == LONG_SHELF_TITLE
+        }
+        assertTrue("the long provider shelf has a vertical row position", targetRowPosition >= 0)
+        onMain {
+            (homeViewport.layoutManager as LinearLayoutManager)
+                .scrollToPositionWithOffset(targetRowPosition, 0)
+        }
+        await("the long provider shelf row attaches in the vertical Home viewport") {
+            onMainValue {
+                val holder = homeViewport.findViewHolderForAdapterPosition(targetRowPosition)
+                    ?: return@onMainValue false
+                findView(holder.itemView) {
+                    it is TextView && it.text?.toString() == LONG_SHELF_TITLE
+                } != null
+            }
+        }
+        Log.i("OrbitRapidHomeRail", "stage=long-shelf-attached row=$targetRowPosition")
+        val rail = findHomeRail(shell!!, LONG_SHELF_TITLE)
+            ?: throw AssertionError("the long provider rail must be mounted")
+        onMain {
+            rail.layoutDirection = View.LAYOUT_DIRECTION_LTR
+            rail.requestLayout()
+        }
+        await("the rapid recycle fixture uses a stable LTR rail") {
+            onMainValue {
+                rail.layoutDirection == View.LAYOUT_DIRECTION_LTR
+                    && !rail.isLayoutRequested
+                    && (rail.layoutManager as? LinearLayoutManager)
+                        ?.findFirstVisibleItemPosition() != RecyclerView.NO_POSITION
+            }
+        }
+        val targetIndex = 8
+        val targetPath = "/rail-poster-$targetIndex.png"
+        val expectedCenterColor = Color.rgb(48, 192, 176)
+        onMain {
+            val layout = rail.layoutManager as? LinearLayoutManager
+                ?: throw AssertionError("the provider shelf uses a horizontal layout manager")
+            layout.scrollToPosition(targetIndex)
+        }
+        await("the target poster card attaches before its artwork is inspected") {
+            onMainValue {
+                rail.findViewHolderForAdapterPosition(targetIndex)?.itemView?.isShown == true
+            }
+        }
+        Log.i("OrbitRapidHomeRail", "stage=target-attached")
+        val targetItemView = onMainValue {
+            rail.findViewHolderForAdapterPosition(targetIndex)?.itemView
+                ?: throw AssertionError("poster card $targetIndex must be attached")
+        }
+        val targetCard = onMainValue {
+            findView(targetItemView) { it.isFocusable && it.isClickable }
+                ?: throw AssertionError("poster card $targetIndex must expose its focusable tile")
+        }
+        val originalPoster = onMainValue {
+            findView(targetCard) { it is ImageView } as? ImageView
+                ?: throw AssertionError("poster card $targetIndex must contain its ImageView")
+        }
+        await("poster $targetIndex loads its local fixture artwork") {
+            fixtureArtworkColor(originalPoster) == expectedCenterColor
+                && fixtureArtworkFixtureRequestCount(targetPath) >= 1
+        }
+        Log.i("OrbitRapidHomeRail", "stage=poster-loaded")
+        val originalArtworkKey = onMainValue { originalPoster.tag as? String }
+            ?: throw AssertionError("loaded poster $targetIndex retains its artwork cache key")
+        val originalArtworkBitmap = onMainValue {
+            (originalPoster.drawable as? BitmapDrawable)?.bitmap
+        } ?: throw AssertionError("loaded poster $targetIndex exposes its decoded bitmap")
+        assertEquals("the unique target poster needs one fixture HTTP fetch before recycling",
+            1, fixtureArtworkFixtureRequestCount(targetPath))
+
+        awaitHomeRailFocusReady(shell!!, rail, targetCard, targetIndex,
+            "the target card is ready for D-pad focus")
+        instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN)
+        val focusDiagnostics = homeRailFocusDiagnostics(shell!!, rail, targetCard)
+
+        onMain {
+            assertTrue("the loaded target card receives remote focus; $focusDiagnostics",
+                targetCard.requestFocus())
+        }
+        Log.i("OrbitRapidHomeRail", "stage=target-focused")
+
+        fun focusedRailPosition(): Int = onMainValue {
+            val focused = shell!!.currentFocus ?: return@onMainValue RecyclerView.NO_POSITION
+            val item = rail.findContainingItemView(focused)
+                ?: return@onMainValue RecyclerView.NO_POSITION
+            rail.getChildAdapterPosition(item)
+        }
+
+        val recyclePastIndex = targetIndex + 20
+        val rightKeyCount = recyclePastIndex - targetIndex
+        val rightBurstMetrics = sendMeasuredDpadBurst(shell!!, rail,
+            KeyEvent.KEYCODE_DPAD_RIGHT, rightKeyCount)
+        val rightBurstElapsedMs = rightBurstMetrics.first
+        val reachedPosition = focusedRailPosition()
+        Log.i("OrbitRapidHomeRail", "stage=right-burst position=$reachedPosition " +
+                "keys=$rightKeyCount elapsed=${rightBurstElapsedMs}ms")
+        assertTrue("fast DPAD_RIGHT traverses enough unique posters to recycle the target; " +
+                "position=$reachedPosition, keyEvents=$rightKeyCount, elapsed=${rightBurstElapsedMs}ms",
+            reachedPosition >= recyclePastIndex)
+        assertTrue("fast DPAD_RIGHT stays responsive while recycling; elapsed=${rightBurstElapsedMs}ms",
+            rightBurstElapsedMs <= 4_000L)
+        assertSmoothRailFocusCpu("right", rightBurstMetrics.second)
+        val posterCacheField = OrbitShellActivity::class.java.getDeclaredField("POSTER_CACHE")
+            .apply { isAccessible = true }
+        val posterCache = posterCacheField.get(null) as android.util.LruCache<*, *>
+        val artworkReferenceMethod = OrbitShellActivity::class.java.getDeclaredMethod(
+            "providerArtworkReference", String::class.java, String::class.java, String::class.java)
+            .apply { isAccessible = true }
+        val artworkCacheKeyMethod = OrbitShellActivity::class.java.getDeclaredMethod(
+            "sizeAwareArtworkCacheKey", String::class.java,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType).apply { isAccessible = true }
+        val posterDimensions = onMainValue { originalPoster.width to originalPoster.height }
+        val traversedPosterCacheKeys = (targetIndex..recyclePastIndex).map { index ->
+            val sourceReference = artworkReferenceMethod.invoke(shell, profileId, providerId,
+                fixtureApi.railPosterUrls[index]) as String
+            artworkCacheKeyMethod.invoke(null, sourceReference,
+                posterDimensions.first, posterDimensions.second) as String
+        }.toSet()
+        await("all poster decodes from the rightward traversal have settled in memory") {
+            posterCache.snapshot().keys.containsAll(traversedPosterCacheKeys)
+        }
+        val cachedAfterRight = posterCache.snapshot()[originalArtworkKey]
+        Log.i("OrbitRapidHomeRail", "cache-after-right size=${posterCache.size()}kb " +
+                "max=${posterCache.maxSize()}kb targetRetained=${cachedAfterRight != null} " +
+                "targetBytes=${(cachedAfterRight as? Bitmap)?.byteCount ?: 0}")
+        assertSame("the memory cache retains the target bitmap while 20 other posters are traversed",
+            originalArtworkBitmap, cachedAfterRight)
+        await("the original poster holder has left the attached rail window") {
+            onMainValue { rail.findViewHolderForAdapterPosition(targetIndex) == null }
+        }
+        await("recycling clears or rebinds the target holder's old artwork key") {
+            onMainValue { originalPoster.tag as? String != originalArtworkKey }
+        }
+
+        val leftStartPosition = focusedRailPosition()
+        val leftKeyCount = leftStartPosition - targetIndex
+        assertEquals("the left burst starts at the expected recycled position",
+            recyclePastIndex, leftStartPosition)
+        val leftBurstMetrics = sendMeasuredDpadBurst(shell!!, rail,
+            KeyEvent.KEYCODE_DPAD_LEFT, leftKeyCount)
+        val leftBurstElapsedMs = leftBurstMetrics.first
+        val leftEndPosition = focusedRailPosition()
+        Log.i("OrbitRapidHomeRail", "stage=left-burst position=${focusedRailPosition()} " +
+                "keys=$leftKeyCount elapsed=${leftBurstElapsedMs}ms " +
+                "cache=${posterCache.size()}kb/${posterCache.maxSize()}kb")
+        assertEquals("fast DPAD_LEFT returns focus to the recycled poster card; " +
+                "keyEvents=$leftKeyCount, elapsed=${leftBurstElapsedMs}ms, " +
+                "diagnostics=$focusDiagnostics",
+            targetIndex, leftEndPosition)
+        assertTrue("fast DPAD_LEFT stays responsive while reusing artwork; elapsed=${leftBurstElapsedMs}ms",
+            leftBurstElapsedMs <= 4_000L)
+        assertSmoothRailFocusCpu("left", leftBurstMetrics.second)
+        val artworkRestoreStartedAtMs = SystemClock.elapsedRealtime()
+        var returnedArtworkBitmap: Bitmap? = null
+        await("the recycled target poster rebinds its correct cached image") {
+            val returnedPoster = onMainValue {
+                val holder = rail.findViewHolderForAdapterPosition(targetIndex)
+                    ?: return@onMainValue null
+                findView(holder.itemView) { it is ImageView } as? ImageView
+            } ?: return@await false
+            val returnedTag = onMainValue { returnedPoster.tag as? String }
+            val returnedBitmap = onMainValue {
+                (returnedPoster.drawable as? BitmapDrawable)?.bitmap
+            }
+            val correctArtwork = returnedTag == originalArtworkKey
+                && returnedBitmap != null
+                && fixtureArtworkColor(returnedPoster) == expectedCenterColor
+            if (correctArtwork) returnedArtworkBitmap = returnedBitmap
+            correctArtwork
+        }
+        val artworkRestoreElapsedMs =
+            SystemClock.elapsedRealtime() - artworkRestoreStartedAtMs
+        assertTrue("the correct poster is visible within 1.5 seconds after focus returns; " +
+                "restore=${artworkRestoreElapsedMs}ms",
+            artworkRestoreElapsedMs <= 1_500L)
+        assertEquals("recycling and rebinding does not refetch the target poster",
+            1, fixtureArtworkFixtureRequestCount(targetPath))
+        assertSame("the recycled target tile reuses its original in-memory artwork bitmap",
+            originalArtworkBitmap, returnedArtworkBitmap)
+
+        val repeatedPosterRequests = (0 until HOME_ITEM_COUNT).mapNotNull { index ->
+            val path = "/rail-poster-$index.png"
+            val count = fixtureArtworkFixtureRequestCount(path)
+            if (count > 1) "$path:$count" else null
+        }
+        assertTrue("fast bidirectional recycling does not repeat poster HTTP fetches: " +
+                repeatedPosterRequests,
+            repeatedPosterRequests.isEmpty())
+        Log.i("OrbitRapidHomeRail", "rightKeys=$rightKeyCount rightMs=$rightBurstElapsedMs " +
+                "leftKeys=$leftKeyCount leftMs=$leftBurstElapsedMs " +
+                "rightMainCpuAvg=${rightBurstMetrics.second.average()}ms " +
+                "rightMainCpuMax=${rightBurstMetrics.second.maxOrNull()}ms " +
+                "leftMainCpuAvg=${leftBurstMetrics.second.average()}ms " +
+                "leftMainCpuMax=${leftBurstMetrics.second.maxOrNull()}ms " +
+                "artworkRestoreMs=$artworkRestoreElapsedMs " +
+                "targetBitmapReused=${returnedArtworkBitmap === originalArtworkBitmap} " +
+                "targetArtworkFetches=${fixtureArtworkFixtureRequestCount(targetPath)} " +
+                "repeatedPosterFetches=$repeatedPosterRequests")
+    }
+
+    private fun dispatchVerticalSwipe(viewport: RecyclerView) {
+        val location = onMainValue {
+            IntArray(2).also(viewport::getLocationOnScreen)
+        }
+        val width = onMainValue { viewport.width }
+        val height = onMainValue { viewport.height }
+        val x = location[0] + width * 0.5f
+        val startY = location[1] + height * 0.78f
+        val endY = location[1] + height * 0.28f
+        val downTime = SystemClock.uptimeMillis()
+        val events = listOf(
+            MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, startY, 0),
+            MotionEvent.obtain(downTime, downTime + 80L, MotionEvent.ACTION_MOVE,
+                x, startY - (startY - endY) * 0.45f, 0),
+            MotionEvent.obtain(downTime, downTime + 150L, MotionEvent.ACTION_MOVE, x, endY, 0),
+            MotionEvent.obtain(downTime, downTime + 190L, MotionEvent.ACTION_UP, x, endY, 0),
+        )
+        try {
+            for (event in events) instrumentation.sendPointerSync(event)
+        } finally {
+            events.forEach(MotionEvent::recycle)
+        }
+    }
+
+    private fun sendMeasuredDpadBurst(
+        activity: OrbitShellActivity,
+        rail: RecyclerView,
+        keyCode: Int,
+        count: Int,
+    ): Pair<Long, List<Long>> {
+        val cpuPerFocusChangeMs = ArrayList<Long>(count)
+        val lastCpuSample = longArrayOf(0L)
+        val listener = ViewTreeObserver.OnGlobalFocusChangeListener { _, newFocus ->
+            val item = newFocus?.let(rail::findContainingItemView) ?: return@OnGlobalFocusChangeListener
+            if (rail.getChildAdapterPosition(item) == RecyclerView.NO_POSITION) {
+                return@OnGlobalFocusChangeListener
+            }
+            val cpuNow = Debug.threadCpuTimeNanos()
+            val cpuBefore = lastCpuSample[0]
+            if (cpuBefore > 0L) cpuPerFocusChangeMs.add((cpuNow - cpuBefore) / 1_000_000L)
+            lastCpuSample[0] = cpuNow
+        }
+        val observer = onMainValue {
+            activity.window.decorView.viewTreeObserver.also { treeObserver ->
+                lastCpuSample[0] = Debug.threadCpuTimeNanos()
+                treeObserver.addOnGlobalFocusChangeListener(listener)
+            }
+        }
+        val startedAtMs = SystemClock.elapsedRealtime()
+        try {
+            repeat(count) { instrumentation.sendKeyDownUpSync(keyCode) }
+        } finally {
+            onMain {
+                if (observer.isAlive) observer.removeOnGlobalFocusChangeListener(listener)
+            }
+        }
+        return Pair(SystemClock.elapsedRealtime() - startedAtMs, cpuPerFocusChangeMs)
+    }
+
+    private fun assertSmoothRailFocusCpu(direction: String, samplesMs: List<Long>) {
+        assertTrue("$direction burst reports one measured main-thread interval per card focus; " +
+                "samples=$samplesMs", samplesMs.size >= 18)
+        val slowestFocusChangeMs = samplesMs.maxOrNull() ?: Long.MAX_VALUE
+        assertTrue("$direction focus changes stay below two 60 Hz frames of main-thread CPU; " +
+                "samples=$samplesMs", slowestFocusChangeMs <= 32L)
+    }
+
+    @Test
+    fun stalePendingTvHomeFocusDoesNotSuppressNextUpdateOrClearNewerFocusTag() {
+        val staleTag = "home_stale_provider_item"
+        val newerTag = "settings_profile_back"
+        val isCurrent = OrbitShellActivity::class.java.getDeclaredMethod(
+            "isPendingTvHomeFocusCurrent", String::class.java).apply { isAccessible = true }
+        val hasPendingTvFocus = OrbitShellActivity::class.java.getDeclaredMethod(
+            "hasPendingTvHomeFocus").apply { isAccessible = true }
+
+        onMain {
+            setField(shell!!, "pendingTvHomeFocusTag", staleTag)
+            setField(shell!!, "pendingTvHomeFocusProfileId", "stale-profile-id")
+            setField(shell!!, "pendingTvHomeFocusSelectionKey", "stale-selection")
+            setField(shell!!, "pendingFocusTag", newerTag)
+
+            assertFalse("the callback for the superseded Home card is no longer current",
+                isCurrent.invoke(shell!!, staleTag) as Boolean)
+            assertFalse("a subsequent adapter update is no longer diverted to stale TV retries",
+                hasPendingTvFocus.invoke(shell!!) as Boolean)
+            assertNull("the stale TV callback tag is cleared",
+                readField(shell!!, "pendingTvHomeFocusTag"))
+            assertNull("the stale TV profile guard is cleared",
+                readField(shell!!, "pendingTvHomeFocusProfileId"))
+            assertNull("the stale TV selection guard is cleared",
+                readField(shell!!, "pendingTvHomeFocusSelectionKey"))
+            assertEquals("clearing the stale callback preserves the newer focus request",
+                newerTag, readField(shell!!, "pendingFocusTag"))
+
+            val newerTvTag = "home_new_provider_item"
+            val newerProfileId = "newer-profile-id"
+            val newerSelectionKey = "newer-selection"
+            setField(shell!!, "pendingTvHomeFocusTag", newerTvTag)
+            setField(shell!!, "pendingTvHomeFocusProfileId", newerProfileId)
+            setField(shell!!, "pendingTvHomeFocusSelectionKey", newerSelectionKey)
+            setField(shell!!, "pendingFocusTag", newerTvTag)
+
+            assertFalse("an old callback is not current after a newer TV restore replaces it",
+                isCurrent.invoke(shell!!, staleTag) as Boolean)
+            assertTrue("the newer TV restore remains pending for the next update",
+                hasPendingTvFocus.invoke(shell!!) as Boolean)
+            assertEquals("the newer TV callback tag remains intact", newerTvTag,
+                readField(shell!!, "pendingTvHomeFocusTag"))
+            assertEquals("the newer TV profile guard remains intact", newerProfileId,
+                readField(shell!!, "pendingTvHomeFocusProfileId"))
+            assertEquals("the newer TV selection guard remains intact", newerSelectionKey,
+                readField(shell!!, "pendingTvHomeFocusSelectionKey"))
+            assertEquals("the newer TV callback remains the active focus request", newerTvTag,
+                readField(shell!!, "pendingFocusTag"))
+
+            setField(shell!!, "pendingFocusTag", null)
+            setField(shell!!, "pendingTvHomeFocusTag", null)
+            setField(shell!!, "pendingTvHomeFocusProfileId", null)
+            setField(shell!!, "pendingTvHomeFocusSelectionKey", null)
+        }
+    }
+
+    @Test
+    fun coldHomeRestoreWaitsForDelayedProviderRowsAndRestoresAnchorAndFocus() {
+        assumeTrue("cold Home TV restoration requires the Leanback fixture",
+            target.packageManager.hasSystemFeature("android.software.leanback"))
+        val profileId = fixtureProfileId
+            ?: throw AssertionError("the disposable profile was not prepared")
+        val pluginId = FIXTURE_PLUGIN_ID
+        fixtureApi.pauseFirstHomePage = true
+        // Keep the saved long shelf above the end of the vertical list so its
+        // requested anchor offset is physically reachable after the delayed rows arrive.
+        fixtureApi.additionalHomeShelfCount = 1
+        assertFalse("the fixture plugin ID must not already be installed",
+            extensionManager.getInstalledPlugin(pluginId) != null)
+        assertFalse("the fixture plugin must not already own a runtime handle", runtime.isLoaded(pluginId))
+        assertFalse("APIHolder must not already contain this fixture provider",
+            APIHolder.INSTANCE.allProviders.any { it === fixtureApi })
+
+        val markerDirectory = File(target.cacheDir, FIXTURE_DIRECTORY_NAME)
+        assertTrue("the fixture marker directory is app-private",
+            markerDirectory.mkdirs() || markerDirectory.isDirectory)
+        fixtureMarker = File(markerDirectory, "registration.fixture-marker")
+        assertTrue("the provider runtime marker is created", fixtureMarker!!.createNewFile())
+        fixtureExtensionWritten = true
+        addFixtureExtensionGrant(profileId, pluginId)
+        val plugin = object : BasePlugin() { }
+        fixtureTransaction = hostServices.beginPluginLoad(
+            pluginId, fixtureMarker!!.absolutePath, plugin)
+        plugin.registerMainAPI(fixtureApi)
+        fixtureTransaction!!.commit()
+        seedLoadedPluginHandle(plugin, fixtureMarker!!, fixtureTransaction!!, pluginId)
+        assertEquals("the real registry publishes Home metadata for the fake provider",
+            Cs3ProviderRegistry.MetadataReadiness.READY,
+            registry.awaitProviderMetadata(profileId, pluginId, 0, 5_000L))
+
+        val providerId = "$PROVIDER_ID_PREFIX$pluginId:provider-0"
+        fixtureSelectionWritten = true
+        selectionStore.setOrderedProviderIds(profileId, listOf(providerId))
+        selectionStore.setSelectedProviderIds(profileId, listOf(providerId), listOf(providerId))
+        onMain { invokeRender(shell!!) }
+        await("the controlled provider must start its delayed initial Home request") {
+            fixtureApi.homeRequests.size == 1
+        }
+
+        val sectionId = "$providerId:home:0:1"
+        val rowKeyMethod = OrbitShellActivity::class.java.getDeclaredMethod(
+            "homeRailStateKey", String::class.java, String::class.java, String::class.java)
+            .apply { isAccessible = true }
+        val targetRowKey = "home:rail:" + rowKeyMethod.invoke(null,
+            profileId, providerId, sectionId)
+        val provider = OrbitShellActivity::class.java.getDeclaredMethod(
+            "findProvider", String::class.java, String::class.java)
+            .apply { isAccessible = true }.invoke(shell, profileId, providerId)
+            ?: throw AssertionError("the selected fixture provider is available")
+        val stableId = provider.javaClass.getDeclaredMethod("stableId", String::class.java)
+            .apply { isAccessible = true }.invoke(provider, "$FIXTURE_TITLE_URL/0") as String
+        val safeTag = OrbitShellActivity::class.java.getDeclaredMethod(
+            "safeExtensionTag", String::class.java).apply { isAccessible = true }
+        val tagPrefix = "home_${safeTag.invoke(null, providerId)}_" +
+            Integer.toHexString(providerId.hashCode()) + "_" +
+            "${safeTag.invoke(null, sectionId)}_${Integer.toHexString(sectionId.hashCode())}"
+        val digest = OrbitShellActivity::class.java.getDeclaredMethod(
+            "sha256Hex", String::class.java).apply { isAccessible = true }
+            .invoke(shell, stableId) as String
+        val targetFocusTag = "${tagPrefix}_item_${digest.take(24)}"
+        val anchorOffset = 24
+        onMain {
+            setField(shell!!, "homeTopRowAnchorKey", targetRowKey)
+            setField(shell!!, "homeTopRowAnchorProviderId", providerId)
+            setField(shell!!, "homeTopRowAnchorOffset", anchorOffset)
+            setField(shell!!, "pendingTopLevelScrollRestore", ShellRoute.HOME)
+            setField(shell!!, "pendingFocusTag", targetFocusTag)
+            setField(shell!!, "mountedChromeSignature", null)
+            setField(shell!!, "mountedRouteContentSignature", null)
+            invokeRender(shell!!)
+        }
+        val loadingViewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+            ?: throw AssertionError("the restored TV Home surface uses a RecyclerView")
+        await("a cold restore keeps its requested provider anchor and focus while data loads") {
+            readField(shell!!, "pendingTopLevelScrollRestore") == ShellRoute.HOME
+                && readField(shell!!, "pendingFocusTag") == targetFocusTag
+        }
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        await("the TV fixture receives remote input before focus restoration") {
+            onMainValue { !shell!!.window.decorView.isInTouchMode }
+        }
+        assertSame("the cold restore keeps the replacement Home viewport mounted",
+            loadingViewport, findTagged(shell!!, "route_page_scroll"))
+
+        fixtureApi.releaseFirstHomePage()
+        await("delayed provider rows restore the saved card focus and row anchor") {
+            val viewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+                ?: return@await false
+            val rows = (viewport.adapter?.let { readField(it, "rows") } as? List<*>)
+                ?: return@await false
+            val anchorPosition = rows.indexOfFirst { candidate ->
+                candidate != null && readField(candidate, "key") == targetRowKey
+            }
+            if (anchorPosition == RecyclerView.NO_POSITION) return@await false
+            val layout = viewport.layoutManager as LinearLayoutManager
+            val anchorChild = layout.findViewByPosition(anchorPosition) ?: return@await false
+            layout.getDecoratedTop(anchorChild) - viewport.paddingTop == anchorOffset
+                && shell!!.currentFocus?.tag == targetFocusTag
+                && readField(shell!!, "pendingFocusTag") == null
+                && readField(shell!!, "pendingTopLevelScrollRestore") == null
+        }
+        assertEquals("the provider anchor names the saved long shelf", targetRowKey,
+            readField(shell!!, "homeTopRowAnchorKey"))
+
+        val missingFocusTag = "${targetFocusTag}_missing"
+        onMain {
+            setField(shell!!, "homeTopRowAnchorKey", "home:rail:missing-fixture-row")
+            setField(shell!!, "homeTopRowAnchorProviderId", providerId)
+            setField(shell!!, "homeTopRowAnchorOffset", anchorOffset)
+            setField(shell!!, "pendingTopLevelScrollRestore", ShellRoute.HOME)
+            setField(shell!!, "pendingFocusTag", missingFocusTag)
+            setField(shell!!, "mountedChromeSignature", null)
+            setField(shell!!, "mountedRouteContentSignature", null)
+            invokeRender(shell!!)
+        }
+        await("terminally missing provider row and card clear pending restore state") {
+            val viewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+                ?: return@await false
+            readField(shell!!, "pendingTopLevelScrollRestore") == null
+                && readField(shell!!, "pendingFocusTag") == null
+                && (viewport.layoutManager as LinearLayoutManager)
+                    .findFirstVisibleItemPosition() == 0
+        }
+        val fallbackViewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+            ?: throw AssertionError("Home remains mounted after terminal restore fallback")
+        assertEquals("a missing terminal anchor falls back to the first Home row", 0,
+            (fallbackViewport.layoutManager as LinearLayoutManager).findFirstVisibleItemPosition())
     }
 
     @Test
@@ -258,6 +1291,11 @@ class HomeFeedRouteRetentionInstrumentationTest {
         heroArtworkFixture = HeroArtworkFixtureServer()
         fixtureApi.heroBackgroundUrl = heroArtworkFixture!!.url("/hero-background.png")
         fixtureApi.heroLogoUrl = heroArtworkFixture!!.url("/hero-logo.png")
+        fixtureApi.railPosterUrls = listOf(
+            heroArtworkFixture!!.url("/rail-poster-0.png"),
+            heroArtworkFixture!!.url("/rail-poster-1.png"),
+        )
+        fixtureApi.additionalHomeShelfCount = EXTRA_HOME_SHELF_COUNT
         fixtureApi.firstHomePageHasNext = true
         fixtureApi.pauseFirstHomePage = true
         fixtureApi.pauseSelectedHeroDetails = true
@@ -290,26 +1328,157 @@ class HomeFeedRouteRetentionInstrumentationTest {
         }
         val homeScrollBeforeResult = findTagged(shell!!, "route_page_scroll")
             ?: throw AssertionError("the Home scroll host must be mounted before provider results")
-        val homePageBeforeResult = homeScrollBeforeResult.let { scroll ->
-            (scroll as? ViewGroup)?.getChildAt(0)
-                ?: throw AssertionError("the Home page body must be mounted before provider results")
+        val homeViewportBeforeResult = homeScrollBeforeResult as? RecyclerView
+            ?: throw AssertionError("TV Home uses a vertical RecyclerView before provider results")
+        val homeViewportLayoutBeforeResult = homeViewportBeforeResult.layoutManager
+            as? LinearLayoutManager
+            ?: throw AssertionError("TV Home uses a vertical LinearLayoutManager")
+        assertEquals("the TV Home row viewport scrolls vertically",
+            RecyclerView.VERTICAL, homeViewportLayoutBeforeResult.orientation)
+        await("the first Home featured row is attached before provider results") {
+            onMainValue {
+                homeViewportBeforeResult.findViewHolderForAdapterPosition(0) != null
+            }
         }
+        val featuredRowViewBeforeResult = onMainValue {
+            homeViewportBeforeResult.findViewHolderForAdapterPosition(0)?.itemView
+                ?: throw AssertionError("the first Home featured row must be attached")
+        }
+        val initialRows = readField(homeViewportBeforeResult.adapter!!, "rows") as? List<*>
+            ?: throw AssertionError("the Home viewport exposes semantic rows")
+        assertEquals("the first vertical RecyclerView item is the featured row",
+            "home:featured", readField(initialRows.first()!!, "key"))
         val featuredHostBeforeResult = findTagged(shell!!, "home_featured_host")
             ?: throw AssertionError("the stable featured host must be mounted before provider results")
+        onMain { homeViewportBeforeResult.scrollToPosition(0) }
+        await("the attached Home hero exposes its initial focus target") {
+            val target = findTagged(shell!!, "home_provider_selector")
+            target != null && target.isAttachedToWindow && target.isShown && target.isFocusable
+        }
+        val initialHeroFocus = findTagged(shell!!, "home_provider_selector")
+            ?: throw AssertionError("the Home hero must expose its initial focus target")
+        instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN)
+        onMain { assertTrue("the initial Home hero receives focus", initialHeroFocus.requestFocus()) }
+        val initialHomeAnchor = onMainValue {
+            val position = homeViewportLayoutBeforeResult.findFirstVisibleItemPosition()
+            val child = homeViewportLayoutBeforeResult.findViewByPosition(position)
+                ?: throw AssertionError("the first Home row provides a scroll anchor")
+            homeViewportBeforeResult.adapter!!.getItemId(position) to
+                (homeViewportLayoutBeforeResult.getDecoratedTop(child)
+                    - homeViewportBeforeResult.paddingTop)
+        }
         fixtureApi.releaseFirstHomePage()
 
         try {
-            await("the selected provider Home shelf must arrive") {
-                findText(shell!!, SHELF_TITLE) != null
+            await("the selected provider Home shelf row must arrive") {
+                val rows = (readField(homeViewportBeforeResult.adapter!!, "rows") as? List<*>)
+                    ?: return@await false
+                rows.any { row -> row != null && readField(row, "title") == SHELF_TITLE }
             }
         } catch (failure: AssertionError) {
             throw AssertionError(
                 "Initial Home shelf diagnostics: ${homeFeedDiagnostics(shell!!)}", failure)
         }
-        assertSame("initial provider results update the existing Home page body",
-            homePageBeforeResult, (homeScrollBeforeResult as ViewGroup).getChildAt(0))
+        assertSame("initial provider results preserve the attached featured row",
+            featuredRowViewBeforeResult,
+            onMainValue {
+                homeViewportBeforeResult.findViewHolderForAdapterPosition(0)?.itemView
+            })
         assertSame("initial provider results fill the existing featured host",
             featuredHostBeforeResult, findTagged(shell!!, "home_featured_host"))
+        assertSame("provider results keep the original TV Home row viewport",
+            homeScrollBeforeResult, findTagged(shell!!, "route_page_scroll"))
+        assertEquals("provider row insertion preserves the top-row ID and decorated offset",
+            initialHomeAnchor, onMainValue {
+                val viewport = homeViewportBeforeResult
+                val layout = viewport.layoutManager as LinearLayoutManager
+                val position = layout.findFirstVisibleItemPosition()
+                val child = layout.findViewByPosition(position)
+                    ?: throw AssertionError("the restored top Home row remains attached")
+                viewport.adapter!!.getItemId(position) to
+                    (layout.getDecoratedTop(child) - viewport.paddingTop)
+            })
+        assertTrue("provider results retain focus within the same featured host",
+            onMainValue {
+                var current = shell!!.currentFocus
+                while (current != null && current !== featuredHostBeforeResult) {
+                    current = current.parent as? View
+                }
+                current === featuredHostBeforeResult
+            })
+        scrollHomeShelfIntoView(shell!!, SHELF_TITLE)
+        await("the selected provider shelf is attached before its heading is inspected") {
+            findText(shell!!, SHELF_TITLE) != null
+        }
+        onMain { homeViewportBeforeResult.scrollToPosition(0) }
+        await("the populated Home hero returns to the top with its Details action attached") {
+            onMainValue {
+                val firstRow = homeViewportBeforeResult.findViewHolderForAdapterPosition(0)
+                val details = findView(featuredHostBeforeResult) {
+                    it is Button && it.text?.toString() == "Details"
+                }
+                homeViewportBeforeResult.isAttachedToWindow
+                    && firstRow != null && firstRow.itemView.isAttachedToWindow
+                    && featuredHostBeforeResult.isAttachedToWindow
+                    && details != null && details.isAttachedToWindow && details.isShown
+                    && details.isFocusable && details.isEnabled
+            }
+        }
+        assertNull("provider results replace the empty-state source selector",
+            findTagged(shell!!, "home_provider_selector"))
+        val heroFocusAfterShelfInspection = findView(featuredHostBeforeResult) {
+            it is Button && it.text?.toString() == "Details"
+        } ?: throw AssertionError("the populated Home hero exposes its Details action")
+        onMain {
+            assertTrue("the populated Home hero regains focus after shelf inspection",
+                heroFocusAfterShelfInspection.requestFocus())
+        }
+        val focusTagBeforeRecompose = onMainValue { shell!!.currentFocus?.tag as? String }
+        val anchorBeforeRecompose = verticalHomeAnchor(homeViewportBeforeResult)
+        onMain { invokeRender(shell!!) }
+        await("same-route Home recomposition restores its viewport, anchor, and focus tag") {
+            onMainValue {
+                val viewport = findTagged(shell!!, "route_page_scroll")
+                val featuredHost = findTagged(shell!!, "home_featured_host")
+                val layout = homeViewportBeforeResult.layoutManager as? LinearLayoutManager
+                    ?: return@onMainValue false
+                val position = layout.findFirstVisibleItemPosition()
+                val child = layout.findViewByPosition(position) ?: return@onMainValue false
+                val anchor = VerticalHomeAnchor(
+                    homeViewportBeforeResult.adapter!!.getItemId(position),
+                    layout.getDecoratedTop(child) - homeViewportBeforeResult.paddingTop)
+                viewport === homeViewportBeforeResult
+                    && featuredHost === featuredHostBeforeResult
+                    && anchor == anchorBeforeRecompose
+                    && shell!!.currentFocus?.tag == focusTagBeforeRecompose
+            }
+        }
+        assertSame("same-route Home recomposition keeps the vertical viewport",
+            homeViewportBeforeResult, findTagged(shell!!, "route_page_scroll"))
+        assertSame("same-route Home recomposition keeps the attached featured host",
+            featuredHostBeforeResult, findTagged(shell!!, "home_featured_host"))
+        assertEquals("same-route Home recomposition keeps the row ID and decorated offset",
+            anchorBeforeRecompose, verticalHomeAnchor(homeViewportBeforeResult))
+        assertEquals("same-route Home recomposition restores the focused tag",
+            focusTagBeforeRecompose, onMainValue { shell!!.currentFocus?.tag as? String })
+        val homeRowsAdapter = homeViewportBeforeResult.adapter
+            ?: throw AssertionError("TV Home must expose its virtualized row adapter")
+        assertEquals("the provider fixture emits both core shelves plus all extra shelves",
+            EXTRA_HOME_SHELF_COUNT + 2, fixtureApi.lastReturnedHomeSectionCount)
+        val renderedSectionTitles = ((readField(homeRowsAdapter, "rows") as? List<*>)
+            ?: throw AssertionError("the virtualized adapter exposes its semantic rows"))
+            .mapNotNull { row -> row?.let { readField(it, "title") as? String } }
+            .filter { it == SHELF_TITLE || it == LONG_SHELF_TITLE
+                || it.startsWith(EXTRA_SHELF_PREFIX) }
+        assertEquals("every emitted provider section has one top-level row",
+            fixtureApi.lastReturnedHomeSectionCount, renderedSectionTitles.size)
+        assertTrue("the emitted sections plus Home chrome exceed one viewport; rows=${homeRowsAdapter.itemCount}",
+            homeRowsAdapter.itemCount >= fixtureApi.lastReturnedHomeSectionCount + 3)
+        assertTrue("offscreen Home rows remain detached from the vertical viewport",
+            homeViewportBeforeResult.childCount < homeRowsAdapter.itemCount)
+        assertTrue("TV Home row IDs are stable and unique",
+            (0 until homeRowsAdapter.itemCount).map(homeRowsAdapter::getItemId).distinct().size
+                == homeRowsAdapter.itemCount)
         await("the selected hero details request must reach the controlled provider") {
             fixtureApi.selectedHeroDetailsStartedAtMs.get() > 0L
         }
@@ -394,9 +1563,12 @@ class HomeFeedRouteRetentionInstrumentationTest {
         val initialHeroDetailRequests = fixtureApi.detailsRequests.toList()
         assertTrue("the selected hero must request its own provider details",
             initialHeroDetailRequests.contains("$FIXTURE_TITLE_URL/short"))
-        assertEquals("the selected hero and its two prefetch candidates load once",
-            listOf("$FIXTURE_TITLE_URL/short", "$FIXTURE_TITLE_URL/0", "$FIXTURE_TITLE_URL/1"),
-            initialHeroDetailRequests)
+        val expectedInitialHeroDetailRequests = setOf(
+            "$FIXTURE_TITLE_URL/short", "$FIXTURE_TITLE_URL/0", "$FIXTURE_TITLE_URL/1")
+        assertEquals("the selected hero and its two prefetch candidates each load once",
+            expectedInitialHeroDetailRequests, initialHeroDetailRequests.toSet())
+        assertEquals("initial hero and lookahead requests do not duplicate provider calls",
+            expectedInitialHeroDetailRequests.size, initialHeroDetailRequests.size)
         val heroArtworkTags = ArrayList<String>()
         onMain {
             val heroState = readField(shell!!, "homeFeaturedDetailsState")
@@ -420,21 +1592,27 @@ class HomeFeedRouteRetentionInstrumentationTest {
             findView(shortTitleTile) {
                 it is TextView && it.text?.toString() == HERO_DETAILS_YEAR.toString()
             })
-        val longTitleTile = findView(shell!!.window.decorView) {
-            it.contentDescription?.toString() == "$TITLE 0, from $PROVIDER_NAME"
-        } ?: throw AssertionError("the provider long-shelf first tile must be mounted")
+        scrollHomeShelfIntoView(shell!!, LONG_SHELF_TITLE)
+        var longTitleTile: View? = null
+        await("the provider long-shelf first tile attaches after its row is positioned") {
+            onMainValue {
+                longTitleTile = findView(shell!!.window.decorView) {
+                    it.contentDescription?.toString() == "$TITLE 0, from $PROVIDER_NAME"
+                }
+                longTitleTile?.isAttachedToWindow == true && longTitleTile?.isShown == true
+            }
+        }
+        val mountedLongTitleTile = longTitleTile
+            ?: throw AssertionError("the provider long-shelf first tile must be mounted")
         assertNotNull("a non-empty provider item year remains visible in its caption",
-            findView(longTitleTile) {
+            findView(mountedLongTitleTile) {
                 it is TextView && it.text?.toString() == "2026"
             })
-        onMain { invokeRender(shell!!) }
-        instrumentation.waitForIdleSync()
         assertEquals("recomposing Home with a fresh CS3 adapter must not reload hero details",
             initialHeroDetailRequests, fixtureApi.detailsRequests.toList())
-        val homePageBeforePagination = (findTagged(shell!!, "route_page_scroll") as? ViewGroup)
-            ?.getChildAt(0)
-            ?: throw AssertionError("the Home page body must remain mounted before pagination")
-        instrumentation.waitForIdleSync()
+        val homeViewportBeforePagination = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+            ?: throw AssertionError("the virtualized Home viewport remains mounted before pagination")
+        awaitNextAnimationFrame(homeViewportBeforePagination)
         SystemClock.sleep(750L)
         assertEquals("attaching a short Home rail must not fetch its next page automatically",
             listOf("1:$MAIN_PAGE_NAME"), fixtureApi.homeRequests.toList())
@@ -452,35 +1630,333 @@ class HomeFeedRouteRetentionInstrumentationTest {
             HOME_ITEM_COUNT, rail.adapter?.itemCount)
         assertEquals("the sibling rail has its single first-page item",
             1, siblingRail.adapter?.itemCount)
+
+        val railFocusDispatcher = try {
+            readField(shell!!, "homeRailFocusIndicatorDispatcher")
+        } catch (_: NoSuchFieldException) {
+            null
+        }
+        assertNotNull("TV Home cards share one activity-level focus indicator dispatcher",
+            railFocusDispatcher)
+        assertEquals("the activity installs one global observer for Home rail focus",
+            1, onMainValue { readField(railFocusDispatcher!!, "globalObserverRegistrationCount") })
+        assertTrue("one observer serves multiple attached Home cards",
+            onMainValue {
+                val registrations = readField(railFocusDispatcher!!, "registrations") as? Map<*, *>
+                (registrations?.size ?: 0) >= 2
+            })
+
+        val firstFocusCard = onMainValue {
+            val holder = siblingRail.findViewHolderForAdapterPosition(0)
+                ?: throw AssertionError("the first focused Home card must be attached")
+            (holder.itemView as? ViewGroup)?.getChildAt(0)
+                ?: throw AssertionError("the first focused Home card tile must be attached")
+        }
+        val secondFocusCard = onMainValue {
+            val holder = rail.findViewHolderForAdapterPosition(0)
+                ?: throw AssertionError("the second focused Home card must be attached")
+            (holder.itemView as? ViewGroup)?.getChildAt(0)
+                ?: throw AssertionError("the second focused Home card tile must be attached")
+        }
+        val firstFocusUnderline = findView(firstFocusCard) {
+            it.tag == "home_rail_focus_indicator"
+        } ?: throw AssertionError("the first Home card must expose its focus underline")
+        val secondFocusUnderline = findView(secondFocusCard) {
+            it.tag == "home_rail_focus_indicator"
+        } ?: throw AssertionError("the second Home card must expose its focus underline")
+        val nestedSaveButton = findView(firstFocusCard) {
+            it is Button && it.contentDescription?.toString()?.startsWith("Save or organize ") == true
+        } ?: throw AssertionError("the first Home card must expose its nested save action")
+        val outsideHomeCard = findTagged(shell!!, "nav_HOME")
+            ?: throw AssertionError("Home navigation must provide an outside focus target")
+        assertEquals("an inactive Home underline remains laid out", View.INVISIBLE,
+            onMainValue { firstFocusUnderline.visibility })
         onMain {
+            assertTrue("the first Home card receives focus", firstFocusCard.requestFocus())
+        }
+        assertSame("focus is on the first Home card", firstFocusCard,
+            onMainValue { shell!!.currentFocus })
+        assertEquals("the first card underline appears on card focus", View.VISIBLE,
+            onMainValue { firstFocusUnderline.visibility })
+        var previousFocusedTransform = onMainValue {
+            Triple(firstFocusCard.scaleX, firstFocusCard.scaleY, firstFocusCard.translationZ)
+        }
+        var stableFocusedTransformSamples = 0
+        await("the focused Home card transform settles") {
+            val currentTransform = onMainValue {
+                Triple(firstFocusCard.scaleX, firstFocusCard.scaleY, firstFocusCard.translationZ)
+            }
+            if (currentTransform == previousFocusedTransform) {
+                stableFocusedTransformSamples++
+            } else {
+                stableFocusedTransformSamples = 0
+            }
+            previousFocusedTransform = currentTransform
+            stableFocusedTransformSamples >= 2
+        }
+        assertEquals("a focused TV Home provider card keeps its horizontal scale",
+            1f, onMainValue { firstFocusCard.scaleX }, 0.001f)
+        assertEquals("a focused TV Home provider card keeps its vertical scale",
+            1f, onMainValue { firstFocusCard.scaleY }, 0.001f)
+        assertEquals("a focused TV Home provider card keeps zero elevation",
+            0f, onMainValue { firstFocusCard.translationZ }, 0f)
+        assertSame("the first card underline stays the last artwork child",
+            firstFocusUnderline, onMainValue {
+                val artwork = firstFocusUnderline.parent as ViewGroup
+                artwork.getChildAt(artwork.childCount - 1)
+            })
+        onMain {
+            assertTrue("the nested save action receives focus", nestedSaveButton.requestFocus())
+        }
+        assertSame("focus enters the nested save action", nestedSaveButton,
+            onMainValue { shell!!.currentFocus })
+        assertEquals("the underline remains visible while focus stays inside its card",
+            View.VISIBLE, onMainValue { firstFocusUnderline.visibility })
+        assertSame("the nested save focus leaves the underline as the last artwork child",
+            firstFocusUnderline, onMainValue {
+                val artwork = firstFocusUnderline.parent as ViewGroup
+                artwork.getChildAt(artwork.childCount - 1)
+            })
+        val stopDispatcher = railFocusDispatcher!!.javaClass.getDeclaredMethod("stop").apply {
+            isAccessible = true
+        }
+        val startDispatcher = railFocusDispatcher.javaClass.getDeclaredMethod(
+            "start", View::class.java).apply { isAccessible = true }
+        onMain { stopDispatcher.invoke(railFocusDispatcher) }
+        assertEquals("stopping the Activity observer clears its registration",
+            0, onMainValue { readField(railFocusDispatcher, "globalObserverRegistrationCount") })
+        assertEquals("stopping keeps the old underline laid out but inactive", View.INVISIBLE,
+            onMainValue { firstFocusUnderline.visibility })
+        onMain { startDispatcher.invoke(railFocusDispatcher, shell!!.window.decorView) }
+        assertEquals("restarting attaches one observer to the live decor",
+            1, onMainValue { readField(railFocusDispatcher, "globalObserverRegistrationCount") })
+        assertEquals("restarting restores the underline for the still-focused nested action",
+            View.VISIBLE, onMainValue { firstFocusUnderline.visibility })
+        onMain {
+            assertTrue("a different Home card receives focus", secondFocusCard.requestFocus())
+        }
+        assertSame("focus moves to the second Home card", secondFocusCard,
+            onMainValue { shell!!.currentFocus })
+        assertEquals("the old card underline becomes invisible", View.INVISIBLE,
+            onMainValue { firstFocusUnderline.visibility })
+        assertEquals("the new card underline appears", View.VISIBLE,
+            onMainValue { secondFocusUnderline.visibility })
+        assertSame("the second card underline stays the last artwork child",
+            secondFocusUnderline, onMainValue {
+                val artwork = secondFocusUnderline.parent as ViewGroup
+                artwork.getChildAt(artwork.childCount - 1)
+            })
+        onMain {
+            assertTrue("focus can leave the Home cards", outsideHomeCard.requestFocus())
+        }
+        assertEquals("the underline becomes invisible when focus leaves its card", View.INVISIBLE,
+            onMainValue { secondFocusUnderline.visibility })
+
+        val posterTileBeforeRebind = onMainValue {
+            val holder = siblingRail.findViewHolderForAdapterPosition(0)
+                ?: throw AssertionError("the poster shelf's first card must be attached")
+            (holder.itemView as? ViewGroup)?.getChildAt(0)
+                ?: throw AssertionError("the poster card tile must be attached to its holder")
+        }
+        val posterBeforeRebind = findView(posterTileBeforeRebind) { it is ImageView }
+            as? ImageView ?: throw AssertionError("the poster card must contain an ImageView")
+        onMain { siblingAdapterBeforeAppend.notifyItemChanged(0) }
+        awaitNextAnimationFrame(siblingRail)
+        val posterTileAfterRebind = onMainValue {
+            val holder = siblingRail.findViewHolderForAdapterPosition(0)
+                ?: throw AssertionError("the rebound poster card must remain attached")
+            (holder.itemView as? ViewGroup)?.getChildAt(0)
+                ?: throw AssertionError("the rebound poster tile must remain attached")
+        }
+        assertSame("rebinding the same Home card keeps its card view", posterTileBeforeRebind,
+            posterTileAfterRebind)
+        assertSame("rebinding the same Home card keeps its poster ImageView", posterBeforeRebind,
+            findView(posterTileAfterRebind) { it is ImageView })
+
+        @Suppress("UNCHECKED_CAST")
+        val targetItems = readField(railAdapterBeforeAppend, "items") as MutableList<Any>
+        val originalFirstItem = targetItems[0]
+        val replacementFirstItem = targetItems[1]
+        val targetTileBeforeRebind = onMainValue {
+            val holder = rail.findViewHolderForAdapterPosition(0)
+                ?: throw AssertionError("the target shelf's first card must be attached")
+            (holder.itemView as? ViewGroup)?.getChildAt(0)
+                ?: throw AssertionError("the target card tile must be attached to its holder")
+        }
+        val targetPosterBeforeRebind = findView(targetTileBeforeRebind) { it is ImageView }
+            as? ImageView ?: throw AssertionError("the target card must contain a poster ImageView")
+        await("the target fixture poster must finish loading before the same-item rebind") {
+            onMainValue { targetPosterBeforeRebind.drawable != null }
+                && heroArtworkFixture!!.hasServed("/rail-poster-0.png")
+        }
+        val targetPosterTagBeforeRebind = onMainValue { targetPosterBeforeRebind.tag }
+        val targetPosterDrawableBeforeRebind = onMainValue { targetPosterBeforeRebind.drawable }
+        onMain { railAdapterBeforeAppend.notifyItemChanged(0) }
+        awaitNextAnimationFrame(rail)
+        assertSame("rebinding unchanged Home data keeps the target poster ImageView",
+            targetPosterBeforeRebind,
+            findView(targetTileBeforeRebind) { it is ImageView })
+        assertSame("rebinding unchanged Home data preserves the loaded poster drawable",
+            targetPosterDrawableBeforeRebind,
+            onMainValue { targetPosterBeforeRebind.drawable })
+        assertEquals("rebinding unchanged Home data preserves the artwork request key",
+            targetPosterTagBeforeRebind, onMainValue { targetPosterBeforeRebind.tag })
+        try {
+            onMain {
+                targetItems[0] = replacementFirstItem
+                railAdapterBeforeAppend.notifyItemChanged(0)
+            }
+            awaitNextAnimationFrame(rail)
+            val targetTileAfterRebind = onMainValue {
+                val holder = rail.findViewHolderForAdapterPosition(0)
+                    ?: throw AssertionError("the rebound target card must remain attached")
+                (holder.itemView as? ViewGroup)?.getChildAt(0)
+                    ?: throw AssertionError("the rebound target tile must remain attached")
+            }
+            assertSame("rebinding a recycled holder to new data keeps its card view",
+                targetTileBeforeRebind, targetTileAfterRebind)
+            val targetPosterAfterRebind = findView(targetTileAfterRebind) { it is ImageView }
+                as? ImageView
+                ?: throw AssertionError("the rebound target card must retain a poster ImageView")
+            assertSame("rebinding a recycled holder to new data keeps its poster ImageView",
+                targetPosterBeforeRebind, targetPosterAfterRebind)
+            assertTrue("the reusable poster target updates its artwork key for the new item",
+                targetPosterTagBeforeRebind != targetPosterAfterRebind.tag)
+            await("the replacement fixture poster must be served to the reused image target") {
+                heroArtworkFixture!!.hasServed("/rail-poster-1.png")
+                    && onMainValue {
+                        val drawable = targetPosterAfterRebind.drawable
+                        drawable is BitmapDrawable && drawable.bitmap.getPixel(0, 0) == Color.GREEN
+                    }
+            }
+            assertEquals("the reusable card updates its accessibility title to the new item",
+                "$TITLE 1, from $PROVIDER_NAME", targetTileAfterRebind.contentDescription)
+            assertNotNull("the reusable card updates its visible title to the new item",
+                findView(targetTileAfterRebind) {
+                    it is TextView && it.text?.toString() == "$TITLE 1"
+                })
+        } finally {
+            onMain {
+                targetItems[0] = originalFirstItem
+                railAdapterBeforeAppend.notifyItemChanged(0)
+            }
+            awaitNextAnimationFrame(rail)
+        }
+        val rtlRailWidths = ArrayList<Int>()
+        val rtlRailBoundsListener = View.OnLayoutChangeListener {
+                _, left, _, right, _, oldLeft, _, oldRight, _ ->
+            val width = right - left
+            if (width > 0 && width != oldRight - oldLeft) rtlRailWidths.add(width)
+        }
+        onMain {
+            rail.addOnLayoutChangeListener(rtlRailBoundsListener)
             rail.layoutDirection = View.LAYOUT_DIRECTION_RTL
             rail.requestLayout()
         }
-        instrumentation.waitForIdleSync()
+        await("the target Home rail applies RTL layout") {
+            onMainValue {
+                rail.layoutDirection == View.LAYOUT_DIRECTION_RTL
+                    && rail.isAttachedToWindow
+                    && !rail.isLayoutRequested
+                    && (rail.layoutManager as? LinearLayoutManager)
+                        ?.findFirstVisibleItemPosition() != RecyclerView.NO_POSITION
+            }
+        }
+        awaitNextAnimationFrame(rail)
         fixtureApi.pauseSecondHomePage = true
         var observedScrollDx = 0
-        var laterAdapterItemsWereVisible = false
+        fun rtlRailSnapshot(): String = onMainValue {
+            val layout = rail.layoutManager as? LinearLayoutManager
+            "dir=${rail.layoutDirection}, visible=${layout?.findFirstVisibleItemPosition()}.." +
+                "${layout?.findLastVisibleItemPosition()}, width=${rail.width}, " +
+                "layoutRequested=${rail.isLayoutRequested}, computing=${rail.isComputingLayout}, " +
+                "scrollState=${rail.scrollState}, count=${rail.adapter?.itemCount}"
+        }
         onMain {
+            rtlRailWidths.clear()
+            rtlRailWidths.add(rail.width)
             rail.addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                     observedScrollDx += dx
-                    val count = recyclerView.adapter?.itemCount ?: 0
-                    val layoutManager = recyclerView.layoutManager
-                    if (layoutManager != null) {
-                        laterAdapterItemsWereVisible = (maxOf(0, count - 7) until count).any {
-                            layoutManager.findViewByPosition(it) != null
-                        }
-                    }
                 }
             })
             rail.scrollBy(-100_000, 0)
+            rtlRailWidths.add(rail.width)
         }
+        val rtlAfterScrollSnapshot = rtlRailSnapshot()
         assertTrue("the RTL fixture must move left, observed dx=$observedScrollDx",
             observedScrollDx < 0)
-        assertTrue("the RTL scroll must expose later adapter items", laterAdapterItemsWereVisible)
         await("scrolling toward the end of an RTL Home rail loads its next page") {
             fixtureApi.homeRequests.size == 2
         }
+        awaitNextAnimationFrame(rail)
+        onMain { rtlRailWidths.add(rail.width) }
+        val rtlAfterContinuationSnapshot = rtlRailSnapshot()
+        val settledRtlRailWidths = onMainValue { rtlRailWidths.distinct() }
+        assertTrue("the horizontal rail width stays stable during RTL scrolling and pagination; " +
+                "observed=$settledRtlRailWidths, afterScroll=$rtlAfterScrollSnapshot, " +
+                "afterContinuation=$rtlAfterContinuationSnapshot",
+            settledRtlRailWidths.size == 1)
+        onMain { rail.removeOnLayoutChangeListener(rtlRailBoundsListener) }
+        val rtlViewportAfterContinuation = onMainValue {
+            val layout = rail.layoutManager as LinearLayoutManager
+            layout.findFirstVisibleItemPosition() to layout.findLastVisibleItemPosition()
+        }
+        assertTrue("the paused continuation leaves the RTL viewport at the end of page one; " +
+                "visible=$rtlViewportAfterContinuation, width=$settledRtlRailWidths",
+            rtlViewportAfterContinuation.first >= HOME_ITEM_COUNT - 7
+                && rtlViewportAfterContinuation.second >= HOME_ITEM_COUNT - 2
+                && rtlViewportAfterContinuation.second < HOME_ITEM_COUNT)
+        var rtlStartPosition = RecyclerView.NO_POSITION
+        var rtlStartCard: View? = null
+        await("the RTL rail exposes an attached, focusable edge card after the continuation request starts") {
+            onMainValue {
+                val layout = rail.layoutManager as? LinearLayoutManager
+                    ?: return@onMainValue false
+                val position = minOf(layout.findLastVisibleItemPosition(), HOME_ITEM_COUNT - 2)
+                val item = layout.findViewByPosition(position) ?: return@onMainValue false
+                if (position !in 0 until HOME_ITEM_COUNT - 1
+                    || !item.isAttachedToWindow || !item.isLaidOut || item.isLayoutRequested) {
+                    return@onMainValue false
+                }
+                val focusTarget = findViewOnUi(item) { it.isFocusable && it.isClickable }
+                    ?: return@onMainValue false
+                rtlStartPosition = position
+                rtlStartCard = focusTarget
+                true
+            }
+        }
+        assertTrue("the RTL scroll reaches later first-page items before focus advances",
+            rtlStartPosition in 0 until HOME_ITEM_COUNT - 1)
+        val rtlStartFocusTarget = rtlStartCard
+            ?: throw AssertionError("the captured RTL edge card receives focus")
+        awaitHomeRailFocusReady(shell!!, rail, rtlStartFocusTarget, rtlStartPosition,
+            "the last currently visible RTL card is ready for remote focus " +
+                "(capturedPosition=$rtlStartPosition, afterScroll=$rtlAfterScrollSnapshot, " +
+                "afterContinuation=$rtlAfterContinuationSnapshot)")
+        await("the captured RTL edge card receives focus while still attached") {
+            onMainValue {
+                val item = rail.findContainingItemView(rtlStartFocusTarget)
+                    ?: return@onMainValue false
+                val targetPosition = rail.getChildAdapterPosition(item)
+                targetPosition == rtlStartPosition
+                    && rtlStartFocusTarget.requestFocus()
+                    && shell!!.currentFocus === rtlStartFocusTarget
+            }
+        }
+        fun focusedRtlRailPosition(): Int = onMainValue {
+            val focused = shell!!.currentFocus ?: return@onMainValue RecyclerView.NO_POSITION
+            val item = rail.findContainingItemView(focused)
+                ?: return@onMainValue RecyclerView.NO_POSITION
+            rail.getChildAdapterPosition(item)
+        }
+        var rtlEndKeyCount = 0
+        while (focusedRtlRailPosition() < HOME_ITEM_COUNT - 1 && rtlEndKeyCount < 12) {
+            instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_LEFT)
+            rtlEndKeyCount++
+        }
+        assertEquals("DPAD_LEFT reaches the final RTL card before the page response",
+            HOME_ITEM_COUNT - 1, focusedRtlRailPosition())
         val rtlLastCard = onMainValue {
             val layout = rail.layoutManager as? LinearLayoutManager
                 ?: throw AssertionError("the Home rail must use a horizontal layout manager")
@@ -508,7 +1984,13 @@ class HomeFeedRouteRetentionInstrumentationTest {
             (rail.layoutManager as LinearLayoutManager).scrollToPosition(0)
             rail.requestLayout()
         }
-        instrumentation.waitForIdleSync()
+        await("the first RTL Home card is laid out at the rail start") {
+            onMainValue {
+                val layout = rail.layoutManager as? LinearLayoutManager
+                    ?: return@onMainValue false
+                layout.findViewByPosition(0)?.let { it.isLaidOut && it.width > 0 } == true
+            }
+        }
         val rtlFirstCard = onMainValue {
             val layout = rail.layoutManager as LinearLayoutManager
             val firstItem = layout.findViewByPosition(0)
@@ -599,7 +2081,6 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 anchors.isNotEmpty() && anchors.all { it.adapterPosition < HOME_ITEM_COUNT - 1 }
             }
         }
-        instrumentation.waitForIdleSync()
         val railViewportBeforeAppend = onMainValue { horizontalRailViewportAnchors(rail) }
         assertFalse("the target rail has visible item anchors before append",
             railViewportBeforeAppend.isEmpty())
@@ -609,8 +2090,10 @@ class HomeFeedRouteRetentionInstrumentationTest {
         await("the retry appends unique items and removes its loading footer") {
             rail.adapter?.itemCount == HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT
                 && expandedAdapter.itemCount == HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT
+                && expandedAdapterChanges.contains("removed:$HOME_ITEM_COUNT:1")
+                && expandedAdapterChanges.contains(
+                    "inserted:$HOME_ITEM_COUNT:$HOME_NEXT_PAGE_ITEM_COUNT")
         }
-        instrumentation.waitForIdleSync()
         assertEquals("expanded grid removes one footer before the page append",
             1, expandedAdapterChanges.count { it == "removed:$HOME_ITEM_COUNT:1" })
         assertEquals("expanded grid receives one precise page-two range insert",
@@ -624,8 +2107,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
             expandedAdapterChanges.toList())
         assertEquals("the expanded grid ends with page-two items and no footer",
             HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT, expandedAdapter.itemCount)
-        assertSame("page-two append keeps the same Home page body",
-            homePageBeforePagination, homeScrollBeforeResult.getChildAt(0))
+        assertSame("page-two append keeps the same vertical Home viewport",
+            homeViewportBeforePagination, findTagged(shell!!, "route_page_scroll"))
         assertSame("page-two append keeps the target RecyclerView mounted",
             rail, findHomeRail(shell!!, LONG_SHELF_TITLE))
         assertSame("page-two append keeps the target adapter mounted",
@@ -649,8 +2132,10 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 ?: emptyList<Any>()).any { it === rail }
         }
         assertEquals("appending preserves visible RTL item positions and screen bounds; "
-                + "railRegistered=$homeRailViewRegistered",
+                + "railRegistered=$homeRailViewRegistered, before=$railViewportBeforeAppend, "
+                + "after=$railViewportAfterAppend, final=${rtlRailSnapshot()}",
             railViewportBeforeAppend, railViewportAfterAppend)
+        onMain { rail.removeOnLayoutChangeListener(rtlRailBoundsListener) }
         assertEquals("the second page is observable as a precise append",
             HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT, rail.adapter?.itemCount)
         assertEquals("the user scroll starts one continuation and its explicit retry",
@@ -678,7 +2163,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
         invokeLifecycle("onStop")
         invokeLifecycle("onStart")
         await("the retained feed must be visible again after Activity start") {
-            findText(shell!!, SHELF_TITLE) != null
+            findHomeText(shell!!, SHELF_TITLE) != null
         }
         assertHomeFeedStillRetained(initialBatch)
 
@@ -713,7 +2198,39 @@ class HomeFeedRouteRetentionInstrumentationTest {
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
         val previousRouteScroll = findTagged(activityBeforeOrientationChange, "route_page_scroll")
-        assertNotNull("the current route scroll view is mounted before rotation", previousRouteScroll)
+        val orientationViewport = previousRouteScroll as? RecyclerView
+            ?: throw AssertionError("the current Home route viewport is a RecyclerView")
+        val orientationAdapter = orientationViewport.adapter
+            ?: throw AssertionError("the Home row adapter stays mounted before rotation")
+        val orientationRows = readField(orientationAdapter, "rows") as? List<*>
+            ?: throw AssertionError("the Home adapter exposes semantic rows before rotation")
+        val anchorTitle = "$EXTRA_SHELF_PREFIX 5"
+        val anchorPosition = orientationRows.indexOfFirst { row ->
+            row != null && readField(row, "title") == anchorTitle
+        }
+        assertTrue("the provider-backed Home fixture exposes the anchor shelf", anchorPosition >= 0)
+        onMain {
+            (orientationViewport.layoutManager as LinearLayoutManager)
+                .scrollToPositionWithOffset(anchorPosition, 0)
+        }
+        val anchorBeforeRotation = orientationAdapter.getItemId(anchorPosition) to 0
+        await("the provider shelf becomes the first visible Home anchor") {
+            verticalHomeAnchor(orientationViewport).rowId == anchorBeforeRotation.first
+        }
+        val orientationRail = findHomeRail(activityBeforeOrientationChange, anchorTitle)
+            ?: throw AssertionError("the anchored provider shelf exposes its horizontal rail")
+        val focusTarget = onMainValue {
+            val holder = orientationRail.findViewHolderForAdapterPosition(0)
+                ?: throw AssertionError("the first card in the anchored shelf is attached")
+            findView(holder.itemView) { it.isFocusable && it.isClickable }
+                ?: throw AssertionError("the anchored provider card is a focus target")
+        }
+        onMain { assertTrue("the anchored provider card receives focus", focusTarget.requestFocus()) }
+        val focusTagBeforeRotation = focusTarget.tag as? String
+            ?: throw AssertionError("the provider card has a stable focus tag")
+        val anchorBefore = verticalHomeAnchor(orientationViewport)
+        assertEquals("rotation starts with the selected provider shelf as its anchor",
+            anchorBeforeRotation.first, anchorBefore.rowId)
         try {
             onMain { activityBeforeOrientationChange.requestedOrientation = requestedOrientation }
             await("orientation changes without recreating the shell Activity") {
@@ -721,19 +2238,104 @@ class HomeFeedRouteRetentionInstrumentationTest {
                     && activityBeforeOrientationChange.resources.configuration.orientation == expectedOrientation
             }
             await("the shell remounts responsive route content for the new orientation") {
-                findTagged(activityBeforeOrientationChange, "route_page_scroll") !== previousRouteScroll
-                    && findText(activityBeforeOrientationChange, SHELF_TITLE) != null
+                val viewport = findTagged(
+                    activityBeforeOrientationChange, "route_page_scroll") as? RecyclerView
+                    ?: return@await false
+                if (viewport === previousRouteScroll) return@await false
+                val adapter = viewport.adapter ?: return@await false
+                val rows = readField(adapter, "rows") as? List<*>
+                    ?: return@await false
+                rows.any { row -> row != null && readField(row, "title") == SHELF_TITLE }
             }
             assertFalse("orientation changes keep the existing Activity instance alive",
                 activityBeforeOrientationChange.isDestroyed)
             assertSame("orientation changes retain the same Home provider batch", initialBatch,
                 readField(activityBeforeOrientationChange, "homeProviderBatch"))
+            val viewportAfterRotation = findTagged(
+                activityBeforeOrientationChange, "route_page_scroll") as? RecyclerView
+                ?: throw AssertionError("the responsive Home viewport remains a RecyclerView")
+            var anchorRestoreDiagnostics = ""
+            try {
+                await("orientation changes restore the visible provider shelf anchor") {
+                    onMainValue {
+                        val layout = viewportAfterRotation.layoutManager as LinearLayoutManager
+                        val position = layout.findFirstVisibleItemPosition()
+                        val rows = readField(viewportAfterRotation.adapter!!, "rows") as List<*>
+                        val row = rows.getOrNull(position)
+                        val pendingFocus = readField(
+                            activityBeforeOrientationChange, "pendingFocusTag") as? String
+                        val focusRowPositions = rows.mapIndexedNotNull { index, candidate ->
+                            if (candidate != null && pendingFocus != null
+                                && pendingFocus.startsWith(readField(candidate, "focusPrefix") as String)) {
+                                index
+                            } else null
+                        }
+                        anchorRestoreDiagnostics = "visible=$position, " +
+                            "rowKey=${row?.let { readField(it, "key") }}, " +
+                            "savedKey=${readField(activityBeforeOrientationChange, "homeTopRowAnchorKey")}, " +
+                            "pendingRestore=${readField(activityBeforeOrientationChange, "pendingTopLevelScrollRestore")}, " +
+                            "pendingFocus=$pendingFocus focusRows=$focusRowPositions, " +
+                            "rememberedFocus=${readField(readField(activityBeforeOrientationChange, "shellState")!!, "focusByRoute")}, " +
+                            "railRow=${findViewOnUi(activityBeforeOrientationChange.window.decorView) { it.tag == focusTagBeforeRotation }}"
+                        verticalHomeAnchor(viewportAfterRotation) == anchorBefore
+                    }
+                }
+            } catch (failure: AssertionError) {
+                throw AssertionError("${failure.message}; $anchorRestoreDiagnostics", failure)
+            }
+            val anchorAfterRotation = verticalHomeAnchor(viewportAfterRotation)
+            val adapterAfterRotation = viewportAfterRotation.adapter
+                ?: throw AssertionError("the responsive Home viewport retains its adapter")
+            val rowsAfterRotation = readField(adapterAfterRotation, "rows") as? List<*>
+                ?: throw AssertionError("the responsive Home adapter retains semantic rows")
+            val restoredAnchorRow = rowsAfterRotation.firstOrNull { row ->
+                row != null && readField(row, "stableId") == anchorAfterRotation.rowId
+            }
+            val restoredAnchorTitle = restoredAnchorRow?.let { readField(it, "title") }
+            val focusDiagnostics = onMainValue {
+                val state = readField(activityBeforeOrientationChange, "shellState")
+                "focus=${activityBeforeOrientationChange.currentFocus?.tag}, " +
+                    "pending=${readField(activityBeforeOrientationChange, "pendingFocusTag")}, " +
+                    "remembered=${readField(state!!, "focusByRoute")}"
+            }
+            assertEquals("orientation changes restore the stable row and decorated offset; " +
+                    "expectedTitle=$anchorTitle, actualTitle=$restoredAnchorTitle, $focusDiagnostics",
+                anchorBefore, anchorAfterRotation)
+            try {
+                await("orientation changes restore the tagged provider card focus") {
+                    onMainValue {
+                        activityBeforeOrientationChange.currentFocus?.tag == focusTagBeforeRotation
+                    }
+                }
+            } catch (failure: AssertionError) {
+                val focusState = onMainValue {
+                    val target = findViewOnUi(activityBeforeOrientationChange.window.decorView) {
+                        it.tag == focusTagBeforeRotation
+                    }
+                    val state = readField(activityBeforeOrientationChange, "shellState")
+                        ?: return@onMainValue "shellState=<missing>"
+                    val route = readField(state, "route")
+                    val viewport = findTagged(activityBeforeOrientationChange, "route_page_scroll")
+                    "current=${activityBeforeOrientationChange.currentFocus?.tag}, " +
+                        "pending=${readField(activityBeforeOrientationChange, "pendingFocusTag")}, " +
+                        "remembered=${readField(state, "focusByRoute")}, route=$route, " +
+                        "target=$target attached=${target?.isAttachedToWindow}, " +
+                        "focusable=${target?.isFocusable}, enabled=${target?.isEnabled}, " +
+                        "viewport=${viewport?.javaClass?.simpleName}"
+                }
+                throw AssertionError("${failure.message}; $focusState", failure)
+            }
             assertEquals("orientation changes do not repeat Home requests", 3,
                 fixtureApi.homeRequests.size)
         } finally {
             if (!activityBeforeOrientationChange.isDestroyed) {
                 onMain {
                     activityBeforeOrientationChange.requestedOrientation = previousRequestedOrientation
+                }
+                await("the TV shell returns to its starting orientation after the check") {
+                    !activityBeforeOrientationChange.isDestroyed
+                        && (activityBeforeOrientationChange.resources.configuration.orientation
+                            == previousOrientation)
                 }
             }
         }
@@ -744,7 +2346,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
 
         invokeMetadataChanged(profileId)
         await("a real provider metadata change must refresh Home") {
-            fixtureApi.homeRequests.size == 4 && findText(shell!!, SHELF_TITLE) != null
+            fixtureApi.homeRequests.size == 4 && findHomeText(shell!!, SHELF_TITLE) != null
         }
         assertEquals("the metadata refresh starts one replacement request", 4,
             fixtureApi.homeRequests.size)
@@ -819,7 +2421,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
 
     private fun assertHomeFeedStillRetained(initialBatch: Any?) {
         await("Home returns with its provider shelf") {
-            shellState(shell!!) == ShellRoute.HOME && findText(shell!!, SHELF_TITLE) != null
+            shellState(shell!!) == ShellRoute.HOME && findHomeText(shell!!, SHELF_TITLE) != null
         }
         assertSame("route changes retain the same provider batch", initialBatch,
             readField(shell!!, "homeProviderBatch"))
@@ -967,6 +2569,14 @@ class HomeFeedRouteRetentionInstrumentationTest {
         throw NoSuchFieldException(name)
     }
 
+    @Suppress("UNCHECKED_CAST")
+    private fun mutableListField(instance: Any, name: String): MutableList<Any?> =
+        readField(instance, name) as MutableList<Any?>
+
+    @Suppress("UNCHECKED_CAST")
+    private fun mutableMapField(instance: Any, name: String): MutableMap<Any?, Any?> =
+        readField(instance, name) as MutableMap<Any?, Any?>
+
     private fun setField(instance: Any, name: String, value: Any?) {
         var type: Class<*>? = instance.javaClass
         while (type != null) {
@@ -980,18 +2590,74 @@ class HomeFeedRouteRetentionInstrumentationTest {
         throw NoSuchFieldException(name)
     }
 
-    private fun findTagged(activity: OrbitShellActivity, tag: String): View? =
+    private fun findTagged(activity: OrbitShellActivity, tag: String): View? = onUiValue {
         findView(activity.window.decorView) { it.tag == tag }
+    }
 
-    private fun findText(activity: OrbitShellActivity, text: String): TextView? =
-        findView(activity.window.decorView) { it is TextView && it.text?.toString() == text } as? TextView
+    private fun homeRailFocusDiagnostics(
+        activity: OrbitShellActivity,
+        rail: RecyclerView,
+        target: View,
+    ): String = onUiValue {
+        val item = rail.findContainingItemView(target)
+        val focused = activity.currentFocus
+        "rail(attached=${rail.isAttachedToWindow}, shown=${rail.isShown}, " +
+            "windowFocus=${rail.hasWindowFocus()}, size=${rail.width}x${rail.height}), " +
+            "target(attached=${target.isAttachedToWindow}, shown=${target.isShown}, " +
+            "focusable=${target.isFocusable}, enabled=${target.isEnabled}, " +
+            "size=${target.width}x${target.height}, itemPosition=" +
+            "${if (item == null) RecyclerView.NO_POSITION else rail.getChildAdapterPosition(item)}), " +
+            "currentFocusTag=${focused?.tag}"
+    }
 
-    private fun findView(root: View, predicate: (View) -> Boolean): View? {
+    private fun awaitHomeRailFocusReady(
+        activity: OrbitShellActivity,
+        rail: RecyclerView,
+        target: View,
+        expectedAdapterPosition: Int,
+        message: String,
+    ) {
+        try {
+            await(message) {
+                onMainValue {
+                    val item = rail.findContainingItemView(target) ?: return@onMainValue false
+                    rail.isAttachedToWindow && rail.isShown && rail.hasWindowFocus()
+                        && target.isAttachedToWindow && target.isShown
+                        && target.isFocusable && target.isEnabled
+                        && target.width > 0 && target.height > 0
+                        && rail.getChildAdapterPosition(item) == expectedAdapterPosition
+                }
+            }
+        } catch (failure: AssertionError) {
+            throw AssertionError("$message: ${homeRailFocusDiagnostics(activity, rail, target)}", failure)
+        }
+    }
+
+    private fun findText(activity: OrbitShellActivity, text: String): TextView? = onUiValue {
+        findView(activity.window.decorView) {
+            it is TextView && it.text?.toString() == text
+        } as? TextView
+    }
+
+    private fun fixtureArtworkColor(image: ImageView): Int? = onMainValue {
+        val bitmap = (image.drawable as? BitmapDrawable)?.bitmap ?: return@onMainValue null
+        if (bitmap.width <= 0 || bitmap.height <= 0) return@onMainValue null
+        bitmap.getPixel(bitmap.width / 2, bitmap.height / 2)
+    }
+
+    private fun fixtureArtworkFixtureRequestCount(path: String): Int =
+        heroArtworkFixture?.requestCount(path) ?: 0
+
+    private fun findView(root: View, predicate: (View) -> Boolean): View? = onUiValue {
+        findViewOnUi(root, predicate)
+    }
+
+    private fun findViewOnUi(root: View, predicate: (View) -> Boolean): View? {
         if (predicate(root)) return root
         if (root is ViewGroup) for (index in 0 until root.childCount) {
             // RecyclerView can detach a child after childCount is read while the UI updates.
             val child = root.getChildAt(index)
-            if (child != null) findView(child, predicate)?.let { return it }
+            if (child != null) findViewOnUi(child, predicate)?.let { return it }
         }
         return null
     }
@@ -1005,9 +2671,27 @@ class HomeFeedRouteRetentionInstrumentationTest {
         assertTrue(message, predicate())
     }
 
+    private fun awaitNextAnimationFrame(view: View) {
+        val frameLatch = CountDownLatch(1)
+        onMain {
+            view.postOnAnimation {
+                view.postOnAnimation { frameLatch.countDown() }
+            }
+        }
+        assertTrue("the attached Home view advances through two animation frames",
+            frameLatch.await(3, TimeUnit.SECONDS))
+    }
+
     private fun onMain(action: () -> Unit) {
         instrumentation.runOnMainSync(action)
     }
+
+    private fun <T> onUiValue(action: () -> T): T =
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            action()
+        } else {
+            onMainValue(action)
+        }
 
     private fun <T> onMainValue(action: () -> T): T {
         var result: T? = null
@@ -1016,8 +2700,49 @@ class HomeFeedRouteRetentionInstrumentationTest {
         return result as T
     }
 
-    private fun findHomeRail(activity: OrbitShellActivity, sectionTitle: String): RecyclerView? {
-        val heading = findText(activity, sectionTitle) ?: return null
+    private fun scrollHomeShelfIntoView(activity: OrbitShellActivity, sectionTitle: String) {
+        if (findText(activity, sectionTitle) != null) return
+        val action: () -> Unit = action@{
+            val viewport = findTagged(activity, "route_page_scroll") as? RecyclerView ?: return@action
+            val adapter = viewport.adapter ?: return@action
+            val rows = readField(adapter, "rows") as? List<*> ?: return@action
+            val position = rows.indexOfFirst { row ->
+                row != null && readField(row, "title") == sectionTitle
+            }
+            if (position >= 0) viewport.scrollToPosition(position)
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            action()
+        } else {
+            onMain(action)
+            await("the Home shelf row attaches after programmatic positioning") {
+                onMainValue { findText(activity, sectionTitle) != null }
+            }
+        }
+    }
+
+    private fun findHomeText(activity: OrbitShellActivity, sectionTitle: String): TextView? {
+        findText(activity, sectionTitle)?.let { return it }
+        scrollHomeShelfIntoView(activity, sectionTitle)
+        return findText(activity, sectionTitle)
+    }
+
+    private data class VerticalHomeAnchor(val rowId: Long, val decoratedTopOffset: Int)
+
+    private fun verticalHomeAnchor(viewport: RecyclerView): VerticalHomeAnchor = onUiValue {
+        val layout = viewport.layoutManager as? LinearLayoutManager
+            ?: throw AssertionError("the Home viewport keeps a linear layout manager")
+        val position = layout.findFirstVisibleItemPosition()
+        val child = layout.findViewByPosition(position)
+            ?: throw AssertionError("the top Home row remains attached")
+        VerticalHomeAnchor(viewport.adapter!!.getItemId(position),
+            layout.getDecoratedTop(child) - viewport.paddingTop)
+    }
+
+    private fun findHomeRailAttached(activity: OrbitShellActivity, sectionTitle: String): RecyclerView? {
+        val heading = findView(activity.window.decorView) {
+            it is TextView && it.text?.toString() == sectionTitle
+        } as? TextView ?: return null
         var parent = heading.parent
         while (parent is View) {
             val rail = findView(parent) {
@@ -1030,8 +2755,16 @@ class HomeFeedRouteRetentionInstrumentationTest {
         return null
     }
 
-    private fun findHomeViewAllButton(activity: OrbitShellActivity, sectionTitle: String): View? {
-        val heading = findText(activity, sectionTitle) ?: return null
+    private fun findHomeRail(activity: OrbitShellActivity, sectionTitle: String): RecyclerView? {
+        onUiValue { findHomeRailAttached(activity, sectionTitle) }?.let { return it }
+        scrollHomeShelfIntoView(activity, sectionTitle)
+        return onUiValue { findHomeRailAttached(activity, sectionTitle) }
+    }
+
+    private fun findHomeViewAllAttached(activity: OrbitShellActivity, sectionTitle: String): View? {
+        val heading = findView(activity.window.decorView) {
+            it is TextView && it.text?.toString() == sectionTitle
+        } as? TextView ?: return null
         var parent = heading.parent
         while (parent is View) {
             val action = findView(parent) {
@@ -1041,6 +2774,12 @@ class HomeFeedRouteRetentionInstrumentationTest {
             parent = parent.parent
         }
         return null
+    }
+
+    private fun findHomeViewAllButton(activity: OrbitShellActivity, sectionTitle: String): View? {
+        onUiValue { findHomeViewAllAttached(activity, sectionTitle) }?.let { return it }
+        scrollHomeShelfIntoView(activity, sectionTitle)
+        return onUiValue { findHomeViewAllAttached(activity, sectionTitle) }
     }
 
     private data class RailViewportAnchor(
@@ -1161,6 +2900,9 @@ class HomeFeedRouteRetentionInstrumentationTest {
         val selectedHeroDetailsCompletedAtMs = AtomicLong(0L)
         @Volatile var heroBackgroundUrl = HERO_BACKGROUND_URL
         @Volatile var heroLogoUrl = ""
+        @Volatile var railPosterUrls: List<String> = emptyList()
+        @Volatile var additionalHomeShelfCount: Int = 0
+        @Volatile var lastReturnedHomeSectionCount: Int = 0
         @Volatile var firstHomePageHasNext = false
         @Volatile var failFirstSecondHomePage = true
         @Volatile var pauseFirstHomePage = false
@@ -1220,14 +2962,21 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 val index = itemStart + offset
                 MovieSearchResponse(
                     "$TITLE $index", "$FIXTURE_TITLE_URL/$index", PROVIDER_NAME, TvType.Movie,
-                    null, 2026, null, null, emptyMap(), null,
+                    railPosterUrls.getOrNull(index), 2026, null, null, emptyMap(), null,
                 )
             }
-            return HomePageResponse(listOf(
-                HomePageList(SHELF_TITLE, listOf(shortItem), true),
-                HomePageList(LONG_SHELF_TITLE, items, true),
-            ),
-                page == 1 && firstHomePageHasNext)
+            val sections = ArrayList<HomePageList>()
+            sections.add(HomePageList(SHELF_TITLE, listOf(shortItem), true))
+            sections.add(HomePageList(LONG_SHELF_TITLE, items, true))
+            for (index in 0 until additionalHomeShelfCount) {
+                val extra = MovieSearchResponse(
+                    "$TITLE Extra $index", "$FIXTURE_TITLE_URL/extra-$index",
+                    PROVIDER_NAME, TvType.Movie, null, null, null, null, emptyMap(), null,
+                )
+                sections.add(HomePageList("$EXTRA_SHELF_PREFIX $index", listOf(extra), true))
+            }
+            lastReturnedHomeSectionCount = sections.size
+            return HomePageResponse(sections, page == 1 && firstHomePageHasNext)
         }
 
         override suspend fun load(url: String): LoadResponse? {
@@ -1251,10 +3000,22 @@ class HomeFeedRouteRetentionInstrumentationTest {
 
     /** Small test-only image server; no external image service or network timing is involved. */
     private class HeroArtworkFixtureServer : Closeable {
-        private val images = mapOf(
-            "/hero-background.png" to solidPng(80, 45, Color.BLUE),
-            "/hero-logo.png" to solidPng(80, 20, Color.WHITE),
-        )
+        private val images = LinkedHashMap<String, ByteArray>().apply {
+            put("/hero-background.png", solidPng(80, 45, Color.BLUE))
+            put("/hero-logo.png", solidPng(80, 20, Color.WHITE))
+            for (index in 0 until HOME_ITEM_COUNT) {
+                val color = when (index) {
+                    0 -> Color.RED
+                    1 -> Color.GREEN
+                    else -> Color.rgb(
+                        24 + (index * 29) % 208,
+                        24 + (index * 47) % 208,
+                        24 + (index * 71) % 208,
+                    )
+                }
+            put("/rail-poster-$index.png", solidPng(496, 972, color))
+            }
+        }
         private val socket = ServerSocket(0, 4,
             InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
         private val requests = CopyOnWriteArrayList<String>()
@@ -1274,6 +3035,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
         }
 
         fun hasServed(path: String): Boolean = requests.contains(path)
+
+        fun requestCount(path: String): Int = requests.count { it == path }
 
         override fun close() {
             closed = true
@@ -1347,6 +3110,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
         private const val MAIN_PAGE_NAME = "Home Retention"
         private const val SHELF_TITLE = "Retained Route Shelf"
         private const val LONG_SHELF_TITLE = "Retained Long Route Shelf"
+        private const val EXTRA_SHELF_PREFIX = "Virtualized Fixture Shelf"
+        private const val EXTRA_HOME_SHELF_COUNT = 18
         private const val TITLE = "Retained Provider Title"
         private const val HERO_BACKGROUND_URL = "https://images.fixture.invalid/hero-background.jpg"
         private const val CONTROLLED_HERO_DETAILS_DELAY_MS = 750L

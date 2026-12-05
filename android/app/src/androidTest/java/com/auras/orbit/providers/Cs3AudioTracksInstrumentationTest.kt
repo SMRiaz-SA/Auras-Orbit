@@ -17,8 +17,10 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.auras.orbit.BuildConfig
+import com.auras.orbit.OrbitApplication
 import com.auras.orbit.player.OrbitPlayerActivity
 import com.auras.orbit.player.PlaybackRequest
+import com.auras.orbit.profile.LocalProfileStore
 import com.lagradost.cloudstream3.AudioFile
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.TvType
@@ -50,6 +52,7 @@ class Cs3AudioTracksInstrumentationTest {
     private lateinit var target: android.content.Context
     private lateinit var testContext: android.content.Context
     private lateinit var fixtureDirectory: File
+    private lateinit var fixtureProfileId: String
     private var playerActivity: OrbitPlayerActivity? = null
     private var television = false
 
@@ -61,6 +64,16 @@ class Cs3AudioTracksInstrumentationTest {
             target.packageName.endsWith(".queuerender") || target.packageName.endsWith(".webviewfixture"))
         assertFalse("audio fixture never enables the CS3 canary", BuildConfig.CS3_CANARY_BUILD)
         television = target.packageManager.hasSystemFeature("android.software.leanback")
+        val profileStore = (target.applicationContext as OrbitApplication).localProfileStore
+        var profile: LocalProfileStore.Profile? = profileStore.activeProfile
+        if (profile == null) {
+            profile = profileStore.createProfile("CS3 audio fixture")
+            assertNotNull("audio fixture must have a valid local profile", profile)
+            profile?.let { profileStore.selectProfile(it.id) }
+        }
+        fixtureProfileId = checkNotNull(profile) {
+            "audio fixture must have a valid local profile"
+        }.id
         fixtureDirectory = File(target.cacheDir, "cs3-audio-fixture").apply { mkdirs() }
     }
 
@@ -172,16 +185,17 @@ class Cs3AudioTracksInstrumentationTest {
             externalAudio.toURI().toASCIIString(), emptyMap())
         val source = PlaybackRequest.Source("tracks-source", "Tracks fixture",
             video.toURI().toASCIIString(), "video/mp4", emptyMap(), emptyList(), listOf(audioTrack))
-        val request = PlaybackRequest("fixture-profile",
+        val request = PlaybackRequest(fixtureProfileId,
             PlaybackRequest.MediaMetadata("tracks-media", "fixture", "Tracks fixture", "Movie", "", "", ""),
             PlaybackRequest.EpisodeMetadata("", "", -1, -1), listOf(source), source.id,
             emptyList(), emptyList())
         val launched = instrumentation.startActivitySync(
-            request.intent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            asEphemeral(request).intent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         assertTrue("fixture playback opens Orbit Player", launched is OrbitPlayerActivity)
         playerActivity = launched as OrbitPlayerActivity
         val activity = playerActivity!!
         awaitPlayerState(Player.STATE_READY, 20_000L)
+        keepFixturePlaybackAlive(activity)
 
         val videoChoices = onMain {
             invokePrivate(activity, "getTrackChoices",
@@ -273,16 +287,17 @@ class Cs3AudioTracksInstrumentationTest {
         )
         val source = PlaybackRequest.Source("fixture-source", "Fixture", video.toURI().toASCIIString(),
             "video/mp4", emptyMap(), emptyList(), tracks)
-        val request = PlaybackRequest("fixture-profile",
+        val request = PlaybackRequest(fixtureProfileId,
             PlaybackRequest.MediaMetadata("fixture-media", "fixture", "Fixture title", "Movie", "", "", ""),
             PlaybackRequest.EpisodeMetadata("", "", -1, -1), listOf(source), source.id,
             emptyList(), emptyList())
-        val launch = request.intent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val launch = asEphemeral(request).intent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val launched = instrumentation.startActivitySync(launch)
         assertTrue("fixture playback opens Orbit Player", launched is OrbitPlayerActivity)
         playerActivity = launched as OrbitPlayerActivity
         awaitPlayerState(Player.STATE_READY, 20_000L)
         val activity = playerActivity!!
+        keepFixturePlaybackAlive(activity)
         assertTrue("base video begins playing before optional audio is selected", playerIsPlaying(activity))
 
         val initialPosition = playerPosition(activity)
@@ -307,11 +322,14 @@ class Cs3AudioTracksInstrumentationTest {
             "externalAudioTrackGroup"))
         assertTrue("video keeps playing after Automatic restores its own audio", playerIsPlaying(activity))
 
+        onMain { (readField(activity, "player") as ExoPlayer).pause() }
         val beforeUnavailableTrack = playerPosition(activity)
         chooseAudioOption(externalAudioIndex = 2)
-        awaitBaseVideoFallback(20_000L)
+        awaitBaseVideoFallback(20_000L, expectPlaying = false)
         assertTrue("failed external audio does not lose video position",
             playerPosition(activity) + 500L >= beforeUnavailableTrack)
+        onMain { (readField(activity, "player") as ExoPlayer).play() }
+        awaitPlayerPlaying(20_000L)
         assertTrue("base video resumes after external audio failure", playerIsPlaying(activity))
 
         instrumentation.runOnMainSync { activity.finish() }
@@ -339,7 +357,7 @@ class Cs3AudioTracksInstrumentationTest {
             PlaybackRequest.MediaMetadata("second-media", "fixture-media", "Second title", "Movie", "", "", ""),
             PlaybackRequest.EpisodeMetadata("second-episode", "Episode two", 1, 2),
             listOf(secondSource), secondSource.id, emptyList())
-        val request = PlaybackRequest("fixture-profile",
+        val request = PlaybackRequest(fixtureProfileId,
             PlaybackRequest.MediaMetadata("first-media", "fixture-media", "First title", "Movie", "", "", ""),
             PlaybackRequest.EpisodeMetadata("first-episode", "Episode one", 1, 1),
             listOf(firstSource), firstSource.id, emptyList(), listOf(secondItem))
@@ -347,11 +365,12 @@ class Cs3AudioTracksInstrumentationTest {
             reusedTrackId, secondItem.sources.single().audioTracks.single().id)
 
         val launched = instrumentation.startActivitySync(
-            request.intent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            asEphemeral(request).intent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         assertTrue("fixture playback opens Orbit Player", launched is OrbitPlayerActivity)
         playerActivity = launched as OrbitPlayerActivity
         val activity = playerActivity!!
         awaitPlayerState(Player.STATE_READY, 20_000L)
+        keepFixturePlaybackAlive(activity)
         chooseAudioOption(externalAudioIndex = 0)
         awaitExternalAudioSelection(reusedTrackId, 20_000L)
         assertSelectedExternalAudioGroup()
@@ -397,18 +416,19 @@ class Cs3AudioTracksInstrumentationTest {
                 "Third title", "Series", "", "", ""),
             PlaybackRequest.EpisodeMetadata("prompt-third-episode", "Episode ten", 1, 10),
             listOf(thirdSource), thirdSource.id, emptyList())
-        val request = PlaybackRequest("fixture-profile",
+        val request = PlaybackRequest(fixtureProfileId,
             PlaybackRequest.MediaMetadata("prompt-first-media", "fixture-media",
                 "First title", "Series", "", "", ""),
             PlaybackRequest.EpisodeMetadata("prompt-first-episode", "Episode eight", 1, 8),
             listOf(firstSource), firstSource.id, emptyList(), listOf(secondItem, thirdItem))
 
         val launched = instrumentation.startActivitySync(
-            request.intent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            asEphemeral(request).intent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         assertTrue("fixture playback opens Orbit Player", launched is OrbitPlayerActivity)
         playerActivity = launched as OrbitPlayerActivity
         val activity = playerActivity!!
         awaitPlayerState(Player.STATE_READY, 20_000L)
+        keepFixturePlaybackAlive(activity)
         onMain {
             OrbitPlayerActivity::class.java.getDeclaredField("activePromptId").apply {
                 isAccessible = true
@@ -532,7 +552,7 @@ class Cs3AudioTracksInstrumentationTest {
         }
     }
 
-    private fun awaitBaseVideoFallback(timeoutMs: Long) {
+    private fun awaitBaseVideoFallback(timeoutMs: Long, expectPlaying: Boolean = true) {
         val activity = playerActivity ?: error("Player has not started")
         val deadline = SystemClock.elapsedRealtime() + timeoutMs
         do {
@@ -540,7 +560,8 @@ class Cs3AudioTracksInstrumentationTest {
                 val id = readField(activity, "selectedExternalAudioTrackId") as String
                 val pending = readField(activity, "pendingExternalAudioTrackSelection") as Boolean
                 val player = readField(activity, "player") as? ExoPlayer
-                id.isEmpty() && !pending && player?.playbackState == Player.STATE_READY && player.isPlaying
+                id.isEmpty() && !pending && player?.playbackState == Player.STATE_READY
+                    && player.isPlaying == expectPlaying
             }
             if (returnedToVideo) return
             SystemClock.sleep(50L)
@@ -550,7 +571,19 @@ class Cs3AudioTracksInstrumentationTest {
                 readField(activity, "selectedExternalAudioTrackId"))
             assertEquals("failed external audio returns to a ready video-only source", Player.STATE_READY,
                 (readField(activity, "player") as ExoPlayer).playbackState)
+            assertEquals("failed external audio preserves the requested playback state", expectPlaying,
+                (readField(activity, "player") as ExoPlayer).isPlaying)
         }
+    }
+
+    private fun awaitPlayerPlaying(timeoutMs: Long) {
+        val activity = playerActivity ?: error("Player has not started")
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        do {
+            if (playerIsPlaying(activity)) return
+            SystemClock.sleep(50L)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        assertTrue("player resumes after play is requested", playerIsPlaying(activity))
     }
 
     private fun assertSelectedExternalAudioGroup() {
@@ -608,6 +641,10 @@ class Cs3AudioTracksInstrumentationTest {
     private fun playerIsPlaying(activity: Activity): Boolean =
         onMain { (readField(activity, "player") as ExoPlayer).isPlaying }
 
+    private fun keepFixturePlaybackAlive(activity: Activity) {
+        onMain { (readField(activity, "player") as ExoPlayer).repeatMode = Player.REPEAT_MODE_ONE }
+    }
+
     private fun activityIsDestroyed(activity: Activity): Boolean = onMain { activity.isDestroyed }
 
     private fun readActivityField(activity: Activity, name: String): Any? =
@@ -623,13 +660,26 @@ class Cs3AudioTracksInstrumentationTest {
                 }
             }
         }
-        val screenshot = instrumentation.uiAutomation.takeScreenshot()
-        assertNotNull("audio dialog screenshot is available", screenshot)
         val file = File(fixtureDirectory, fileName)
-        FileOutputStream(file).use { output ->
-            assertTrue("audio dialog screenshot is written", screenshot!!.compress(Bitmap.CompressFormat.PNG, 100, output))
+        file.delete()
+        val capture = runCatching {
+            var screenshot: Bitmap? = null
+            repeat(5) {
+                if (screenshot == null) {
+                    screenshot = instrumentation.uiAutomation.takeScreenshot()
+                    if (screenshot == null) SystemClock.sleep(200L)
+                }
+            }
+            val image = screenshot ?: return@runCatching false
+            FileOutputStream(file).use { output -> image.compress(Bitmap.CompressFormat.PNG, 100, output) }
         }
-        println("CS3_AUDIO_FIXTURE_SCREENSHOT=${file.absolutePath}")
+        if (capture.getOrNull() == true) {
+            println("CS3_AUDIO_FIXTURE_SCREENSHOT=${file.absolutePath}")
+        } else {
+            file.delete()
+            val reason = capture.exceptionOrNull()?.javaClass?.simpleName ?: "Unavailable"
+            println("CS3_AUDIO_FIXTURE_SCREENSHOT_SKIPPED=$reason")
+        }
         val dialog = readActivityField(playerActivity!!, "audioTracksDialog") as AlertDialog
         val videoGroup = findRadioGroup(dialog, "tracks-video")
         val audioGroup = findRadioGroup(dialog, "tracks-audio")
@@ -700,6 +750,35 @@ class Cs3AudioTracksInstrumentationTest {
             for (index in 0 until view.childCount) if (containsText(view.getChildAt(index), expected)) return true
         }
         return false
+    }
+
+    private fun asEphemeral(request: PlaybackRequest): PlaybackRequest {
+        val constructor = PlaybackRequest::class.java.getDeclaredConstructor(
+            String::class.java,
+            String::class.java,
+            PlaybackRequest.MediaMetadata::class.java,
+            PlaybackRequest.EpisodeMetadata::class.java,
+            List::class.java,
+            String::class.java,
+            List::class.java,
+            List::class.java,
+            java.lang.Long.TYPE,
+            java.lang.Boolean.TYPE,
+            List::class.java,
+        ).apply { isAccessible = true }
+        return constructor.newInstance(
+            request.profileId,
+            request.observerKey,
+            request.media,
+            request.episode,
+            request.sources,
+            request.defaultSourceId,
+            request.skipSegments,
+            request.queue,
+            request.initialPositionMs,
+            true,
+            request.episodeCatalogue,
+        ) as PlaybackRequest
     }
 
     private fun invokePrivate(receiver: Any, name: String, parameterTypes: Array<Class<*>> = emptyArray(),

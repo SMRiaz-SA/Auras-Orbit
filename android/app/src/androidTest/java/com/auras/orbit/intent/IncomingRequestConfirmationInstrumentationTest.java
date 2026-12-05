@@ -12,11 +12,13 @@ import android.content.IntentFilter;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
 import android.view.accessibility.AccessibilityNodeInfo;
 
+import androidx.recyclerview.widget.RecyclerView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry;
@@ -47,6 +49,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 
 /** Verifies incoming requests stay provisional until a user confirms their suggested action. */
 @RunWith(AndroidJUnit4.class)
@@ -121,7 +124,7 @@ public final class IncomingRequestConfirmationInstrumentationTest {
 
         String hiddenPath = "repo-private-path-2417";
         String hiddenToken = "repo-private-token-8fd1";
-        Intent request = viewRequest("cloudstreamrepo://repo.invalid/" + hiddenPath
+        Intent request = viewRequest("cloudstreamrepo://http://repo.invalid/" + hiddenPath
                 + "?api_key=" + hiddenToken);
         sendRequest(request, "incoming_repository_0");
 
@@ -136,12 +139,44 @@ public final class IncomingRequestConfirmationInstrumentationTest {
                 shellRoute(shell));
         assertSame("opening Review must leave the operation snapshot unchanged",
                 before, controller.getSnapshot());
+        assertTrue("the incoming HTTP repository confirmation must disclose transport risk",
+                activeWindowText().contains("unencrypted HTTP")
+                        && activeWindowText().contains("changed in transit"));
         assertDialogHides(hiddenPath, hiddenToken);
         cancelAndAssertRequestRemains("Add this repository?", "incoming_repository_0");
         assertSame("Cancel must leave the operation snapshot unchanged",
                 before, controller.getSnapshot());
         assertEquals("no media PlayerActivity may launch during repository review", 0,
                 playerMonitor.getHits());
+    }
+
+    @Test
+    public void televisionHomeIncomingRequestScrollsToAndFocusesItsAction() {
+        assumeTrue("incoming request Home focus requires an Android TV device",
+                target.getPackageManager().hasSystemFeature("android.software.leanback"));
+
+        String actionTag = "incoming_search_query_0";
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+        sendRequest(viewRequest("cloudstreamsearch://" + Uri.encode("tv-focus-request")), actionTag);
+        awaitUi("the incoming Home action is attached and visible", () -> {
+            View action = findTag(shell, actionTag);
+            return action != null && action.isAttachedToWindow() && action.isShown();
+        });
+
+        View action = findTag(shell, actionTag);
+        assertNotNull("the incoming action remains attached for remote use", action);
+        assertTrue("the incoming action is visible", action.isShown());
+        assertSame("remote focus lands on the incoming action; touchMode="
+                        + shell.getWindow().getDecorView().isInTouchMode(),
+                action, shell.getCurrentFocus());
+        View routeViewport = findTag(shell, "route_page_scroll");
+        assertTrue("TV Home keeps its virtualized row viewport", routeViewport instanceof RecyclerView);
+        View incomingRow = ((RecyclerView) routeViewport).findContainingItemView(action);
+        assertNotNull("the actionable incoming row is attached to the Home viewport", incomingRow);
+        assertTrue("the incoming row remains attached after scrolling into view",
+                incomingRow.isAttachedToWindow());
+        assertEquals("the request remains on Home while its action receives focus",
+                ShellRoute.HOME, shellRoute(shell));
     }
 
     @Test
