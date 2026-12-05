@@ -32,13 +32,13 @@ public final class LocalLibraryStoreResumeArtworkCompareAndSetInstrumentationTes
         try {
             library.saveTitle(profileId, title(stableId));
             assertTrue(library.recordPlaybackProgress(profileId, title(stableId),
-                    600_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    600_000L, DURATION_MS, "episode-s01e04", "Fixture Episode 04",
                     1, 4, ""));
             LocalLibraryStore.SavedTitle earlier = library.getPlaybackProgress(profileId, stableId);
             assertNotNull("the earlier episode progress exists", earlier);
 
             assertTrue(library.recordPlaybackProgress(profileId, title(stableId),
-                    120_000L, DURATION_MS, "episode-s01e05", "Spock Amok",
+                    120_000L, DURATION_MS, "episode-s01e05", "Fixture Episode 05",
                     1, 5, ""));
 
             assertFalse("a late result for S01E04 is rejected after progress moved to S01E05",
@@ -76,10 +76,10 @@ public final class LocalLibraryStoreResumeArtworkCompareAndSetInstrumentationTes
             library.saveTitle(profileId, title(stableId));
             library.saveTitle(otherProfileId, title(stableId));
             assertTrue(library.recordPlaybackProgress(profileId, title(stableId),
-                    600_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    600_000L, DURATION_MS, "episode-s01e04", "Fixture Episode 04",
                     1, 4, ""));
             assertTrue(library.recordPlaybackProgress(otherProfileId, title(stableId),
-                    600_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    600_000L, DURATION_MS, "episode-s01e04", "Fixture Episode 04",
                     1, 4, ""));
             LocalLibraryStore.SavedTitle expected =
                     library.getPlaybackProgress(profileId, stableId);
@@ -125,7 +125,7 @@ public final class LocalLibraryStoreResumeArtworkCompareAndSetInstrumentationTes
         try {
             library.saveTitle(profileId, title(stableId));
             assertTrue(library.recordPlaybackProgress(profileId, title(stableId),
-                    600_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    600_000L, DURATION_MS, "episode-s01e04", "Fixture Episode 04",
                     1, 4, ""));
             LocalLibraryStore.SavedTitle earlier = library.getPlaybackProgress(profileId, stableId);
             assertNotNull("the provider's episode progress exists", earlier);
@@ -166,11 +166,11 @@ public final class LocalLibraryStoreResumeArtworkCompareAndSetInstrumentationTes
             LocalLibraryStore.SavedTitle replacementTitle = title(stableId, "provider-b");
             library.saveTitle(profileId, originalTitle);
             assertTrue(library.recordPlaybackProgress(profileId, originalTitle,
-                    600_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    600_000L, DURATION_MS, "episode-s01e04", "Fixture Episode 04",
                     1, 4, providerAArtwork));
 
             assertTrue(library.recordPlaybackProgress(profileId, replacementTitle,
-                    120_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    120_000L, DURATION_MS, "episode-s01e04", "Fixture Episode 04",
                     1, 4, providerBArtwork));
 
             LocalLibraryStore.SavedTitle current = library.getPlaybackProgress(profileId, stableId);
@@ -207,10 +207,10 @@ public final class LocalLibraryStoreResumeArtworkCompareAndSetInstrumentationTes
             LocalLibraryStore.SavedTitle replacementTitle = title(stableId, "provider-b");
             library.saveTitle(profileId, originalTitle);
             assertTrue(library.recordPlaybackProgress(profileId, originalTitle,
-                    600_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    600_000L, DURATION_MS, "episode-s01e04", "Fixture Episode 04",
                     1, 4, ""));
             assertTrue(library.recordPlaybackProgress(profileId, replacementTitle,
-                    120_000L, DURATION_MS, "episode-s01e04", "Memento Mori",
+                    120_000L, DURATION_MS, "episode-s01e04", "Fixture Episode 04",
                     1, 4, ""));
             LocalLibraryStore.SavedTitle current = library.getPlaybackProgress(profileId, stableId);
             assertNotNull("replacement-provider progress exists", current);
@@ -239,8 +239,8 @@ public final class LocalLibraryStoreResumeArtworkCompareAndSetInstrumentationTes
 
     private static LocalLibraryStore.SavedTitle title(String stableId, String sourceId) {
         return new LocalLibraryStore.SavedTitle(stableId, sourceId,
-                "Star Trek: Strange New Worlds", "SERIES",
-                "https://provider.invalid/title/strange-new-worlds", "", "2022", "");
+                "Fixture Series", "SERIES",
+                "https://provider.invalid/title/fixture-series", "", "2022", "");
     }
 
     private static String artworkReference(char value) {

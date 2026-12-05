@@ -25,12 +25,12 @@ public final class LocalLibraryStorePartialMetadataInstrumentationTest {
         String poster = "orbit-library-artwork:" + repeat('a', 64) + ":" + repeat('b', 64);
         try {
             library.saveTitle(profileId, new LocalLibraryStore.SavedTitle(stableId,
-                    "fixture-provider", "Star Trek: Strange New Worlds", "SERIES",
-                    "https://provider.invalid/title/strange-new-worlds", poster,
+                    "fixture-provider", "Fixture Series", "SERIES",
+                    "https://provider.invalid/title/fixture-series", poster,
                     "2022", "A complete saved description."));
 
             library.saveTitle(profileId, new LocalLibraryStore.SavedTitle(stableId,
-                    "", "Star Trek: Strange New Worlds", "UNKNOWN",
+                    "", "Fixture Series", "UNKNOWN",
                     "", "", "", ""));
 
             LocalLibraryStore.SavedTitle saved = library.getSavedTitle(profileId, stableId);
@@ -43,13 +43,13 @@ public final class LocalLibraryStorePartialMetadataInstrumentationTest {
                     saved.sourceId);
             assertEquals("the known media type remains available", "SERIES", saved.mediaType);
             assertEquals("the provider locator remains available",
-                    "https://provider.invalid/title/strange-new-worlds", saved.detailUrl);
+                    "https://provider.invalid/title/fixture-series", saved.detailUrl);
 
             String replacementPoster = "orbit-library-artwork:" + repeat('c', 64)
                     + ":" + repeat('d', 64);
             library.saveTitle(profileId, new LocalLibraryStore.SavedTitle(stableId,
-                    "fixture-provider-refreshed", "Star Trek: Strange New Worlds", "SERIES",
-                    "https://provider.invalid/title/strange-worlds-refreshed", replacementPoster,
+                    "fixture-provider-refreshed", "Fixture Series", "SERIES",
+                    "https://provider.invalid/title/fixture-series-refreshed", replacementPoster,
                     "2023", "A refreshed description."));
 
             LocalLibraryStore.SavedTitle refreshed = library.getSavedTitle(profileId, stableId);
@@ -62,7 +62,7 @@ public final class LocalLibraryStorePartialMetadataInstrumentationTest {
             assertEquals("a non-empty provider identity can be refreshed",
                     "fixture-provider-refreshed", refreshed.sourceId);
             assertEquals("a non-empty provider locator can be refreshed",
-                    "https://provider.invalid/title/strange-worlds-refreshed", refreshed.detailUrl);
+                    "https://provider.invalid/title/fixture-series-refreshed", refreshed.detailUrl);
         } finally {
             library.removeSavedTitle(profileId, stableId);
             library.close();

@@ -137,3 +137,18 @@ vega-bridge/t e m p _ c o m p o s e _ n a v 2 . t x t
 *_EXECUTION.md
 *_DIRECTION.md
 *_INTEGRATIONS.md
+
+# Personal local notes and internal publication reports/evidence
+/DESKTOP_POSTER_SQUARE_CORNERS_LOCAL_NOTE_2026-12-01.md
+/LOCAL_PUBLICATION_NOTES.md
+/PROJECT_STATUS_REPORT_*.md
+/artifacts/
+/android/artifacts/
+/AGENTS.md
+/ANDROID_FEATURE_GAP_REGISTER.md
+/RESEARCH_CHECKLIST.md
+/android/ARTWORK_IMPLEMENTATION.md
+/android/app/src/main/java/com/lagradost/cloudstream3/CS3FacadeScope.md
+/ci_jobs.json
+/release_jobs.json
+/skills-lock.json

@@ -1,9 +1,9 @@
 [CmdletBinding()]
 param(
-    [string]$WorkspaceRoot = 'D:\Codex\Auras Cloud\WORKTREE_REV005_FROM_REV004_2026-11-10_A\AurasOrbit_Source',
-    [string]$EvidenceRoot = 'D:\Codex\Auras Cloud\REV005_EVIDENCE_2026-11-10',
-    [string]$AndroidSdk = 'C:\Users\Admin\AppData\Local\Android\Sdk',
-    [string]$Serial = 'emulator-5554',
+    [string]$WorkspaceRoot = '',
+    [string]$EvidenceRoot = '',
+    [string]$AndroidSdk = '',
+    [string]$Serial = '',
     [string]$GradleUserHome = '',
     [string]$TargetPackage = 'com.auras.orbit.queuerender',
     [string]$TestPackage = 'com.auras.orbit.test',
@@ -12,8 +12,33 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..\..'))
+if ([string]::IsNullOrWhiteSpace($WorkspaceRoot)) {
+    $WorkspaceRoot = $RepoRoot
+} else {
+    $WorkspaceRoot = [System.IO.Path]::GetFullPath($WorkspaceRoot)
+}
+if ([string]::IsNullOrWhiteSpace($EvidenceRoot)) {
+    $EvidenceRoot = Join-Path $RepoRoot 'build\quality-evidence\cold-process-wal-recovery'
+} else {
+    $EvidenceRoot = [System.IO.Path]::GetFullPath($EvidenceRoot)
+}
+if ([string]::IsNullOrWhiteSpace($AndroidSdk)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_SDK_ROOT)) {
+        $AndroidSdk = $env:ANDROID_SDK_ROOT
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:ANDROID_HOME)) {
+        $AndroidSdk = $env:ANDROID_HOME
+    } else {
+        throw 'Set ANDROID_SDK_ROOT or ANDROID_HOME, or pass -AndroidSdk.'
+    }
+}
+if ([string]::IsNullOrWhiteSpace($Serial)) {
+    throw 'Specify -Serial with the ADB device serial to use.'
+}
+
 $AndroidRoot = Join-Path $WorkspaceRoot 'android'
 $GradleWrapper = Join-Path $AndroidRoot 'gradlew.bat'
+$GradlePropertiesPath = Join-Path $AndroidRoot 'gradle.properties'
 $Adb = Join-Path $AndroidSdk 'platform-tools\adb.exe'
 $TestClass = 'com.auras.orbit.metadata.store.OrbitMetadataColdProcessRestartInstrumentationTest'
 $FixtureRelativeRoot = 'cache/p5-cold-process-restart'
@@ -181,6 +206,15 @@ try {
     if (-not (Test-Path -LiteralPath $Adb -PathType Leaf)) {
         throw "ADB not found: $Adb"
     }
+    $deviceList = & $Adb devices 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Could not list ADB devices: $deviceList" }
+    $readyDevice = @($deviceList | Where-Object {
+        $deviceParts = "$($_)" -split '\s+'
+        $deviceParts.Count -ge 2 -and $deviceParts[0] -eq $Serial -and $deviceParts[1] -eq 'device'
+    })
+    if ($readyDevice.Count -eq 0) {
+        throw "ADB serial '$Serial' is not listed as a ready device. Check 'adb devices' and pass the intended serial with -Serial."
+    }
     $env:ANDROID_HOME = $AndroidSdk
     $env:ANDROID_SDK_ROOT = $AndroidSdk
     if (-not [string]::IsNullOrWhiteSpace($GradleUserHome)) {
@@ -195,12 +229,56 @@ try {
         throw 'Use the isolated QueueRender target ID com.auras.orbit.queuerender and test ID com.auras.orbit.test.'
     }
 
-    Add-EvidenceLine 'START_BUILD_INSTALL tasks=:app:installQueueRender,:app:installQueueRenderAndroidTest'
+    if (-not (Test-Path -LiteralPath $GradlePropertiesPath -PathType Leaf)) {
+        throw "Android Gradle properties file not found: $GradlePropertiesPath"
+    }
+    $versionPropertyLines = @(Get-Content -LiteralPath $GradlePropertiesPath | Where-Object {
+        "$_" -match '^\s*ORBIT_RELEASE_VERSION_NAME\s*='
+    })
+    if ($versionPropertyLines.Count -eq 0) {
+        throw "ORBIT_RELEASE_VERSION_NAME is missing from $GradlePropertiesPath."
+    }
+    if ($versionPropertyLines.Count -gt 1) {
+        throw "ORBIT_RELEASE_VERSION_NAME is defined more than once in $GradlePropertiesPath."
+    }
+    $versionPropertyMatch = [regex]::Match(
+        "$($versionPropertyLines[0])",
+        '^\s*ORBIT_RELEASE_VERSION_NAME\s*=\s*(\S+)\s*(?:#.*)?$'
+    )
+    if (-not $versionPropertyMatch.Success) {
+        throw "ORBIT_RELEASE_VERSION_NAME has no valid value in $GradlePropertiesPath."
+    }
+    $orbitReleaseVersionName = $versionPropertyMatch.Groups[1].Value
+    $versionPartTexts = @($orbitReleaseVersionName -split '\.')
+    if ($versionPartTexts.Count -lt 3 -or $versionPartTexts.Count -gt 4 -or
+        @($versionPartTexts | Where-Object { $_ -notmatch '^\d+$' }).Count -gt 0) {
+        throw "ORBIT_RELEASE_VERSION_NAME '$orbitReleaseVersionName' must have three or four numeric components."
+    }
+    $versionParts = @()
+    foreach ($partText in $versionPartTexts) {
+        $partValue = 0L
+        if (-not [long]::TryParse($partText, [ref]$partValue)) {
+            throw "ORBIT_RELEASE_VERSION_NAME '$orbitReleaseVersionName' contains a component outside the supported numeric range."
+        }
+        $versionParts += $partValue
+    }
+    if ($versionParts.Count -eq 3) { $versionParts += 0L }
+    if ($versionParts[0] -gt 21 -or $versionParts[1] -gt 99 -or
+        $versionParts[2] -gt 99 -or $versionParts[3] -gt 9999) {
+        throw "ORBIT_RELEASE_VERSION_NAME '$orbitReleaseVersionName' has components outside the Android versionCode allocation."
+    }
+    $releaseVersionCode = $versionParts[0] * 100000000 + $versionParts[1] * 1000000 +
+        $versionParts[2] * 10000 + $versionParts[3]
+    if ($releaseVersionCode -lt 1 -or $releaseVersionCode -gt 2100000000) {
+        throw "ORBIT_RELEASE_VERSION_NAME '$orbitReleaseVersionName' exceeds Android's supported versionCode range."
+    }
+
+    Add-EvidenceLine "START_BUILD_INSTALL tasks=:app:installQueueRender,:app:installQueueRenderAndroidTest releaseVersion=$orbitReleaseVersionName"
     Push-Location $AndroidRoot
     try {
         & $GradleWrapper :app:installQueueRender :app:installQueueRenderAndroidTest --no-daemon `
             '-PorbitQueueRenderAndroidTest=true' `
-            '-PORBIT_RELEASE_VERSION_NAME=0.2.0.19' *>&1 |
+            "-PORBIT_RELEASE_VERSION_NAME=$orbitReleaseVersionName" *>&1 |
             Tee-Object -FilePath $InstallLog
         $gradleExit = $LASTEXITCODE
     } finally { Pop-Location }

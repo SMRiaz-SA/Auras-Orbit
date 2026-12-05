@@ -35,7 +35,7 @@ import static org.junit.Assert.assertTrue;
 public final class Cs3DexCorpusPreflightInstrumentationTest {
     private static final int EXPECTED_ARCHIVE_COUNT = 19;
     private static final String EXPECTED_MANIFEST_SHA256 =
-            "EA2550C8A1A2A499E011876C9452D931D16DEC3B992DDDE0E9A90135044C2310";
+            "657E20C3AF4BFD5662685E87F12CD48264AD427BE062CDDE8C578074E26C1D55";
     private static final String CORPUS_ASSET_DIRECTORY = "cs3-corpus/";
     private static final int MAX_MANIFEST_BYTES = 64 * 1024;
     private static final int MAX_MANIFEST_LINE_CHARS = 4096;
