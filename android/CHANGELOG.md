@@ -4,7 +4,7 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
-## 1.0.0.17 — 2026-12-07
+## [1.0.0.17](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.17) — 2026-12-07
 
 - TV Home quick search now refreshes provider status and title results as the search completes or is retried.
 - TV actor filmographies now match Home poster sizing and caption hierarchy while keeping cast roles as a compact secondary line.
