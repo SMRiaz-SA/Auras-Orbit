@@ -1,8 +1,20 @@
 # Android release history
 
-These notes cover published Android releases available from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases).
+The **Unreleased** section records Android changes being prepared for the next release. Versioned sections record published Android releases available from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases).
 
 ## [Unreleased]
+
+## [1.0.0.17](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.17) — 2026-12-07
+
+- TV Home quick search now refreshes provider status and title results as the search completes or is retried.
+- TV actor filmographies now match Home poster sizing and caption hierarchy while keeping cast roles as a compact secondary line.
+- Trailers play inside Orbit on Android phones and TV. TV remotes support play, pause, and seeking, and Back returns to the title.
+- On Android TV, hold Select on eligible Home posters to open **Save & organize**, including from the expanded **View all** grid. Regular Select still opens title details.
+- **Help & Manual** adds an offline searchable Android guide from the TV rail and phone Settings, with one clear TV page heading and a fully visible two-line rail label.
+- Completed episodes are now marked watched, including when playback automatically advances to the next episode.
+- TV playback controls stay responsive while a provider takes time to prepare a source.
+- Search and Similar Titles posters match Home sizing and caption details. Across TV poster sections, one-line titles sit on the lower caption row and two-line titles start on the upper row, including Home, Search, Similar Titles, Library, My Lists, and related titles.
+- Android fills missing title details and poster artwork from verified catalog matches, while episodes and playback continue to come from the provider.
 
 ## [1.0.0.16](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.16) — 2026-12-05
 

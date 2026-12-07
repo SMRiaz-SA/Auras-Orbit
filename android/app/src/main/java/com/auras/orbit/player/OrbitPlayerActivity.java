@@ -65,6 +65,12 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.util.LruCache;
 import android.util.Rational;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 
 import androidx.annotation.RequiresApi;
 import androidx.appcompat.content.res.AppCompatResources;
@@ -105,6 +111,8 @@ import com.auras.orbit.R;
 import com.auras.orbit.artwork.ArtworkRepository;
 import com.auras.orbit.library.LocalLibraryStore;
 import com.auras.orbit.library.LocalLibraryStore.SavedTitle;
+import com.auras.orbit.metadata.TmdbTrailerRepositoryKt;
+import com.auras.orbit.metadata.YouTubeTrailerCommand;
 import com.auras.orbit.providers.Cs3PlaybackHooks;
 import com.auras.orbit.providers.MediaProvider;
 import com.auras.orbit.providers.ProviderBatch;
@@ -300,6 +308,11 @@ public final class OrbitPlayerActivity extends Activity {
     private LocalLibraryStore libraryStore;
 
     private FrameLayout root;
+    private WebView youtubeTrailerWebView;
+    private boolean youtubeTrailerPageLoaded;
+    private final List<YouTubeTrailerCommand> youtubeTrailerQueuedCommands = new ArrayList<>();
+    private Button youtubeTrailerBackButton;
+    private String youtubeTrailerTitle = "Trailer";
     private PlayerView playerView;
     private View controlsScrim;
     private LinearLayout topBar;
@@ -835,14 +848,14 @@ public final class OrbitPlayerActivity extends Activity {
     private static final class DeferredTrailerCompletion {
         final int generation;
         final DeferredTrailerPlayback playback;
-        final com.auras.orbit.providers.ProviderTrailerResult result;
+        final List<com.auras.orbit.metadata.TmdbTrailerVideo> videos;
         final String errorStatus;
 
         DeferredTrailerCompletion(int generation, DeferredTrailerPlayback playback,
-                com.auras.orbit.providers.ProviderTrailerResult result, String errorStatus) {
+                List<com.auras.orbit.metadata.TmdbTrailerVideo> videos, String errorStatus) {
             this.generation = generation;
             this.playback = playback;
-            this.result = result;
+            this.videos = videos;
             this.errorStatus = errorStatus;
         }
     }
@@ -1025,6 +1038,10 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private void handleBackNavigation() {
+        if (youtubeTrailerWebView != null) {
+            finishPlayback(StopReason.USER_EXIT);
+            return;
+        }
         if (episodeDrawerPanel != null) {
             closeEpisodeDrawer();
             return;
@@ -1133,16 +1150,7 @@ public final class OrbitPlayerActivity extends Activity {
                                     "No playable trailer is available.");
                             return;
                         }
-                        try {
-                            trailerResolutionTask = application.resolveProviderTrailerVideos(
-                                    pending.profileId, pending.providerId, pending.seed,
-                                    pending.loadedImdbId, pending.expectedDecision, videos,
-                                    result -> onDeferredTrailerResolved(generation, pending,
-                                            result));
-                        } catch (RuntimeException failure) {
-                            showDeferredTrailerResolutionError(generation, pending,
-                                    "No playable trailer is available.");
-                        }
+                        onDeferredTrailerVideosLoaded(generation, pending, videos);
                     });
         } catch (RuntimeException failure) {
             trailerResolutionTask = null;
@@ -1151,12 +1159,12 @@ public final class OrbitPlayerActivity extends Activity {
         }
     }
 
-    private void onDeferredTrailerResolved(int generation, DeferredTrailerPlayback pending,
-            com.auras.orbit.providers.ProviderTrailerResult result) {
+    private void onDeferredTrailerVideosLoaded(int generation, DeferredTrailerPlayback pending,
+            List<com.auras.orbit.metadata.TmdbTrailerVideo> videos) {
         if (!isCurrentDeferredTrailerResolution(generation, pending)) return;
         if (!activityResumed) {
             deferredTrailerCompletion = new DeferredTrailerCompletion(generation, pending,
-                    result, null);
+                    videos, null);
             return;
         }
         if (!isDeferredTrailerContextCurrent(pending)) {
@@ -1164,51 +1172,271 @@ public final class OrbitPlayerActivity extends Activity {
                     "The active profile or provider changed. Return to Details and try again.");
             return;
         }
-        if (result == null || !result.available || result.links.isEmpty()) {
+        if (videos == null || videos.isEmpty()) {
             showDeferredTrailerResolutionError(generation, pending,
                     "No playable trailer is available.");
             return;
         }
         try {
-            request = PlaybackRequest.fromProviderTrailerResult(pending.profileId,
-                    pending.media, result, "TMDB · YouTube");
             trailerResolutionTask = null;
-            currentSource = request.getDefaultSource();
-            releaseUnreferencedSubtitleDocumentGrants();
-            buildPlayerSurface();
-            buildPlayer();
-            loadSource(currentSource, request.initialPositionMs, true);
-            requestDiscoveredSkipSegments();
-            if (!request.ephemeral) main.postDelayed(progressTask, PROGRESS_INTERVAL_MS);
+            youtubeTrailerTitle = pending.media == null || TextUtils.isEmpty(pending.media.title)
+                    ? "Trailer" : pending.media.title;
+            showYouTubeTrailerPlayer(videos);
             deferredTrailerPlayback = null;
             trailerResolutionGeneration++;
         } catch (RuntimeException failure) {
-            PlaybackRequest failedRequest = request;
-            request = null;
-            currentSource = null;
-            skipSegmentLookupGeneration++;
-            if (skipSegmentLookupTask != null) skipSegmentLookupTask.cancel(true);
-            skipSegmentLookupTask = null;
-            ExoPlayer partialPlayer = player;
-            player = null;
-            if (partialPlayer != null) {
-                try { partialPlayer.pause(); } catch (RuntimeException ignored) { }
-            }
-            PlayerView partialPlayerView = playerView;
-            playerView = null;
-            if (partialPlayerView != null) {
-                try { partialPlayerView.setPlayer(null); } catch (RuntimeException ignored) { }
-            }
-            if (partialPlayer != null) {
-                try { partialPlayer.release(); } catch (RuntimeException ignored) { }
-            }
-            trackSelector = null;
-            if (failedRequest != null) {
-                try { failedRequest.closeProviderHooks(); } catch (RuntimeException ignored) { }
-            }
             showDeferredTrailerResolutionError(generation, pending,
                     "Orbit could not open this trailer.");
         }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private void showYouTubeTrailerPlayer(List<com.auras.orbit.metadata.TmdbTrailerVideo> videos) {
+        destroyYouTubeTrailerWebView();
+        FrameLayout playerRoot = new FrameLayout(this);
+        playerRoot.setBackgroundColor(SCREEN);
+        LinearLayout screen = new LinearLayout(this);
+        screen.setOrientation(LinearLayout.VERTICAL);
+        screen.setBackgroundColor(SCREEN);
+        LinearLayout header = createYouTubeTrailerHeader();
+        screen.addView(header, new LinearLayout.LayoutParams(-1, dp(television ? 76 : 58)));
+        FrameLayout content = new FrameLayout(this);
+        screen.addView(content, new LinearLayout.LayoutParams(-1, 0, 1f));
+        playerRoot.addView(screen, new FrameLayout.LayoutParams(-1, -1));
+
+        WebView webView = new WebView(this);
+        youtubeTrailerWebView = webView;
+        youtubeTrailerPageLoaded = false;
+        youtubeTrailerQueuedCommands.clear();
+        root = playerRoot;
+        webView.setBackgroundColor(SCREEN);
+        webView.setFocusable(true);
+        webView.setFocusableInTouchMode(true);
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        settings.setSupportMultipleWindows(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        webView.setWebViewClient(new WebViewClient() {
+            @Override public void onPageFinished(WebView view, String url) {
+                if (view != youtubeTrailerWebView) return;
+                youtubeTrailerPageLoaded = true;
+                for (YouTubeTrailerCommand command : youtubeTrailerQueuedCommands) {
+                    evaluateYouTubeTrailerCommand(view, command);
+                }
+                youtubeTrailerQueuedCommands.clear();
+            }
+
+            @Override public boolean shouldOverrideUrlLoading(WebView view,
+                    WebResourceRequest request) {
+                return request.isForMainFrame()
+                        && !TmdbTrailerRepositoryKt.isAllowedYouTubeTrailerMainFrameNavigation(
+                                request.getUrl().toString());
+            }
+
+            @Override @SuppressWarnings("deprecation")
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return !TmdbTrailerRepositoryKt.isAllowedYouTubeTrailerMainFrameNavigation(url);
+            }
+
+            @Override public void onReceivedError(WebView view, WebResourceRequest request,
+                    WebResourceError error) {
+                if (request.isForMainFrame() && view == youtubeTrailerWebView) {
+                    showYouTubeTrailerUnavailable();
+                }
+            }
+
+            @Override public boolean onRenderProcessGone(WebView view,
+                    android.webkit.RenderProcessGoneDetail detail) {
+                if (view == youtubeTrailerWebView) showYouTubeTrailerUnavailable();
+                return true;
+            }
+        });
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override public void onShowCustomView(View view, CustomViewCallback callback) {
+                if (callback != null) {
+                    try { callback.onCustomViewHidden(); } catch (RuntimeException ignored) { }
+                }
+            }
+
+            @Override public boolean onCreateWindow(WebView view, boolean isDialog,
+                    boolean isUserGesture, android.os.Message resultMsg) {
+                return false;
+            }
+        });
+        YouTubeTrailerViewport viewport = new YouTubeTrailerViewport(this);
+        viewport.setTag("youtube_trailer_viewport");
+        viewport.setBackgroundColor(Color.BLACK);
+        viewport.addView(webView, new FrameLayout.LayoutParams(-1, -1));
+        content.addView(viewport, new FrameLayout.LayoutParams(
+                -2, -2, Gravity.CENTER));
+        setContentView(playerRoot);
+        webView.loadDataWithBaseURL(TmdbTrailerRepositoryKt.YOUTUBE_TRAILER_PAGE_BASE_ORIGIN,
+                TmdbTrailerRepositoryKt.createYouTubeTrailerEmbedHtml(videos),
+                "text/html", "UTF-8", null);
+        if (television && youtubeTrailerBackButton != null) youtubeTrailerBackButton.requestFocus();
+        else webView.requestFocus();
+    }
+
+    private LinearLayout createYouTubeTrailerHeader() {
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setBackgroundColor(SURFACE);
+        header.setPadding(dp(television ? 24 : 12), 0, dp(television ? 24 : 12), 0);
+
+        Button back = createYouTubeTrailerBackButton();
+        youtubeTrailerBackButton = back;
+        if (television) {
+            header.addView(back, new LinearLayout.LayoutParams(dp(112), dp(48)));
+            ImageView brandMark = new ImageView(this);
+            brandMark.setImageResource(R.drawable.auras_orbit_mark);
+            brandMark.setContentDescription("Auras Orbit");
+            brandMark.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            LinearLayout.LayoutParams markParams = new LinearLayout.LayoutParams(dp(36), dp(36));
+            markParams.leftMargin = dp(18);
+            header.addView(brandMark, markParams);
+            header.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+            TextView title = text(youtubeTrailerTitle, 20, TEXT, true);
+            title.setTag("youtube_trailer_title");
+            title.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            title.setMaxLines(1);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            title.setContentDescription("Trailer: " + youtubeTrailerTitle);
+            header.addView(title, new LinearLayout.LayoutParams(
+                    Math.min(dp(420), getResources().getDisplayMetrics().widthPixels / 2), -1));
+        } else {
+            FrameLayout phoneHeader = new FrameLayout(this);
+            phoneHeader.setClipChildren(false);
+            phoneHeader.setClipToPadding(false);
+            FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(
+                    dp(48), dp(48), Gravity.START | Gravity.CENTER_VERTICAL);
+            phoneHeader.addView(back, backParams);
+            TextView title = text(youtubeTrailerTitle, 17, TEXT, true);
+            title.setTag("youtube_trailer_title");
+            title.setGravity(Gravity.CENTER);
+            title.setSingleLine(true);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            title.setContentDescription("Trailer: " + youtubeTrailerTitle);
+            FrameLayout.LayoutParams titleParams = new FrameLayout.LayoutParams(
+                    -1, -1, Gravity.CENTER);
+            titleParams.leftMargin = dp(60);
+            titleParams.rightMargin = dp(60);
+            phoneHeader.addView(title, titleParams);
+            header.addView(phoneHeader, new LinearLayout.LayoutParams(-1, -1));
+        }
+        return header;
+    }
+
+    private Button createYouTubeTrailerBackButton() {
+        Button back = button(television ? "‹  Back" : "‹",
+                v -> finishPlayback(StopReason.USER_EXIT));
+        back.setTag("youtube_trailer_back");
+        back.setContentDescription("Back to title page");
+        back.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        back.setTextSize(television ? 16 : 28);
+        back.setMinWidth(dp(48));
+        back.setMinHeight(dp(48));
+        back.setPadding(0, 0, 0, 0);
+        back.setGravity(Gravity.CENTER);
+        return back;
+    }
+
+    private void showYouTubeTrailerUnavailable() {
+        destroyYouTubeTrailerWebView();
+        root = new FrameLayout(this);
+        root.setBackgroundColor(SCREEN);
+        LinearLayout message = new LinearLayout(this);
+        message.setGravity(Gravity.CENTER);
+        message.setOrientation(LinearLayout.VERTICAL);
+        message.setPadding(dp(24), dp(24), dp(24), dp(24));
+        TextView heading = text(youtubeTrailerTitle, 22, TEXT, true);
+        TextView detail = text("This trailer is unavailable. Press Back to return.", 15, MUTED, false);
+        detail.setGravity(Gravity.CENTER);
+        message.addView(heading);
+        message.addView(detail, marginParams(-2, -2, 0, 12, 0, 18));
+        Button back = button("Back", v -> finishPlayback(StopReason.USER_EXIT));
+        back.setTag("youtube_trailer_back");
+        message.addView(back, new LinearLayout.LayoutParams(dp(180), dp(52)));
+        root.addView(message, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(root);
+        back.requestFocus();
+    }
+
+    private void destroyYouTubeTrailerWebView() {
+        WebView webView = youtubeTrailerWebView;
+        youtubeTrailerWebView = null;
+        youtubeTrailerPageLoaded = false;
+        youtubeTrailerQueuedCommands.clear();
+        Button trailerBack = youtubeTrailerBackButton;
+        youtubeTrailerBackButton = null;
+        if (trailerBack != null && trailerBack.getParent() instanceof ViewGroup) {
+            ((ViewGroup) trailerBack.getParent()).removeView(trailerBack);
+        }
+        if (webView == null) return;
+        webView.setWebChromeClient(null);
+        webView.setWebViewClient(null);
+        try { webView.stopLoading(); } catch (RuntimeException ignored) { }
+        try { webView.onPause(); } catch (RuntimeException ignored) { }
+        if (webView.getParent() instanceof ViewGroup) {
+            ((ViewGroup) webView.getParent()).removeView(webView);
+        }
+        try { webView.loadUrl("about:blank"); } catch (RuntimeException ignored) { }
+        try { webView.removeAllViews(); } catch (RuntimeException ignored) { }
+        try { webView.destroy(); } catch (RuntimeException ignored) { }
+    }
+
+    private void dispatchYouTubeTrailerCommand(YouTubeTrailerCommand command) {
+        WebView webView = youtubeTrailerWebView;
+        if (webView == null || command == null) return;
+        if (!youtubeTrailerPageLoaded) {
+            if (youtubeTrailerQueuedCommands.size() < 8) youtubeTrailerQueuedCommands.add(command);
+        } else {
+            evaluateYouTubeTrailerCommand(webView, command);
+        }
+    }
+
+    private void evaluateYouTubeTrailerCommand(WebView webView,
+            YouTubeTrailerCommand command) {
+        if (webView == null || command == null || webView != youtubeTrailerWebView) return;
+        webView.evaluateJavascript(
+                TmdbTrailerRepositoryKt.createYouTubeTrailerCommandScript(command), null);
+    }
+
+    private boolean dispatchYouTubeTrailerKeyEvent(KeyEvent event) {
+        if (event == null || (event.getAction() != KeyEvent.ACTION_DOWN
+                && event.getAction() != KeyEvent.ACTION_UP)) return false;
+        Button trailerBack = youtubeTrailerBackButton;
+        if (trailerBack != null) {
+            int keyCode = event.getKeyCode();
+            if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_UP) trailerBack.requestFocus();
+                    else if (trailerBack.hasFocus()) {
+                        if (youtubeTrailerWebView != null) youtubeTrailerWebView.requestFocus();
+                    }
+                }
+                return true;
+            }
+            if (trailerBack.hasFocus()
+                    && (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    trailerBack.performClick();
+                }
+                return true;
+            }
+        }
+        YouTubeTrailerCommand command =
+                TmdbTrailerRepositoryKt.youtubeTrailerCommandForKeyCode(event.getKeyCode());
+        if (command == null) return false;
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            dispatchYouTubeTrailerCommand(command);
+        }
+        return true;
     }
 
     private void showDeferredTrailerResolutionError(int generation,
@@ -1236,8 +1464,8 @@ public final class OrbitPlayerActivity extends Activity {
             showDeferredTrailerResolutionError(completion.generation, completion.playback,
                     completion.errorStatus);
         } else {
-            onDeferredTrailerResolved(completion.generation, completion.playback,
-                    completion.result);
+            onDeferredTrailerVideosLoaded(completion.generation, completion.playback,
+                    completion.videos);
         }
     }
 
@@ -2794,9 +3022,25 @@ public final class OrbitPlayerActivity extends Activity {
         if (currentEpisodeCompletionRecorded) return;
         if (player != null && player.getDuration() > 0L) saveProgressAt(player.getDuration());
         else saveProgress();
+        markCurrentEpisodeWatched();
         sendObserverProgress();
         notifyObserverStopped(StopReason.COMPLETED);
         currentEpisodeCompletionRecorded = true;
+    }
+
+    private void markCurrentEpisodeWatched() {
+        if (request == null || request.ephemeral || request.media == null
+                || request.episode == null || libraryStore == null
+                || TextUtils.isEmpty(request.profileId)
+                || TextUtils.isEmpty(request.media.stableId)
+                || TextUtils.isEmpty(request.episode.id)
+                || !"Series".equalsIgnoreCase(request.media.mediaType)) return;
+        try {
+            libraryStore.setEpisodeWatched(request.profileId, request.media.stableId,
+                    request.episode.id, true);
+        } catch (RuntimeException ignored) {
+            // Completion should still advance playback if local watch-state storage is unavailable.
+        }
     }
 
     private void commitQueuedEpisodeAdvance(PlaybackRequest.QueueItem item,
@@ -2810,6 +3054,7 @@ public final class OrbitPlayerActivity extends Activity {
             } else {
                 saveProgress();
             }
+            if (complete) markCurrentEpisodeWatched();
             sendObserverProgress();
             notifyObserverStopped(complete ? StopReason.COMPLETED : StopReason.USER_EXIT);
             currentEpisodeCompletionRecorded = complete;
@@ -6433,6 +6678,7 @@ public final class OrbitPlayerActivity extends Activity {
         boolean completionAlreadyRecorded = currentEpisodeCompletionRecorded;
         if (!completionAlreadyRecorded) {
             saveProgress();
+            if (reason == StopReason.COMPLETED) markCurrentEpisodeWatched();
             sendObserverProgress();
             notifyObserverStopped(reason);
         }
@@ -7786,6 +8032,38 @@ public final class OrbitPlayerActivity extends Activity {
         }
     }
 
+    private static final class YouTubeTrailerViewport extends FrameLayout {
+        YouTubeTrailerViewport(Context context) {
+            super(context);
+            setClipChildren(true);
+            setClipToPadding(true);
+        }
+
+        @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int displayWidth = getResources().getDisplayMetrics().widthPixels;
+            int displayHeight = getResources().getDisplayMetrics().heightPixels;
+            int widthMode = MeasureSpec.getMode(widthMeasureSpec);
+            int heightMode = MeasureSpec.getMode(heightMeasureSpec);
+            int maxWidth = widthMode == MeasureSpec.UNSPECIFIED
+                    ? displayWidth : MeasureSpec.getSize(widthMeasureSpec);
+            int maxHeight = heightMode == MeasureSpec.UNSPECIFIED
+                    ? displayHeight : MeasureSpec.getSize(heightMeasureSpec);
+            maxWidth = Math.max(1, maxWidth);
+            maxHeight = Math.max(1, maxHeight);
+
+            int measuredWidth = Math.min(maxWidth, maxHeight * 16 / 9);
+            int measuredHeight = measuredWidth * 9 / 16;
+            setMeasuredDimension(
+                    resolveSize(measuredWidth, widthMeasureSpec),
+                    resolveSize(measuredHeight, heightMeasureSpec));
+            int childWidthSpec = MeasureSpec.makeMeasureSpec(getMeasuredWidth(), MeasureSpec.EXACTLY);
+            int childHeightSpec = MeasureSpec.makeMeasureSpec(getMeasuredHeight(), MeasureSpec.EXACTLY);
+            for (int index = 0; index < getChildCount(); index++) {
+                getChildAt(index).measure(childWidthSpec, childHeightSpec);
+            }
+        }
+    }
+
     private final class BoundedTrackScrollView extends ScrollView {
         private final int maxHeight;
 
@@ -7802,6 +8080,10 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (youtubeTrailerWebView != null) {
+            if (television && dispatchYouTubeTrailerKeyEvent(event)) return true;
+            return super.dispatchKeyEvent(event);
+        }
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
             if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) { togglePlayPause(); return true; }
@@ -7871,6 +8153,7 @@ public final class OrbitPlayerActivity extends Activity {
     @Override protected void onPause() {
         super.onPause();
         activityResumed = false;
+        if (youtubeTrailerWebView != null) youtubeTrailerWebView.onPause();
         main.removeCallbacks(timelineRefreshTask);
         boolean inPictureInPicture = isActuallyInPictureInPicture() || pictureInPictureMode;
         if (!inPictureInPicture && player != null && player.isPlaying()) {
@@ -7900,6 +8183,7 @@ public final class OrbitPlayerActivity extends Activity {
         super.onResume();
         activityResumed = true;
         resumeDeferredTrailerCompletion();
+        if (youtubeTrailerWebView != null) youtubeTrailerWebView.onResume();
         hideSystemChrome();
         if (player != null && wasPlayingBeforePause) {
             wasPlayingBeforePause = false;
@@ -7916,6 +8200,7 @@ public final class OrbitPlayerActivity extends Activity {
         dismissSourcesDialog();
         unregisterApi33BackCallback();
         cancelMediaLogoLoad();
+        destroyYouTubeTrailerWebView();
         episodeArtworkGeneration++;
         cancelEpisodeDrawerThumbnailLoads();
         episodeDrawerTmdbArtwork.clear();

@@ -51,6 +51,143 @@ class TmdbTitleMetadataRepositoryTest {
     }
 
     @Test
+    fun resolvesProviderImdbIdBeforeLoadingExactDisplayRecord() {
+        val source = FakeSource { id, _, _ ->
+            success(id, TmdbTitleMetadataBody(id, title = "The Matrix"))
+        }
+        val identitySource = FakeIdentitySource {
+            TmdbExternalIdResponse(200, listOf(TmdbExternalIdCandidate(603, "MOVIE")))
+        }
+
+        val record = TmdbTitleMetadataRepository(
+            source, TmdbImdbIdentityResolver(identitySource),
+        ).loadFromImdbId("tt0133093", "MOVIE")
+
+        assertEquals(603, record?.catalogId)
+        assertEquals("The Matrix", record?.title)
+        assertEquals(listOf(Request(603, "MOVIE", "en-US")), source.requests)
+        assertEquals(listOf("tt0133093"), identitySource.requests)
+    }
+
+    @Test
+    fun resolvedCatalogIdSurvivesMissingMetadataAndIdOnlyResolutionDoesNotFetchFields() {
+        val source = FakeSource { _, _, _ -> TmdbTitleMetadataResponse(200, body = null) }
+        val identitySource = FakeIdentitySource {
+            TmdbExternalIdResponse(200, listOf(TmdbExternalIdCandidate(603, "MOVIE")))
+        }
+        val repository = TmdbTitleMetadataRepository(
+            source, TmdbImdbIdentityResolver(identitySource),
+        )
+
+        val resolvedId = repository.resolveCatalogIdFromImdbId("tt0133093", "MOVIE")
+
+        assertEquals(603, resolvedId)
+        assertTrue("ID-only resolution must not fetch metadata", source.requests.isEmpty())
+        assertNull(repository.load(resolvedId!!, "MOVIE"))
+        assertNull(repository.loadFromImdbId("tt0133093", "MOVIE"))
+        assertEquals(2, source.requests.size)
+    }
+
+    @Test
+    fun idOnlyResolutionReturnsNullForACleanSuccessfulNoMatch() {
+        val source = FakeSource { _, _, _ -> success(603) }
+        val identitySource = FakeIdentitySource { TmdbExternalIdResponse(200) }
+        val repository = TmdbTitleMetadataRepository(
+            source, TmdbImdbIdentityResolver(identitySource),
+        )
+
+        assertNull(repository.resolveCatalogIdFromImdbId("tt0133093", "MOVIE"))
+
+        assertTrue(source.requests.isEmpty())
+        assertEquals(listOf("tt0133093"), identitySource.requests)
+    }
+
+    @Test
+    fun doesNotLoadMetadataWhenImdbLookupIsMissingAmbiguousOrWrongKind() {
+        val source = FakeSource { _, _, _ -> success(603) }
+        val cases = listOf(
+            emptyList(),
+            listOf(TmdbExternalIdCandidate(603, "MOVIE"),
+                TmdbExternalIdCandidate(1399, "SERIES")),
+            listOf(TmdbExternalIdCandidate(1399, "SERIES")),
+        )
+
+        cases.forEach { candidates ->
+            val identitySource = FakeIdentitySource {
+                TmdbExternalIdResponse(200, candidates)
+            }
+            val record = TmdbTitleMetadataRepository(
+                source, TmdbImdbIdentityResolver(identitySource),
+            ).loadFromImdbId("tt0133093", "MOVIE")
+            assertNull(record)
+        }
+
+        assertTrue(source.requests.isEmpty())
+    }
+
+    @Test
+    fun invalidProviderImdbIdDoesNotCallEitherSource() {
+        val source = FakeSource { _, _, _ -> success(603) }
+        val identitySource = FakeIdentitySource {
+            TmdbExternalIdResponse(200, listOf(TmdbExternalIdCandidate(603, "MOVIE")))
+        }
+
+        assertIllegalArgument {
+            TmdbTitleMetadataRepository(source, TmdbImdbIdentityResolver(identitySource))
+                .loadFromImdbId("603", "MOVIE")
+        }
+
+        assertTrue(source.requests.isEmpty())
+        assertTrue(identitySource.requests.isEmpty())
+    }
+
+    @Test
+    fun imdbLookupRateLimitIsTypedAndCarriesRetryAfterInsteadOfReturningMiss() {
+        val metadataSource = FakeSource { _, _, _ -> success(603) }
+        val identitySource = FakeIdentitySource {
+            TmdbExternalIdResponse(429, retryAfterHeader = "45")
+        }
+
+        val failure = captureFailure {
+            TmdbTitleMetadataRepository(
+                metadataSource, TmdbImdbIdentityResolver(identitySource),
+            ).loadFromImdbId("tt0133093", "MOVIE")
+        }
+
+        assertTrue("expected rate-limit failure, got $failure",
+            failure is TmdbTitleMetadataFailure.RateLimited)
+        assertEquals(45L, (failure as TmdbTitleMetadataFailure.RateLimited).retryAfterSeconds)
+        assertTrue(metadataSource.requests.isEmpty())
+    }
+
+    @Test
+    fun imdbLookupHttpAndTransportFailuresAreTypedInsteadOfReturningMiss() {
+        val metadataSource = FakeSource { _, _, _ -> success(603) }
+        val httpSource = FakeIdentitySource { TmdbExternalIdResponse(503) }
+        val httpFailure = captureFailure {
+            TmdbTitleMetadataRepository(
+                metadataSource, TmdbImdbIdentityResolver(httpSource),
+            ).loadFromImdbId("tt0133093", "MOVIE")
+        }
+        assertTrue("expected HTTP status failure, got $httpFailure",
+            httpFailure is TmdbTitleMetadataFailure.HttpStatus)
+        assertEquals(503, (httpFailure as TmdbTitleMetadataFailure.HttpStatus).statusCode)
+
+        val transportSource = FakeIdentitySource {
+            throw IOException("fixture identity transport failure")
+        }
+        val transportFailure = captureFailure {
+            TmdbTitleMetadataRepository(
+                metadataSource, TmdbImdbIdentityResolver(transportSource),
+            ).loadFromImdbId("tt0133093", "MOVIE")
+        }
+        assertTrue("expected transport failure, got $transportFailure",
+            transportFailure is TmdbTitleMetadataFailure.Transport)
+        assertEquals("fixture identity transport failure", transportFailure.cause?.message)
+        assertTrue(metadataSource.requests.isEmpty())
+    }
+
+    @Test
     fun rejectsResponseWithAnIdDifferentFromTheRequestedId() {
         val source = FakeSource { _, _, _ ->
             success(604, TmdbTitleMetadataBody(604, title = "Wrong record"))
@@ -160,6 +297,20 @@ class TmdbTitleMetadataRepositoryTest {
         override fun load(id: Int, kind: String, languageTag: String): TmdbTitleMetadataResponse {
             requests += Request(id, kind, languageTag)
             return response(id, kind, languageTag)
+        }
+    }
+
+    private class FakeIdentitySource(
+        private val response: (String) -> TmdbExternalIdResponse,
+    ) : TmdbImdbIdentitySource {
+        val requests = mutableListOf<String>()
+
+        override fun find(
+            imdbId: String,
+            cancellation: TmdbLookupCancellation?,
+        ): TmdbExternalIdResponse {
+            requests += imdbId
+            return response(imdbId)
         }
     }
 

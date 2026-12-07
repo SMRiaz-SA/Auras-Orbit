@@ -15,12 +15,14 @@ import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.View;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.media3.exoplayer.ExoPlayer;
 
 import com.auras.orbit.OrbitApplication;
 import com.auras.orbit.jellyfin.JellyfinFixtureServer.CapturedRequest;
@@ -68,7 +70,8 @@ public final class JellyfinUiPlayerInstrumentationTest {
     private static final String PROFILES_JSON_KEY = "profiles_json";
     private static final String ACTIVE_PROFILE_KEY = "active_profile_id";
     private static final String[] PROFILE_LIBRARY_CLEANUP_ORDER = {
-            "collection_memberships", "collections", "saved_titles", "playback_progress"
+            "collection_memberships", "collections", "episode_watch_states", "saved_titles",
+            "playback_progress"
     };
     private static final String SCREENSHOT_DIR = "jellyfin-ui-player-fixture";
     private static final int PLAYER_TITLE_TEXT_COLOR = Color.rgb(243, 244, 241);
@@ -193,7 +196,8 @@ public final class JellyfinUiPlayerInstrumentationTest {
     private void assertNoLibraryRowsForProfile(String profileId) {
         SQLiteDatabase database = libraryStore.getReadableDatabase();
         for (String tableName : new String[]{
-                "playback_progress", "saved_titles", "collections", "collection_memberships"}) {
+                "playback_progress", "saved_titles", "episode_watch_states", "collections",
+                "collection_memberships"}) {
             try (android.database.Cursor cursor = database.rawQuery(
                     "SELECT COUNT(*) FROM \"" + tableName + "\" WHERE profile_id=?",
                     new String[]{profileId})) {
@@ -584,6 +588,154 @@ public final class JellyfinUiPlayerInstrumentationTest {
         }
     }
 
+    @Test public void completedQueuedEpisodesAreWatchedWhenPlayerExitsDuringTheNextEpisode()
+            throws Exception {
+        shellActivity = startNormalOrbitShell();
+        String seriesId = "fixture-completed-episode-watch-state";
+        String firstEpisodeId = "fixture-completed-episode-watch-s01e01";
+        String secondEpisodeId = "fixture-completed-episode-watch-s01e02";
+        String thirdEpisodeId = "fixture-completed-episode-watch-s01e03";
+        TestPlaybackObserver observer = new TestPlaybackObserver();
+        String observerKey = OrbitPlayerActivity.registerPlaybackObserver(observer);
+        OrbitPlayerActivity playerActivity = null;
+        try {
+            PlaybackRequest request = queuedEpisodeWatchStateRequest(observerKey, seriesId,
+                    firstEpisodeId, secondEpisodeId, thirdEpisodeId);
+            playerActivity = startDirectFixturePlayer(request);
+            PlaybackSnapshot first = awaitPlayingEpisode(observer, firstEpisodeId, UI_WAIT_MS);
+            assertTrue("the first fixture episode has a known duration", first.durationMs > 0L);
+
+            seekCurrentPlaybackToEnd(playerActivity);
+            PlaybackSnapshot second = awaitPlayingEpisode(observer, secondEpisodeId, UI_WAIT_MS);
+            assertTrue("the first completed episode is marked watched before the next plays",
+                    libraryStore.isEpisodeWatched(fixtureProfileId, seriesId, firstEpisodeId));
+            assertFalse("the current second episode is not marked watched early",
+                    libraryStore.isEpisodeWatched(fixtureProfileId, seriesId, secondEpisodeId));
+
+            seekCurrentPlaybackToEnd(playerActivity);
+            PlaybackSnapshot third = awaitPlayingEpisode(observer, thirdEpisodeId, UI_WAIT_MS);
+            assertTrue("the second completed episode is marked watched before the third plays",
+                    libraryStore.isEpisodeWatched(fixtureProfileId, seriesId, secondEpisodeId));
+            assertFalse("the third episode starts as unwatched",
+                    libraryStore.isEpisodeWatched(fixtureProfileId, seriesId, thirdEpisodeId));
+
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            awaitPlayerFinishing(playerActivity, UI_WAIT_MS);
+            assertTrue("episode one remains watched after exiting the third episode",
+                    libraryStore.isEpisodeWatched(fixtureProfileId, seriesId, firstEpisodeId));
+            assertTrue("episode two remains watched after exiting the third episode",
+                    libraryStore.isEpisodeWatched(fixtureProfileId, seriesId, secondEpisodeId));
+            assertFalse("exiting partway through episode three does not mark it watched",
+                    libraryStore.isEpisodeWatched(fixtureProfileId, seriesId, thirdEpisodeId));
+            System.out.println("EPISODE_WATCH_STATE_ACCEPTED completed=e01,e02 current=e03"
+                    + " watchedAfterExit=true,true,false device="
+                    + (television ? "tv" : "phone") + " secondDurationMs=" + second.durationMs
+                    + " thirdDurationMs=" + third.durationMs);
+        } finally {
+            finishTestPlayer(playerActivity);
+            OrbitPlayerActivity.unregisterPlaybackObserver(observerKey);
+        }
+    }
+
+    @Test public void finalEpisodeCompletionMarksItWatched() throws Exception {
+        shellActivity = startNormalOrbitShell();
+        String seriesId = "fixture-final-episode-watch-state";
+        String episodeId = "fixture-final-episode-watch-s01e01";
+        TestPlaybackObserver observer = new TestPlaybackObserver();
+        String observerKey = OrbitPlayerActivity.registerPlaybackObserver(observer);
+        OrbitPlayerActivity playerActivity = null;
+        try {
+            PlaybackRequest request = finalEpisodeWatchStateRequest(observerKey, seriesId,
+                    episodeId);
+            playerActivity = startDirectFixturePlayer(request);
+            PlaybackSnapshot episode = awaitPlayingEpisode(observer, episodeId, UI_WAIT_MS);
+            assertTrue("the final fixture episode has a known duration", episode.durationMs > 0L);
+
+            seekCurrentPlaybackToEnd(playerActivity);
+            awaitPlayerFinishing(playerActivity, UI_WAIT_MS);
+            assertTrue("natural completion marks the final episode watched",
+                    libraryStore.isEpisodeWatched(fixtureProfileId, seriesId, episodeId));
+        } finally {
+            finishTestPlayer(playerActivity);
+            OrbitPlayerActivity.unregisterPlaybackObserver(observerKey);
+        }
+    }
+
+    @Test public void movieCompletionDoesNotCreateEpisodeWatchedState() throws Exception {
+        shellActivity = startNormalOrbitShell();
+        String movieId = "fixture-movie-with-invalid-episode-metadata";
+        String invalidEpisodeId = movieId + "-episode";
+        TestPlaybackObserver observer = new TestPlaybackObserver();
+        String observerKey = OrbitPlayerActivity.registerPlaybackObserver(observer);
+        OrbitPlayerActivity playerActivity = null;
+        try {
+            PlaybackRequest request = directFixtureRequest(observerKey, movieId,
+                    "Movie with Invalid Episode Metadata", "movie-invalid-episode-fixture");
+            playerActivity = startDirectFixturePlayer(request);
+            PlaybackSnapshot movie = awaitPlayingEpisode(observer, invalidEpisodeId, UI_WAIT_MS);
+            assertTrue("the fixture movie has a known duration", movie.durationMs > 0L);
+
+            seekCurrentPlaybackToEnd(playerActivity);
+            awaitPlayerFinishing(playerActivity, UI_WAIT_MS);
+            assertFalse("movie completion does not create an episode watched marker",
+                    libraryStore.isEpisodeWatched(fixtureProfileId, movieId, invalidEpisodeId));
+        } finally {
+            finishTestPlayer(playerActivity);
+            OrbitPlayerActivity.unregisterPlaybackObserver(observerKey);
+        }
+    }
+
+    @Test public void nextEpisodePromptCommitsTheCurrentEpisodeAsWatched() throws Exception {
+        shellActivity = startNormalOrbitShell();
+        String seriesId = "fixture-next-prompt-watch-state";
+        String firstEpisodeId = "fixture-next-prompt-s01e01";
+        String secondEpisodeId = "fixture-next-prompt-s01e02";
+        String thirdEpisodeId = "fixture-next-prompt-s01e03";
+        TestPlaybackObserver observer = new TestPlaybackObserver();
+        String observerKey = OrbitPlayerActivity.registerPlaybackObserver(observer);
+        OrbitPlayerActivity playerActivity = null;
+        try {
+            PlaybackRequest request = queuedEpisodeWatchStateRequest(observerKey, seriesId,
+                    firstEpisodeId, secondEpisodeId, thirdEpisodeId);
+            playerActivity = startDirectFixturePlayer(request);
+            awaitPlayingEpisode(observer, firstEpisodeId, UI_WAIT_MS);
+
+            clickPlayerViewField(playerActivity, "promptButton");
+            awaitPlayingEpisode(observer, secondEpisodeId, UI_WAIT_MS);
+            assertTrue("choosing the end-of-episode prompt commits the current episode as watched",
+                    libraryStore.isEpisodeWatched(fixtureProfileId, seriesId, firstEpisodeId));
+        } finally {
+            finishTestPlayer(playerActivity);
+            OrbitPlayerActivity.unregisterPlaybackObserver(observerKey);
+        }
+    }
+
+    @Test public void manualNextBeforeCompletionLeavesTheCurrentEpisodeUnwatched()
+            throws Exception {
+        shellActivity = startNormalOrbitShell();
+        String seriesId = "fixture-manual-next-watch-state";
+        String firstEpisodeId = "fixture-manual-next-s01e01";
+        String secondEpisodeId = "fixture-manual-next-s01e02";
+        String thirdEpisodeId = "fixture-manual-next-s01e03";
+        TestPlaybackObserver observer = new TestPlaybackObserver();
+        String observerKey = OrbitPlayerActivity.registerPlaybackObserver(observer);
+        OrbitPlayerActivity playerActivity = null;
+        try {
+            PlaybackRequest request = queuedEpisodeWatchStateRequest(observerKey, seriesId,
+                    firstEpisodeId, secondEpisodeId, thirdEpisodeId);
+            playerActivity = startDirectFixturePlayer(request);
+            awaitPlayingEpisode(observer, firstEpisodeId, UI_WAIT_MS);
+
+            clickPlayerViewField(playerActivity, "nextEpisodeButton");
+            awaitPlayingEpisode(observer, secondEpisodeId, UI_WAIT_MS);
+            assertFalse("manual Next does not mark an unfinished episode as watched",
+                    libraryStore.isEpisodeWatched(fixtureProfileId, seriesId, firstEpisodeId));
+        } finally {
+            finishTestPlayer(playerActivity);
+            OrbitPlayerActivity.unregisterPlaybackObserver(observerKey);
+        }
+    }
+
     @Test public void tvSkipPromptKeepsPausedPlaybackAndRestoresRemoteFocus() throws Exception {
         org.junit.Assume.assumeTrue("skip-prompt focus regression is TV-only", television);
         shellActivity = startNormalOrbitShell();
@@ -730,6 +882,109 @@ public final class JellyfinUiPlayerInstrumentationTest {
                 new PlaybackRequest.EpisodeMetadata(itemId + "-episode", "", -1, -1),
                 Collections.singletonList(source), source.id, skipSegments,
                 Collections.emptyList(), 0L);
+    }
+
+    private PlaybackRequest queuedEpisodeWatchStateRequest(String observerKey, String seriesId,
+            String firstEpisodeId, String secondEpisodeId, String thirdEpisodeId) {
+        PlaybackRequest.MediaMetadata media = new PlaybackRequest.MediaMetadata(seriesId,
+                "fixture-provider", "Queued Watch State Fixture", "Series", "2026", "", "");
+        PlaybackRequest.EpisodeMetadata first = fixtureEpisode(firstEpisodeId, 1);
+        PlaybackRequest.Source firstSource = episodeFixtureSource(firstEpisodeId);
+        PlaybackRequest.Source secondSource = episodeFixtureSource(secondEpisodeId);
+        PlaybackRequest.Source thirdSource = episodeFixtureSource(thirdEpisodeId);
+        ArrayList<PlaybackRequest.QueueItem> queue = new ArrayList<>();
+        queue.add(new PlaybackRequest.QueueItem("queue-" + secondEpisodeId, media,
+                fixtureEpisode(secondEpisodeId, 2), Collections.singletonList(secondSource),
+                secondSource.id, Collections.emptyList()));
+        queue.add(new PlaybackRequest.QueueItem("queue-" + thirdEpisodeId, media,
+                fixtureEpisode(thirdEpisodeId, 3), Collections.singletonList(thirdSource),
+                thirdSource.id, Collections.emptyList()));
+        return new PlaybackRequest(fixtureProfileId, observerKey, media, first,
+                Collections.singletonList(firstSource), firstSource.id, Collections.emptyList(),
+                queue, 0L);
+    }
+
+    private PlaybackRequest finalEpisodeWatchStateRequest(String observerKey, String seriesId,
+            String episodeId) {
+        PlaybackRequest.MediaMetadata media = new PlaybackRequest.MediaMetadata(seriesId,
+                "fixture-provider", "Final Episode Watch State Fixture", "Series", "2026", "", "");
+        PlaybackRequest.Source source = episodeFixtureSource(episodeId);
+        return new PlaybackRequest(fixtureProfileId, observerKey, media,
+                fixtureEpisode(episodeId, 1), Collections.singletonList(source), source.id,
+                Collections.emptyList(), Collections.emptyList(), 0L);
+    }
+
+    private PlaybackRequest.EpisodeMetadata fixtureEpisode(String id, int number) {
+        return new PlaybackRequest.EpisodeMetadata(id, "Fixture Episode " + number, 1, number);
+    }
+
+    private PlaybackRequest.Source episodeFixtureSource(String episodeId) {
+        return new PlaybackRequest.Source("source-" + episodeId,
+                "Direct MP4 fixture", fixture.directMp4Url(), "video/mp4",
+                Collections.emptyMap(), Collections.emptyList());
+    }
+
+    private void clickPlayerViewField(OrbitPlayerActivity activity, String fieldName)
+            throws Exception {
+        java.lang.reflect.Field field = OrbitPlayerActivity.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        Object value = field.get(activity);
+        assertTrue("the player exposes its " + fieldName + " control", value instanceof View);
+        View control = (View) value;
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            assertTrue("the " + fieldName + " control is visible", control.isShown());
+            assertTrue("the " + fieldName + " control is enabled", control.isEnabled());
+            assertTrue("the " + fieldName + " control accepts the action", control.performClick());
+        });
+    }
+
+    private PlaybackSnapshot awaitPlayingEpisode(TestPlaybackObserver observer, String episodeId,
+            long timeoutMs) throws InterruptedException {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        PlaybackSnapshot latest = null;
+        do {
+            latest = observer.latest.get();
+            if (latest != null && episodeId.equals(latest.episodeId) && latest.isPlaying) {
+                return latest;
+            }
+            SystemClock.sleep(50L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("Timed out waiting for playback of " + episodeId
+                + "; latest episode was " + (latest == null ? "<none>" : latest.episodeId));
+    }
+
+    private void seekCurrentPlaybackToEnd(OrbitPlayerActivity activity) {
+        AtomicReference<ExoPlayer> activePlayer = new AtomicReference<>();
+        AtomicReference<Long> durationMs = new AtomicReference<>(0L);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            try {
+                java.lang.reflect.Field field = OrbitPlayerActivity.class.getDeclaredField("player");
+                field.setAccessible(true);
+                Object value = field.get(activity);
+                if (!(value instanceof ExoPlayer)) {
+                    throw new AssertionError("Orbit exposes its active ExoPlayer for this fixture");
+                }
+                activePlayer.set((ExoPlayer) value);
+                durationMs.set(activePlayer.get().getDuration());
+            } catch (Exception error) {
+                failure.set(error);
+            }
+        });
+        if (failure.get() != null) throw new AssertionError("Could not access fixture player", failure.get());
+        assertNotNull("the fixture player is active", activePlayer.get());
+        assertTrue("the active fixture episode has a duration", durationMs.get() > 0L);
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() ->
+                activePlayer.get().seekTo(durationMs.get()));
+    }
+
+    private void awaitPlayerFinishing(OrbitPlayerActivity player, long timeoutMs)
+            throws InterruptedException {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        while (!player.isFinishing() && SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(50L);
+        }
+        assertTrue("the player exits after completion or Back", player.isFinishing());
     }
 
     private void sendConfiguredPipAction(String actionField, String requestCodeField)

@@ -136,9 +136,10 @@ public final class PlaybackRequestProgressiveSubtitleTest {
                     activeSource, request.sources.get(1));
             assertEquals("provider-source-0", activeSource.id);
             assertEquals("https://media.example/movie.mp4", activeSource.uri);
-            assertTrue("the updated source label keeps the link name",
-                    activeSource.label.contains("720p updated"));
-            assertTrue("the source label keeps the provider name", activeSource.label.contains("Test provider"));
+            assertEquals("the updated link name is kept with quality and format shown separately",
+                    "[720p] updated - MP4", activeSource.label);
+            assertEquals("the source retains its provider attribution as metadata",
+                    "Test provider", activeSource.providerAttribution);
             assertEquals("repeated callback snapshots do not duplicate late subtitles", 1,
                     activeSource.subtitles.size());
             assertEquals("the merged subtitle keeps its candidate identity",

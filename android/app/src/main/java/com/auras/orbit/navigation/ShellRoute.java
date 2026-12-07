@@ -6,6 +6,7 @@ public enum ShellRoute {
     SEARCH("Search", "Search across all installed providers"),
     LIBRARY("Library", "Your personal lists and connected media"),
     DOWNLOADS("Downloads", "Offline storage and saved items"),
+    HELP("Help & Manual", "Search the offline Orbit guide"),
     SETTINGS("Settings", "Extensions, connections, and app preferences");
 
     private final String title;

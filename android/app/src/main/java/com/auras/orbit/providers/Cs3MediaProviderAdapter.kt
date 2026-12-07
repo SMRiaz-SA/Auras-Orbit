@@ -22,12 +22,9 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
-import com.lagradost.cloudstream3.TrailerData
 import com.lagradost.cloudstream3.utils.DrmExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
-import com.lagradost.cloudstream3.utils.ExtractorApi
-import com.lagradost.cloudstream3.utils.ExtractorApiKt
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.VideoWatchState
 import com.lagradost.cloudstream3.ui.result.LinkLoadingResult
@@ -47,9 +44,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.Continuation
-import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
-import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 import kotlinx.coroutines.runBlocking
 import org.json.JSONException
 import org.json.JSONObject
@@ -355,12 +349,6 @@ internal class Cs3MediaProviderAdapter(
         }
         val malId = providerMalId(syncData)
         val imdbId = providerImdbId(syncData)
-        val trailers = try {
-            toProviderTrailers(loaded.trailers)
-        } catch (_: RuntimeException) {
-            // A broken optional trailer list must not make title details unusable.
-            emptyList()
-        }
         val parentId = currentStableId.hashCode()
         synchronized(actionMetadata) {
             if (movieData.isNotEmpty()) {
@@ -402,7 +390,7 @@ internal class Cs3MediaProviderAdapter(
             if (kind == MediaKind.LIVE) liveData else movieData,
             tags, durationMinutes, loaded.contentRating, loaded.backgroundPosterUrl,
             loaded.logoUrl, loaded.posterHeaders, score, cast, recommendations, episodes,
-            episodeResponse?.showStatus, seasonNames, nextAiring, trailers,
+            episodeResponse?.showStatus, seasonNames, nextAiring,
             imdbId, malId)
     }
 
@@ -420,46 +408,6 @@ internal class Cs3MediaProviderAdapter(
         } catch (_: Exception) {
             ""
         }
-    }
-
-    /** Copies bounded CS3 trailer request metadata without resolving or opening any URL. */
-    private fun toProviderTrailers(values: List<TrailerData?>?): List<ProviderTrailer> {
-        if (values == null) return emptyList()
-        val result = ArrayList<ProviderTrailer>(MediaItem.MAX_TRAILERS)
-        var retainedChars = 0
-        val scanLimit = MediaItem.MAX_TRAILERS * 4
-        val iterator = try {
-            values.iterator()
-        } catch (_: RuntimeException) {
-            return emptyList()
-        }
-        var scanned = 0
-        while (scanned < scanLimit && result.size < MediaItem.MAX_TRAILERS) {
-            val hasNext = try {
-                iterator.hasNext()
-            } catch (_: RuntimeException) {
-                break
-            }
-            if (!hasNext) break
-            val value = try {
-                iterator.next()
-            } catch (_: RuntimeException) {
-                break
-            }
-            scanned++
-            if (value == null) continue
-            val candidate = try {
-                ProviderTrailer(value.extractorUrl, value.referer, value.raw, value.headers)
-            } catch (_: RuntimeException) {
-                // A malformed trailer must not make otherwise valid title details unusable.
-                continue
-            }
-            val candidateChars = candidate.retainedCharacterCount()
-            if (candidateChars > MediaItem.MAX_TRAILER_METADATA_CHARS - retainedChars) continue
-            result.add(candidate)
-            retainedChars += candidateChars
-        }
-        return result
     }
 
     /** Executes only MainAPI.loadLinks and captures callback metadata; no link is opened. */
@@ -643,111 +591,6 @@ internal class Cs3MediaProviderAdapter(
             || actionContext?.result?.links?.isNotEmpty() == true),
             linkSnapshot, subtitleSnapshot, diagnostic, actionContext,
             rejectedSubtitleCallbacks.get())
-    }
-
-    /** Resolves one provider trailer on explicit request; the returned links are never auto-opened. */
-    override fun resolveTrailer(trailer: ProviderTrailer?): ProviderTrailerResult {
-        checkCurrent()
-        if (trailer == null) return ProviderTrailerResult.unavailable()
-        val sourceUri = safeTrailerHttpUri(trailer.extractorUrl)
-            ?: return ProviderTrailerResult.unavailable()
-        val referrer = trailer.referrer.takeIf { it.isNotBlank() }
-        if (referrer != null && safeTrailerHttpUri(referrer) == null) {
-            return ProviderTrailerResult.unavailable()
-        }
-
-        val extractorSnapshot = extractorRegistrySnapshot()
-            ?: return ProviderTrailerResult.unavailable()
-        val candidates = ArrayList<ProviderLinkCandidate>(ProviderTrailerResult.MAX_LINKS)
-        val callbackLock = Any()
-        val callbackCount = AtomicInteger()
-        val retainedLinkMetadata = ProviderLinkMetadataBudget(
-            ProviderTrailerResult.MAX_RETAINED_METADATA_CHARS)
-        var acceptingCallbacks = true
-        val callback: (ExtractorLink) -> Unit = extractorCallback@{ link ->
-            synchronized(callbackLock) {
-                if (!acceptingCallbacks || callbackCount.incrementAndGet() > MAX_TRAILER_CALLBACKS) {
-                    return@extractorCallback
-                }
-                try {
-                    checkCurrent()
-                    if (Thread.currentThread().isInterrupted) {
-                        throw CancellationException("Trailer resolution was cancelled")
-                    }
-                    if (candidates.size >= ProviderTrailerResult.MAX_LINKS) {
-                        return@extractorCallback
-                    }
-                    val type = supportedTrailerType(link.type) ?: return@extractorCallback
-                    if (safeTrailerHttpUri(link.url, ProviderLinkCandidate.MAX_URI_CHARS) == null
-                        || !reserveProviderLinkMetadata(link, retainedLinkMetadata)) {
-                        return@extractorCallback
-                    }
-                    val candidate = ProviderLinkCandidate(
-                        "${providerId.take(180)}:trailer:${candidates.size}",
-                        link.name,
-                        link.source,
-                        link.url,
-                        link.referer,
-                        link.quality,
-                        type,
-                        "",
-                        link.headers,
-                    )
-                    candidates.add(candidate)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: RuntimeException) {
-                    // Ignore one unsafe extractor callback without losing other valid links.
-                }
-            }
-        }
-
-        val extractorMatched = try {
-            awaitSuspend {
-                loadExtractorThroughFacade(trailer.extractorUrl, referrer, callback)
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            synchronized(callbackLock) { acceptingCallbacks = false }
-            return ProviderTrailerResult.unavailable()
-        } finally {
-            synchronized(callbackLock) { acceptingCallbacks = false }
-        }
-
-        checkCurrent()
-        val currentExtractorSnapshot = extractorRegistrySnapshot()
-            ?: return ProviderTrailerResult.unavailable()
-        if (!sameExtractorRegistry(extractorSnapshot, currentExtractorSnapshot)) {
-            return ProviderTrailerResult.unavailable()
-        }
-        val result = synchronized(callbackLock) { ArrayList(candidates) }
-
-        // Match CloudStream v4.8.0: every trailer gets an extractor attempt first. A raw URL
-        // is a fallback only when no registered extractor matched, never when a matched
-        // extractor simply returned no playable link.
-        if (!extractorMatched && trailer.rawLink) {
-            val linkType = directTrailerType(sourceUri)
-            val candidate = try {
-                ProviderLinkCandidate(
-                    "${providerId.take(180)}:trailer:raw",
-                    "Trailer",
-                    name,
-                    trailer.extractorUrl,
-                    trailer.referrer,
-                    0,
-                    linkType,
-                    "",
-                    trailer.headers,
-                )
-            } catch (_: RuntimeException) {
-                return ProviderTrailerResult.unavailable()
-            }
-            checkCurrent()
-            return ProviderTrailerResult.available(listOf(candidate))
-        }
-
-        return ProviderTrailerResult.available(result)
     }
 
     private fun toMediaItem(response: SearchResponse): MediaItem? {
@@ -1126,63 +969,6 @@ internal class Cs3MediaProviderAdapter(
         else -> "UNKNOWN"
     }
 
-    private fun supportedTrailerType(type: ExtractorLinkType?): String? = when (type) {
-        ExtractorLinkType.VIDEO -> "VIDEO"
-        ExtractorLinkType.M3U8 -> "M3U8"
-        ExtractorLinkType.DASH -> "DASH"
-        else -> null
-    }
-
-    /** Trailer endpoints must be absolute HTTP(S) URLs before any network operation or playback. */
-    private fun safeTrailerHttpUri(
-        value: String?,
-        maximumChars: Int = ProviderTrailer.MAX_EXTRACTOR_URL_CHARS,
-    ): URI? {
-        if (value.isNullOrBlank() || value.length > maximumChars
-            || value.any { it.isWhitespace() || Character.isISOControl(it) }) return null
-        val uri = try {
-            URI(value.trim())
-        } catch (_: URISyntaxException) {
-            return null
-        }
-        val scheme = uri.scheme
-        if (scheme == null || !(scheme.equals("http", ignoreCase = true)
-                || scheme.equals("https", ignoreCase = true))
-            || uri.host.isNullOrBlank() || uri.rawAuthority.isNullOrBlank()
-            || uri.rawUserInfo != null || (uri.port != -1 && uri.port !in 1..65535)) return null
-        return uri
-    }
-
-    /** Matches CloudStream INFER_TYPE for a validated direct HTTP(S) trailer URL. */
-    private fun directTrailerType(uri: URI): String {
-        val path = uri.rawPath?.lowercase(Locale.ROOT).orEmpty()
-        return when {
-            path.endsWith(".m3u8") -> "M3U8"
-            path.endsWith(".mpd") -> "DASH"
-            else -> "VIDEO"
-        }
-    }
-
-    /** Snapshot the pinned CS3 extractor registry under its own synchronization boundary. */
-    private fun extractorRegistrySnapshot(): List<ExtractorApi>? = try {
-        val registry = ExtractorApiKt.getExtractorApis()
-        registry.withLock { registry.toList() }
-    } catch (_: RuntimeException) {
-        null
-    }
-
-    private suspend fun loadExtractorThroughFacade(url: String, referer: String?,
-            callback: (ExtractorLink) -> Unit): Boolean = suspendCoroutine { continuation ->
-        val returned = ExtractorApiKt.loadExtractor(url, referer,
-            { _: SubtitleFile -> Unit }, callback, continuation)
-        if (returned !== COROUTINE_SUSPENDED) continuation.resume(returned as? Boolean ?: false)
-    }
-
-    private fun sameExtractorRegistry(expected: List<ExtractorApi>, current: List<ExtractorApi>): Boolean {
-        if (expected.size != current.size) return false
-        return expected.indices.all { index -> expected[index] === current[index] }
-    }
-
     private fun hasOverride(name: String, vararg parameters: Class<*>): Boolean = try {
         api.javaClass.getMethod(name, *parameters).declaringClass != MainAPI::class.java
     } catch (_: ReflectiveOperationException) {
@@ -1266,7 +1052,6 @@ internal class Cs3MediaProviderAdapter(
         const val MAX_PROVIDER_LINK_RETAINED_METADATA_CHARS = 32L * 1024L * 1024L
         const val DRM_PLAYBACK_UNAVAILABLE_REASON =
             "DRM-protected playback is not supported on Orbit Android yet."
-        const val MAX_TRAILER_CALLBACKS = ProviderTrailerResult.MAX_LINKS * 4
         // A malformed provider can return unlimited invalid episodes. Bound attempts,
         // not only the number successfully converted into actionable episodes.
         const val MAX_EPISODE_SCAN = MediaItem.MAX_EPISODES * 4

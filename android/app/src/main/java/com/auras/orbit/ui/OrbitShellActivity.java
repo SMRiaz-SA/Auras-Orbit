@@ -76,6 +76,7 @@ import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import androidx.recyclerview.widget.DiffUtil;
 import androidx.core.text.HtmlCompat;
+import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.core.widget.NestedScrollView;
@@ -91,6 +92,7 @@ import com.auras.orbit.extensions.CloudStreamExtensionManager;
 import com.auras.orbit.extensions.CS3PluginRuntime;
 import com.auras.orbit.extensions.ExtensionOperationController;
 import com.auras.orbit.extensions.InstalledPluginUpdateReport;
+import com.auras.orbit.help.HelpManualCatalog;
 import com.auras.orbit.extensions.OrbitCs3HostServices;
 import com.auras.orbit.downloads.DownloadQueueManager;
 import com.auras.orbit.downloads.DownloadRecord;
@@ -225,6 +227,7 @@ public final class OrbitShellActivity extends Activity implements
     private static final int PROVIDER_RAIL_PAGE_SIZE = 40;
     private static final int TV_HOME_POSTERS_VISIBLE_COUNT = 6;
     private static final int TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP = 8;
+    private static final int TV_SEARCH_PAGE_HORIZONTAL_PADDING_DP = 21;
     private static final int TV_PROVIDER_RAIL_CARD_GAP_DP = 11;
     private static final int TV_HOME_CAPTION_HORIZONTAL_INSET_DP = 6;
     private static final int PHONE_HOME_VIEW_ALL_CAPTION_INSET_DP = 4;
@@ -327,6 +330,8 @@ public final class OrbitShellActivity extends Activity implements
     private static final String STATE_REQUEST_ITEMS = "request_items";
     private static final String STATE_SETTINGS_CATEGORY = "settings_category";
     private static final String STATE_SETTINGS_DETAIL = "settings_detail";
+    private static final String STATE_HELP_QUERY = "help_query";
+    private static final String STATE_HELP_ARTICLE = "help_article";
     private static final String STATE_PLUGIN_SETTINGS_RETURN_FOCUS = "plugin_settings_return_focus";
     private static final String STATE_EXTENSION_PAGE = "extension_page";
     private static final String STATE_EXTENSION_REPOSITORY = "extension_repository";
@@ -407,6 +412,8 @@ public final class OrbitShellActivity extends Activity implements
     private String selectedProfileId;
     private String profileSwitchStatus;
     private String selectedSettingsCategory = "Extensions";
+    private String helpQuery = "";
+    private String helpSelectedArticleId;
     private String selectedLibraryList;
     private String selectedLibraryCollectionId;
     private String selectedSavedTitleId;
@@ -598,6 +605,12 @@ public final class OrbitShellActivity extends Activity implements
             new HomeFeaturedMetadataCache();
     private final Map<HomeFeaturedMetadataPrefetchKey, HomeFeaturedMetadataPrefetch>
             homeFeaturedMetadataPrefetches = new LinkedHashMap<>();
+    private final Map<String, OrbitApplication.ProviderCatalogCardDisplay>
+            providerCatalogCardRecords = new HashMap<>();
+    private final Set<String> providerCatalogCardChecks = new HashSet<>();
+    private final Set<String> providerCatalogCardPending = new HashSet<>();
+    private String providerCatalogCardProfileId;
+    private int providerCatalogCardRequestGeneration;
     private ProviderBatch<List<AttributedSearchHit>> homeQuickSearchBatch;
     private List<ProviderOutcome<List<AttributedSearchHit>>> homeQuickSearchOutcomes = Collections.emptyList();
     private String homeQuickSearchBatchKey;
@@ -639,6 +652,7 @@ public final class OrbitShellActivity extends Activity implements
     private boolean providerDetailsSavedDecisionReadSucceeded;
     /** Keeps poster fallback hidden until any verified catalog backdrop lookup settles. */
     private boolean providerDetailsCatalogLookupPending;
+    private boolean providerDetailsCatalogFromProviderId;
     /** Verified typed user link, display-only. Not an executable provider Details object. */
     private com.auras.orbit.metadata.TitleCatalogRecord providerDetailsCatalog;
     /** TMDB episode stills are a display-only overlay keyed by provider season/episode. */
@@ -1006,6 +1020,8 @@ public final class OrbitShellActivity extends Activity implements
             }
             selectedSettingsCategory = savedInstanceState.getString(STATE_SETTINGS_CATEGORY, "Extensions");
             settingsDetailOpen = savedInstanceState.getBoolean(STATE_SETTINGS_DETAIL, false);
+            helpQuery = savedInstanceState.getString(STATE_HELP_QUERY, "");
+            helpSelectedArticleId = savedInstanceState.getString(STATE_HELP_ARTICLE);
             extensionPage = savedInstanceState.getString(STATE_EXTENSION_PAGE, "overview");
             pluginSettingsReturnFocusTag = savedInstanceState.getString(STATE_PLUGIN_SETTINGS_RETURN_FOCUS);
             if (isTelevision && !TextUtils.isEmpty(pluginSettingsReturnFocusTag)) {
@@ -1541,6 +1557,8 @@ public final class OrbitShellActivity extends Activity implements
         }
         outState.putString(STATE_SETTINGS_CATEGORY, selectedSettingsCategory);
         outState.putBoolean(STATE_SETTINGS_DETAIL, settingsDetailOpen);
+        outState.putString(STATE_HELP_QUERY, helpQuery);
+        outState.putString(STATE_HELP_ARTICLE, helpSelectedArticleId);
         outState.putString(STATE_PLUGIN_SETTINGS_RETURN_FOCUS, pluginSettingsReturnFocusTag);
         outState.putString(STATE_EXTENSION_PAGE, extensionPage);
         outState.putString(STATE_EXTENSION_REPOSITORY, extensionRepositoryUrl);
@@ -1604,6 +1622,23 @@ public final class OrbitShellActivity extends Activity implements
                 return;
             }
             closeProviderTitleDetails(true);
+            return;
+        }
+        if (shellState.getRoute() == ShellRoute.HELP) {
+            if (!TextUtils.isEmpty(helpSelectedArticleId)) {
+                pendingFocusTag = "help_article_" + helpSelectedArticleId;
+                helpSelectedArticleId = null;
+                renderHelpAndRestoreFocus(pendingFocusTag);
+            } else if (isTelevision) {
+                helpSelectedArticleId = null;
+                pendingFocusTag = null;
+                navigate(ShellRoute.HOME);
+            } else {
+                helpSelectedArticleId = null;
+                pendingFocusTag = "settings_help_manual";
+                navigate(ShellRoute.SETTINGS);
+                postFocusRestore("settings_help_manual");
+            }
             return;
         }
         if (shellState.getRoute() == ShellRoute.SETTINGS) {
@@ -1747,6 +1782,7 @@ public final class OrbitShellActivity extends Activity implements
                 + (providerDetailsProvider == null ? "" : providerDetailsProvider.descriptor().id) + '|'
                 + providerActorFilmographyIndex + '|' + settingsDetailOpen + '|'
                 + selectedSettingsCategory + '|' + extensionPage + '|' + libraryView + '|'
+                + helpSelectedArticleId + '|'
                 + libraryListDetailOpen + '|' + selectedLibraryList + '|'
                 + libraryCollectionDetailOpen + '|' + selectedLibraryCollectionId + '|'
                 + selectedSavedTitleId + '|' + (jellyfinDetailsItem == null ? "" : jellyfinDetailsItem.id) + '|'
@@ -2250,7 +2286,7 @@ public final class OrbitShellActivity extends Activity implements
             String quickKey = "home:quick:" + homeQuickSearchProviderId + ":"
                     + homeQuickSearchSubmittedQuery;
             rows.add(new TvHomeRowSpec(quickKey, "Home search results", null,
-                    "home_quick_", quickKey + ":" + homeQuickSearchOutcomes.size(), 0, 12,
+                    "home_quick_", quickKey + ":" + homeQuickSearchOutcomeSignature(), 0, 12,
                     () -> {
                         LinearLayout content = column();
                         addHomeQuickSearchResults(content, true, selectedHomeSources);
@@ -2342,6 +2378,61 @@ public final class OrbitShellActivity extends Activity implements
             if (title != null) signature.append(title.stableId).append('|');
         }
         return signature.toString();
+    }
+
+    private String homeQuickSearchOutcomeSignature() {
+        if (homeQuickSearchOutcomes == null || homeQuickSearchOutcomes.isEmpty()) return "empty";
+        StringBuilder signature = new StringBuilder();
+        for (ProviderOutcome<List<AttributedSearchHit>> outcome : homeQuickSearchOutcomes) {
+            if (outcome == null) {
+                appendQuickSearchSignaturePart(signature, null);
+                continue;
+            }
+            appendQuickSearchSignaturePart(signature,
+                    outcome.provider == null ? null : outcome.provider.id);
+            appendQuickSearchSignaturePart(signature, outcome.sourceOrder);
+            appendQuickSearchSignaturePart(signature, outcome.attempt);
+            appendQuickSearchSignaturePart(signature, outcome.status);
+            appendQuickSearchSignaturePart(signature, outcome.message);
+            List<AttributedSearchHit> hits = outcome.value;
+            appendQuickSearchSignaturePart(signature, hits == null ? null : hits.size());
+            if (hits == null) continue;
+            for (AttributedSearchHit hit : hits) {
+                if (hit == null || hit.item == null) {
+                    appendQuickSearchSignaturePart(signature, null);
+                    continue;
+                }
+                com.auras.orbit.providers.MediaItem item = hit.item;
+                appendQuickSearchSignaturePart(signature,
+                        hit.provider == null ? null : hit.provider.id);
+                appendQuickSearchSignaturePart(signature, item.stableId);
+                appendQuickSearchSignaturePart(signature, item.title);
+                appendQuickSearchSignaturePart(signature, item.kind);
+                appendQuickSearchSignaturePart(signature, item.detailUrl);
+                appendQuickSearchSignaturePart(signature,
+                        item.providerData == null ? null : item.providerData.length());
+                appendQuickSearchSignaturePart(signature,
+                        item.providerData == null ? null : item.providerData.hashCode());
+                appendQuickSearchSignaturePart(signature, item.posterUrl);
+                appendQuickSearchSignaturePart(signature, item.backgroundPosterUrl);
+                appendQuickSearchSignaturePart(signature, item.logoUrl);
+                appendQuickSearchSignaturePart(signature, item.year);
+                appendQuickSearchSignaturePart(signature, item.overview);
+                appendQuickSearchSignaturePart(signature, item.score);
+                appendQuickSearchSignaturePart(signature, item.contentRating);
+                appendQuickSearchSignaturePart(signature, item.durationMinutes);
+            }
+        }
+        return signature.toString();
+    }
+
+    private static void appendQuickSearchSignaturePart(StringBuilder signature, Object value) {
+        if (value == null) {
+            signature.append("-1:");
+            return;
+        }
+        String text = String.valueOf(value);
+        signature.append(text.length()).append(':').append(text).append(';');
     }
 
     private TvHomeRowSpec providerEmptyRow(String key, String title, String message,
@@ -3416,7 +3507,7 @@ public final class OrbitShellActivity extends Activity implements
         addSpace(rail, compactLayout || narrowRail ? 12 : 15);
         List<View> navigationItems = new ArrayList<>();
         for (ShellRoute route : ShellRoute.values()) {
-            if (route == ShellRoute.SETTINGS) continue;
+            if (route == ShellRoute.SETTINGS || route == ShellRoute.HELP) continue;
             boolean selected = shellState.getRoute() == route;
             LinearLayout item = new LinearLayout(this);
             item.setOrientation(LinearLayout.HORIZONTAL);
@@ -3456,6 +3547,43 @@ public final class OrbitShellActivity extends Activity implements
         }
         View spacer = new View(this);
         rail.addView(spacer, new LinearLayout.LayoutParams(1, 0, 1));
+        ShellRoute helpRoute = ShellRoute.HELP;
+        LinearLayout helpItem = new LinearLayout(this);
+        helpItem.setOrientation(LinearLayout.HORIZONTAL);
+        helpItem.setGravity(Gravity.CENTER_VERTICAL);
+        helpItem.setPadding(0, 0, dp(compactLayout ? 3 : narrowRail ? 4 : 7), 0);
+        helpItem.setFocusable(true);
+        helpItem.setClickable(true);
+        helpItem.setSelected(shellState.getRoute() == helpRoute);
+        helpItem.setId(View.generateViewId());
+        helpItem.setTag("nav_" + helpRoute.name());
+        helpItem.setBackgroundResource(helpItem.isSelected()
+                ? R.drawable.orbit_nav_selected : R.drawable.orbit_nav);
+        View helpMarker = new View(this);
+        helpMarker.setBackgroundColor(accentColor);
+        helpItem.addView(helpMarker, new LinearLayout.LayoutParams(
+                dp(compactLayout || narrowRail ? 2 : 3), ViewGroup.LayoutParams.MATCH_PARENT));
+        helpMarker.setVisibility(helpItem.isSelected() ? View.VISIBLE : View.INVISIBLE);
+        TextView helpIcon = text(routeIcon(helpRoute), iconTextSize,
+                helpItem.isSelected() ? accentColor : secondaryTextColor, true);
+        helpIcon.setGravity(Gravity.CENTER);
+        helpItem.addView(helpIcon, new LinearLayout.LayoutParams(
+                dp(iconBoxSize), ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView helpLabel = text(helpRoute.getTitle(), navTextSize,
+                helpItem.isSelected() ? textColor : secondaryTextColor, true);
+        helpLabel.setGravity(Gravity.CENTER_VERTICAL);
+        helpLabel.setText(R.string.navigation_help_label_expanded);
+        helpLabel.setSingleLine(false);
+        helpLabel.setMaxLines(2);
+        helpLabel.setEllipsize(null);
+        helpItem.addView(helpLabel, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+        helpItem.setContentDescription(helpRoute.getTitle());
+        rail.addView(helpItem, fullWidthHeight(compactLayout || narrowRail ? 42 : 50));
+        navigationItems.add(helpItem);
+        addFocusLift(helpItem, 1.055f);
+        helpItem.setOnClickListener(view -> openHelpManual());
+        addSpace(rail, compactLayout ? 4 : narrowRail ? 5 : 7);
         ShellRoute settingsRoute = ShellRoute.SETTINGS;
         LinearLayout settingsItem = new LinearLayout(this);
         settingsItem.setOrientation(LinearLayout.HORIZONTAL);
@@ -3522,6 +3650,7 @@ public final class OrbitShellActivity extends Activity implements
             case DOWNLOADS: return 46;
             case SETTINGS: return 40;
             case SEARCH: return 52;
+            case HELP: return 60;
             default: return 44;
         }
     }
@@ -3603,6 +3732,9 @@ public final class OrbitShellActivity extends Activity implements
                 if (!showingDownloadQueue) return "downloads_folder";
                 return firstQueueRecord(getDownloadsForProfile(false), DownloadRecord.DOWNLOADING) == null
                         ? "downloads_queue_back" : "download_active_row_first";
+            case HELP:
+                return TextUtils.isEmpty(helpSelectedArticleId)
+                        ? "help_search" : "help_article_back";
             case SETTINGS: return settingsCategoryTag(selectedSettingsCategory);
             default: return "nav_" + shellState.getRoute().name();
         }
@@ -3620,8 +3752,25 @@ public final class OrbitShellActivity extends Activity implements
 
     private int televisionPageHorizontalPaddingDp() {
         if (isCompactTelevision()) return 9;
-        if (shellState.getRoute() == ShellRoute.SEARCH) return 21;
+        if (shellState.getRoute() == ShellRoute.SEARCH) {
+            return televisionSearchPageHorizontalPaddingDp();
+        }
+        return televisionHomePageHorizontalPaddingDp();
+    }
+
+    private int televisionHomePageHorizontalPaddingDp() {
+        if (isCompactTelevision()) return 9;
         return Math.max(12, Math.min(40, Math.round(televisionScreenWidthDp() * 0.0155f)));
+    }
+
+    private int televisionSearchPosterRailHorizontalPaddingDp() {
+        return Math.max(0, TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP
+                + televisionHomePageHorizontalPaddingDp()
+                - televisionSearchPageHorizontalPaddingDp());
+    }
+
+    private int televisionSearchPageHorizontalPaddingDp() {
+        return isCompactTelevision() ? 9 : TV_SEARCH_PAGE_HORIZONTAL_PADDING_DP;
     }
 
     private boolean isCompactTelevision() {
@@ -3694,6 +3843,7 @@ public final class OrbitShellActivity extends Activity implements
         navigation.setPadding(dp(2), dp(5), dp(2), dp(5));
         navigation.setBackgroundColor(railColor);
         for (ShellRoute route : ShellRoute.values()) {
+            if (route == ShellRoute.HELP) continue;
             boolean selected = shellState.getRoute() == route;
             LinearLayout item = column();
             item.setGravity(Gravity.CENTER);
@@ -3724,6 +3874,7 @@ public final class OrbitShellActivity extends Activity implements
             case SEARCH: return "⌕";
             case LIBRARY: return "▤";
             case DOWNLOADS: return "↓";
+            case HELP: return "?";
             case SETTINGS: return "⚙";
             default: return "•";
         }
@@ -3742,6 +3893,7 @@ public final class OrbitShellActivity extends Activity implements
             case SEARCH: addSearchPage(page, television, profile); break;
             case LIBRARY: addLibraryPage(page, television, profile); break;
             case DOWNLOADS: addDownloadsPage(page, television); break;
+            case HELP: addHelpPage(page, television); break;
             case SETTINGS: addSettingsPage(page, television, profile); break;
         }
         if (incomingRequest != null) {
@@ -7060,15 +7212,20 @@ public final class OrbitShellActivity extends Activity implements
 
     private void addProviderMediaRailItems(LinearLayout parent, List<ProviderRailItem> items,
             boolean television, boolean showSourceAttribution, HomeRailState homeRailState) {
-        int width = television ? 94
-                : shellState.getRoute() == ShellRoute.HOME ? 114 : 93;
+        ShellRoute route = shellState.getRoute();
+        Profile activeProfile = profileStore == null ? null : profileStore.getActiveProfile();
+        if (activeProfile != null) {
+            requestCachedProviderCardCatalogs(activeProfile.id, route,
+                    providerCatalogSeeds(items));
+        }
+        boolean homePosterStyle = route == ShellRoute.HOME || route == ShellRoute.SEARCH;
+        int width = television ? 94 : homePosterStyle ? 114 : 93;
         String railOrigin = items.isEmpty() || items.get(0) == null
                 ? "empty" : items.get(0).tagPrefix;
         Profile railProfile = profileStore == null ? null : profileStore.getActiveProfile();
         String railKey = (railProfile == null ? "" : railProfile.id) + ":"
                 + shellState.getRoute().name() + ":" + railOrigin + ":"
                 + (shellState.getRoute() == ShellRoute.SEARCH ? titleSearchSubmittedQuery : "");
-        ShellRoute route = shellState.getRoute();
         if (route == ShellRoute.HOME) updateSavedTitleScoresFromHomeRail(items, railProfile);
         HomeFeedWindow railWindow = HomeFeedWindow.providerRail(route, items.size(),
                 providerRailPages.getOrDefault(railKey, 0));
@@ -7079,8 +7236,11 @@ public final class OrbitShellActivity extends Activity implements
         RecyclerView scroll = new RecyclerView(this);
         scroll.setHorizontalScrollBarEnabled(false);
         scroll.setClipToPadding(false);
-        scroll.setPadding(dp(TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP), dp(4),
-                dp(TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP), dp(8));
+        int railHorizontalPaddingDp = television && route == ShellRoute.SEARCH
+                ? televisionSearchPosterRailHorizontalPaddingDp()
+                : TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP;
+        scroll.setPadding(dp(railHorizontalPaddingDp), dp(4),
+                dp(railHorizontalPaddingDp), dp(8));
         scroll.setNestedScrollingEnabled(false);
         scroll.setFocusable(false);
         scroll.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
@@ -7097,7 +7257,7 @@ public final class OrbitShellActivity extends Activity implements
                 railWindow.start, railWindow.end, television, showSourceAttribution, width,
                 fitSixCardsAcross, homeRailState);
         scroll.setAdapter(adapter);
-        if (fitSixCardsAcross) {
+        if (TvHomeRailCardSizingPolicy.shouldUpdateForViewport(television, route)) {
             scroll.addOnLayoutChangeListener((view, left, top, right, bottom,
                     oldLeft, oldTop, oldRight, oldBottom) -> {
                 int availableWidthPx = right - left - view.getPaddingLeft()
@@ -7168,33 +7328,248 @@ public final class OrbitShellActivity extends Activity implements
         }
     }
 
+    private ArrayList<OrbitApplication.ProviderCatalogCardSeed> providerCatalogSeeds(
+            List<ProviderRailItem> items) {
+        ArrayList<OrbitApplication.ProviderCatalogCardSeed> seeds = new ArrayList<>();
+        if (items == null) return seeds;
+        for (ProviderRailItem railItem : items) {
+            if (railItem == null || railItem.provider == null || railItem.item == null
+                    || railItem.provider.descriptor() == null) continue;
+            seeds.add(new OrbitApplication.ProviderCatalogCardSeed(
+                    railItem.provider.descriptor().id, railItem.item));
+        }
+        return seeds;
+    }
+
+    private void requestCachedProviderCardCatalogs(String profileId, ShellRoute route,
+            List<OrbitApplication.ProviderCatalogCardSeed> seeds) {
+        if (orbitApplication == null || TextUtils.isEmpty(profileId) || seeds == null
+                || seeds.isEmpty()) return;
+        if (!TextUtils.equals(providerCatalogCardProfileId, profileId)) {
+            providerCatalogCardProfileId = profileId;
+            providerCatalogCardRecords.clear();
+            providerCatalogCardChecks.clear();
+            providerCatalogCardPending.clear();
+            providerCatalogCardRequestGeneration++;
+        }
+        ArrayList<OrbitApplication.ProviderCatalogCardSeed> requested = new ArrayList<>();
+        HashSet<String> requestKeys = new HashSet<>();
+        for (OrbitApplication.ProviderCatalogCardSeed seed : seeds) {
+            if (seed == null || seed.item == null || TextUtils.isEmpty(seed.providerId)
+                    || TextUtils.isEmpty(seed.item.stableId)) continue;
+            String key = OrbitApplication.providerCatalogDisplayKey(profileId, seed.providerId,
+                    seed.item.stableId);
+            if (providerCatalogCardChecks.contains(key) || providerCatalogCardPending.contains(key)) {
+                continue;
+            }
+            providerCatalogCardPending.add(key);
+            requestKeys.add(key);
+            requested.add(seed);
+        }
+        if (requested.isEmpty()) return;
+        final int requestGeneration = providerCatalogCardRequestGeneration;
+        final int uiGeneration = providerUiGeneration;
+        orbitApplication.readCachedProviderCardDisplays(profileId, requested, records -> {
+            if (requestGeneration != providerCatalogCardRequestGeneration
+                    || !TextUtils.equals(providerCatalogCardProfileId, profileId)) return;
+            boolean changed = false;
+            for (String key : requestKeys) {
+                providerCatalogCardPending.remove(key);
+                providerCatalogCardChecks.add(key);
+                OrbitApplication.ProviderCatalogCardDisplay record = records == null
+                        ? null : records.get(key);
+                if (record != null && providerCatalogCardRecords.get(key) != record) {
+                    providerCatalogCardRecords.put(key, record);
+                    changed = true;
+                }
+            }
+            if (changed && uiGeneration == providerUiGeneration
+                    && isCurrentProviderProfileScope(profileId)
+                    && shellState != null && shellState.getRoute() == route
+                    && !providerTitleDetailsOpen && !isFinishing() && !isDestroyed()) {
+                renderProviderResultsPreservingViewport();
+            }
+        });
+    }
+
+    private void rememberProviderCatalogCard(String profileId, String providerId,
+            String stableId, com.auras.orbit.metadata.TitleCatalogRecord catalog,
+            OrbitApplication.MetadataDisplaySnapshot snapshot) {
+        if (TextUtils.isEmpty(profileId) || TextUtils.isEmpty(providerId)
+                || TextUtils.isEmpty(stableId) || catalog == null) return;
+        String key = OrbitApplication.providerCatalogDisplayKey(profileId, providerId, stableId);
+        providerCatalogCardRecords.put(key, OrbitApplication.withProviderCatalogCard(
+                providerCatalogCardRecords.get(key), snapshot, catalog));
+    }
+
+    private void invalidateProviderCatalogCard(String profileId, String providerId,
+            String stableId) {
+        if (TextUtils.isEmpty(profileId) || TextUtils.isEmpty(providerId)
+                || TextUtils.isEmpty(stableId)) return;
+        String key = OrbitApplication.providerCatalogDisplayKey(profileId, providerId, stableId);
+        // Discard any in-flight batch read too: it may have captured the pre-correction value.
+        providerCatalogCardRequestGeneration++;
+        providerCatalogCardPending.clear();
+        providerCatalogCardRecords.remove(key);
+        providerCatalogCardChecks.remove(key);
+    }
+
+    private String providerCardFieldValue(String profileId, String providerId,
+            com.auras.orbit.providers.MediaItem item,
+            com.auras.orbit.metadata.MetadataFieldPolicy.Field field, String fallback) {
+        if (item == null || TextUtils.isEmpty(providerId)) return fallback == null ? "" : fallback;
+        if (field == com.auras.orbit.metadata.MetadataFieldPolicy.Field.TITLE
+                || field == com.auras.orbit.metadata.MetadataFieldPolicy.Field.SYNOPSIS) {
+            OrbitApplication.ProviderCatalogCardDisplay display = providerCatalogCardRecords.get(
+                    OrbitApplication.providerCatalogDisplayKey(profileId, providerId, item.stableId));
+            String cachedValue = display == null || display.providerCache == null ? null
+                    : field == com.auras.orbit.metadata.MetadataFieldPolicy.Field.TITLE
+                            ? display.providerCache.title : display.providerCache.synopsis;
+            String correction = display == null ? null
+                    : field == com.auras.orbit.metadata.MetadataFieldPolicy.Field.TITLE
+                            ? display.userTitle : display.userSynopsis;
+            String catalogValue = display == null || display.catalog == null ? null
+                    : field == com.auras.orbit.metadata.MetadataFieldPolicy.Field.TITLE
+                            ? display.catalog.title : display.catalog.synopsis;
+            return com.auras.orbit.metadata.MetadataDisplayProjection.choose(correction,
+                    fallback, cachedValue, display != null && display.providerCache != null
+                            && display.providerCache.fresh, null, catalogValue, field,
+                    orbitApplication.getMetadataMode(profileId),
+                    display != null && display.catalogMatchVerified).text;
+        }
+        com.auras.orbit.metadata.MetadataFieldPolicy.Fact fact = providerCardDisplayFact(
+                profileId, providerId, item.stableId, field, fallback,
+                orbitApplication.getMetadataMode(profileId));
+        return fact == null ? fallback == null ? "" : fallback : fact.value;
+    }
+
+    private com.auras.orbit.metadata.MetadataFieldPolicy.Fact providerCardDisplayFact(
+            String profileId, String providerId, String stableId,
+            com.auras.orbit.metadata.MetadataFieldPolicy.Field field,
+            String providerValue, com.auras.orbit.metadata.MetadataFieldPolicy.Mode mode) {
+        OrbitApplication.ProviderCatalogCardDisplay display = providerCatalogCardRecords.get(
+                OrbitApplication.providerCatalogDisplayKey(profileId, providerId, stableId));
+        String localValue = providerValue == null ? "" : providerValue;
+        if (display != null && display.providerCache != null) {
+            if (field == com.auras.orbit.metadata.MetadataFieldPolicy.Field.RELEASE_DATE
+                    && TextUtils.isEmpty(localValue)) localValue = display.providerCache.year;
+            if (field == com.auras.orbit.metadata.MetadataFieldPolicy.Field.POSTER
+                    && !hasPosterUrl(localValue)) localValue = display.providerCache.posterUrl;
+        }
+        com.auras.orbit.metadata.MetadataFieldPolicy.Fact providerFact =
+                (field == com.auras.orbit.metadata.MetadataFieldPolicy.Field.POSTER
+                        ? !hasPosterUrl(localValue) : TextUtils.isEmpty(localValue)) ? null
+                        : new com.auras.orbit.metadata.MetadataFieldPolicy.Fact(localValue,
+                                com.auras.orbit.metadata.MetadataFieldPolicy.Origin.PROVIDER, true);
+        com.auras.orbit.metadata.TitleCatalogRecord catalog =
+                display == null ? null : display.catalog;
+        String catalogValue = catalog == null ? ""
+                : field == com.auras.orbit.metadata.MetadataFieldPolicy.Field.TITLE
+                        ? catalog.title
+                : field == com.auras.orbit.metadata.MetadataFieldPolicy.Field.RELEASE_DATE
+                        ? catalog.year
+                : field == com.auras.orbit.metadata.MetadataFieldPolicy.Field.POSTER
+                        ? catalog.posterUrl
+                : field == com.auras.orbit.metadata.MetadataFieldPolicy.Field.BACKDROP
+                        ? catalog.backdropUrl : "";
+        com.auras.orbit.metadata.MetadataFieldPolicy.Fact catalogFact =
+                TextUtils.isEmpty(catalogValue) ? null
+                        : new com.auras.orbit.metadata.MetadataFieldPolicy.Fact(catalogValue,
+                                com.auras.orbit.metadata.MetadataFieldPolicy.Origin.CATALOG, true);
+        return com.auras.orbit.metadata.MetadataFieldPolicy.choose(field, mode,
+                display != null && display.catalogMatchVerified, false,
+                providerFact, catalogFact, null, null);
+    }
+
+    private void requestSavedTitleCatalogCards(String profileId, ShellRoute route,
+            List<SavedTitle> titles, int start, int end) {
+        if (titles == null || start < 0 || end < start || start > titles.size()) return;
+        int safeEnd = Math.min(end, titles.size());
+        ArrayList<OrbitApplication.ProviderCatalogCardSeed> seeds = new ArrayList<>();
+        for (int index = start; index < safeEnd; index++) {
+            SavedTitle title = titles.get(index);
+            MediaKind kind = savedTitleMediaKind(title);
+            if (title == null || kind == MediaKind.UNKNOWN || kind == MediaKind.LIVE
+                    || TextUtils.isEmpty(title.sourceId) || TextUtils.isEmpty(title.stableId)) continue;
+            seeds.add(new OrbitApplication.ProviderCatalogCardSeed(title.sourceId,
+                    new com.auras.orbit.providers.MediaItem(title.stableId, title.title, kind,
+                            title.detailUrl, title.posterUrl, title.year, title.synopsis)));
+        }
+        requestCachedProviderCardCatalogs(profileId, route, seeds);
+    }
+
+    private String savedTitleCardFieldValue(SavedTitle title,
+            com.auras.orbit.metadata.MetadataFieldPolicy.Field field, String providerValue) {
+        if (title == null) return providerValue == null ? "" : providerValue;
+        MediaKind kind = savedTitleMediaKind(title);
+        if (kind != MediaKind.MOVIE && kind != MediaKind.SERIES) {
+            return providerValue == null ? "" : providerValue;
+        }
+        return providerCardFieldValue(
+                profileStore == null || profileStore.getActiveProfile() == null ? ""
+                        : profileStore.getActiveProfile().id,
+                title.sourceId, new com.auras.orbit.providers.MediaItem(title.stableId,
+                        title.title, kind, title.detailUrl, title.posterUrl, title.year,
+                        title.synopsis), field, providerValue);
+    }
+
     private ProviderMediaRailTile createProviderMediaRailTile(ProviderRailItem railItem,
             boolean television, boolean showSourceAttribution,
             boolean expandedHomeGrid) {
         MediaProvider provider = railItem.provider;
         com.auras.orbit.providers.MediaItem item = railItem.item;
+        String profileId = provider == null ? "" : provider.profileScopeId();
+        String providerId = provider == null || provider.descriptor() == null
+                ? "" : provider.descriptor().id;
+        String displayTitle = providerCardFieldValue(profileId, providerId, item,
+                com.auras.orbit.metadata.MetadataFieldPolicy.Field.TITLE, item.title);
+        String displayYear = providerCardFieldValue(profileId, providerId, item,
+                com.auras.orbit.metadata.MetadataFieldPolicy.Field.RELEASE_DATE,
+                homePosterCaptionYear(item));
+        com.auras.orbit.metadata.MetadataFieldPolicy.Fact posterFact =
+                providerCardDisplayFact(profileId, providerId, item.stableId,
+                        com.auras.orbit.metadata.MetadataFieldPolicy.Field.POSTER,
+                        item.posterUrl, orbitApplication.getMetadataMode(profileId));
+        String displayPosterUrl = posterFact == null ? item.posterUrl : posterFact.value;
         boolean homePoster = shellState != null && shellState.getRoute() == ShellRoute.HOME;
+        boolean homePosterStyle = homePoster || shellState != null
+                && shellState.getRoute() == ShellRoute.SEARCH;
         boolean tvHomePoster = provider != null && television && homePoster;
+        boolean tvSearchPoster = provider != null && television && !homePoster
+                && shellState != null && shellState.getRoute() == ShellRoute.SEARCH;
         ProviderMediaRailTile tile = new ProviderMediaRailTile(television,
-                showSourceAttribution, expandedHomeGrid, homePoster);
+                showSourceAttribution, expandedHomeGrid, homePoster, homePosterStyle);
         tile.setFocusable(provider != null);
         tile.setClickable(provider != null);
         if (expandedHomeGrid && homePoster) {
             String kind = item.kind == MediaKind.MOVIE ? "Movie"
                     : item.kind == MediaKind.SERIES ? "Series"
                     : item.kind == MediaKind.LIVE ? "Live" : "Title";
-            StringBuilder accessibilityLabel = new StringBuilder(item.title)
+            StringBuilder accessibilityLabel = new StringBuilder(displayTitle)
                     .append(", ").append(kind);
-            String year = homePosterCaptionYear(item);
+            String year = displayYear;
             if (!TextUtils.isEmpty(year)) accessibilityLabel.append(", ").append(year);
             String score = validHomeFeaturedScore(item.score);
             if (!TextUtils.isEmpty(score)) {
                 accessibilityLabel.append(", rating ").append(score).append(" out of 10");
             }
+            if (television && showSourceAttribution
+                    && isEligibleHomePosterSaveAction(railItem)) {
+                accessibilityLabel.append(", Hold Select to save with Save & organize");
+            }
             tile.setContentDescription(accessibilityLabel.toString());
+        } else if (homePosterStyle && !homePoster) {
+            tile.setContentDescription(providerPosterAccessibilityLabel(displayTitle, displayYear,
+                    item, "from " + (provider == null || provider.descriptor() == null
+                            ? "provider" : safeProviderDisplayName(provider.descriptor().name))));
         } else {
-            tile.setContentDescription(item.title + ", from "
-                    + (provider == null ? "provider" : provider.descriptor().name));
+            String accessibilityLabel = displayTitle + ", from "
+                    + (provider == null ? "provider" : provider.descriptor().name);
+            if (television && showSourceAttribution
+                    && isEligibleHomePosterSaveAction(railItem)) {
+                accessibilityLabel += ", Hold Select to save with Save & organize";
+            }
+            tile.setContentDescription(accessibilityLabel);
         }
         tile.setBackgroundColor(panelColor);
         LinearLayout cardContent = column();
@@ -7224,57 +7599,61 @@ public final class OrbitShellActivity extends Activity implements
         ImageView image = new ImageView(this);
         tile.poster = image;
         image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        boolean hasPoster = hasPosterUrl(item.posterUrl);
+        boolean hasPoster = hasPosterUrl(displayPosterUrl);
         image.setVisibility(hasPoster ? View.VISIBLE : View.GONE);
         art.addView(image, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         if (hasPoster) {
             if (provider != null) {
-                requestProviderArtworkImage(image, provider.profileScopeId(),
-                        provider.descriptor().id, item.posterUrl,
-                        item.posterHeaders, item.posterUrl);
+                boolean catalogPoster = posterFact != null && posterFact.origin
+                        == com.auras.orbit.metadata.MetadataFieldPolicy.Origin.CATALOG;
+                requestProviderArtworkImage(image, profileId, providerId, displayPosterUrl,
+                        catalogPoster ? Collections.emptyMap() : item.posterHeaders,
+                        catalogPoster ? displayPosterUrl : item.posterUrl);
             } else {
-                requestPosterImage(image, item.posterUrl);
+                requestPosterImage(image, displayPosterUrl);
             }
         }
         if (showSourceAttribution && provider != null) {
             tile.saveAction = addHomePosterSaveAction(art, railItem, television);
         }
-        View focusUnderline = tvHomePoster ? addFocusUnderline(art) : null;
+        tile.boundRailItem = railItem;
+        tile.bindHomePosterInteraction(railItem);
+        View focusUnderline = tvHomePoster || tvSearchPoster ? addFocusUnderline(art) : null;
         if (focusUnderline != null) {
             focusUnderline.setTag("home_rail_focus_indicator");
             tile.setHomeFocusIndicator(focusUnderline);
         }
         cardContent.addView(art, fullWidth());
         float titleSizeSp = television
-                ? (homePoster ? 14 : readableTelevisionTextSize(7, TelevisionTextRole.BODY))
+                ? (homePosterStyle ? 14 : readableTelevisionTextSize(7, TelevisionTextRole.BODY))
                 : 10;
-        TextView title = text(item.title, titleSizeSp, textColor, true);
+        TextView title = text(displayTitle, titleSizeSp, textColor, true);
         tile.titleView = title;
         title.setMinLines(2);
         title.setMaxLines(2);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        title.setGravity(Gravity.START
-                | (tvHomePoster ? Gravity.BOTTOM : Gravity.CENTER_VERTICAL));
-        if (television && homePoster) {
+        title.setGravity(TvPosterCaptionTitleGravityPolicy.gravity(television,
+                Gravity.START | Gravity.CENTER_VERTICAL));
+        if (television && homePosterStyle) {
             int captionInset = dp(TV_HOME_CAPTION_HORIZONTAL_INSET_DP);
             title.setPadding(captionInset, 0, captionInset, 0);
-            if (tvHomePoster) title.setBackgroundColor(panelColor);
+            if (tvHomePoster || tvSearchPoster) title.setBackgroundColor(panelColor);
         } else if (!television && expandedHomeGrid) {
             int captionInset = dp(PHONE_HOME_VIEW_ALL_CAPTION_INSET_DP);
             title.setPadding(captionInset, 0, captionInset, 0);
         }
         cardContent.addView(title, fullWidth());
         float metadataSizeSp = television
-                ? (homePoster ? 11 : readableTelevisionTextSize(6, TelevisionTextRole.METADATA))
+                ? (homePosterStyle ? 11 : readableTelevisionTextSize(6, TelevisionTextRole.METADATA))
                 : 8;
-        if (homePoster) {
+        if (homePosterStyle) {
             String kind = item.kind == MediaKind.MOVIE ? "Movie"
                     : item.kind == MediaKind.SERIES ? "Series"
                     : item.kind == MediaKind.LIVE ? "Live" : "Title";
             String score = validHomeFeaturedScore(item.score);
             String rating = TextUtils.isEmpty(score) ? "" : "★ " + score;
-            String year = homePosterCaptionYear(item);
+            String year = displayYear;
             LinearLayout metaRow = new LinearLayout(this);
             metaRow.setOrientation(LinearLayout.HORIZONTAL);
             metaRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -7285,7 +7664,7 @@ public final class OrbitShellActivity extends Activity implements
                 int captionInset = dp(PHONE_HOME_VIEW_ALL_CAPTION_INSET_DP);
                 metaRow.setPadding(captionInset, 0, captionInset, 0);
             }
-            if (tvHomePoster) metaRow.setBackgroundColor(panelColor);
+            if (tvHomePoster || tvSearchPoster) metaRow.setBackgroundColor(panelColor);
             TextView kindLabel = text(kind, metadataSizeSp, secondaryTextColor, false);
             TextView yearLabel = text(year, metadataSizeSp, secondaryTextColor, false);
             TextView ratingLabel = text(rating, metadataSizeSp, secondaryTextColor, false);
@@ -7347,10 +7726,14 @@ public final class OrbitShellActivity extends Activity implements
             meta.setEllipsize(TextUtils.TruncateAt.END);
             cardContent.addView(meta, fullWidth());
         }
-        if (homePoster) {
+        if (homePosterStyle) {
             cardContent.setPadding(0, 0, 0, dp(4));
         }
-        if (provider != null && focusUnderline == null) addFocusLift(tile, 1.05f);
+        if (tvSearchPoster) {
+            addFocusLift(tile, 1.05f, focusUnderline);
+        } else if (provider != null && focusUnderline == null) {
+            addFocusLift(tile, 1.05f);
+        }
         return tile;
     }
 
@@ -7360,8 +7743,11 @@ public final class OrbitShellActivity extends Activity implements
         final boolean showSourceAttribution;
         final boolean expandedHomeGrid;
         final boolean homePoster;
+        final boolean homePosterStyle;
         private View focusIndicator;
         private boolean focusIndicatorRegistered;
+        private int saveAccessibilityActionId;
+        private ProviderRailItem boundRailItem;
         private final View.OnAttachStateChangeListener focusIndicatorAttachListener =
                 new View.OnAttachStateChangeListener() {
                     @Override public void onViewAttachedToWindow(View view) {
@@ -7384,12 +7770,13 @@ public final class OrbitShellActivity extends Activity implements
         View yearRatingSeparator;
 
         ProviderMediaRailTile(boolean television, boolean showSourceAttribution,
-                boolean expandedHomeGrid, boolean homePoster) {
+                boolean expandedHomeGrid, boolean homePoster, boolean homePosterStyle) {
             super(OrbitShellActivity.this);
             this.television = television;
             this.showSourceAttribution = showSourceAttribution;
             this.expandedHomeGrid = expandedHomeGrid;
             this.homePoster = homePoster;
+            this.homePosterStyle = homePosterStyle;
         }
 
         void setHomeFocusIndicator(View indicator) {
@@ -7420,23 +7807,45 @@ public final class OrbitShellActivity extends Activity implements
             setVisibility(View.VISIBLE);
             MediaProvider provider = railItem.provider;
             com.auras.orbit.providers.MediaItem item = railItem.item;
+            boundRailItem = railItem;
+            String profileId = provider == null ? "" : provider.profileScopeId();
+            String providerId = provider == null || provider.descriptor() == null
+                    ? "" : provider.descriptor().id;
+            String displayTitle = providerCardFieldValue(profileId, providerId, item,
+                    com.auras.orbit.metadata.MetadataFieldPolicy.Field.TITLE, item.title);
+            String displayYear = providerCardFieldValue(profileId, providerId, item,
+                    com.auras.orbit.metadata.MetadataFieldPolicy.Field.RELEASE_DATE,
+                    homePosterCaptionYear(item));
             setFocusable(provider != null);
             setClickable(provider != null);
             setBackgroundColor(panelColor);
             if (expandedHomeGrid && homePoster) {
                 String kind = providerRailKindLabel(item.kind);
-                StringBuilder accessibilityLabel = new StringBuilder(item.title)
+                StringBuilder accessibilityLabel = new StringBuilder(displayTitle)
                         .append(", ").append(kind);
-                String year = homePosterCaptionYear(item);
+                String year = displayYear;
                 if (!TextUtils.isEmpty(year)) accessibilityLabel.append(", ").append(year);
                 String score = validHomeFeaturedScore(item.score);
                 if (!TextUtils.isEmpty(score)) {
                     accessibilityLabel.append(", rating ").append(score).append(" out of 10");
                 }
+                if (television && showSourceAttribution
+                        && isEligibleHomePosterSaveAction(railItem)) {
+                    accessibilityLabel.append(", Hold Select to save with Save & organize");
+                }
                 setContentDescription(accessibilityLabel.toString());
+            } else if (homePosterStyle && !homePoster) {
+                setContentDescription(providerPosterAccessibilityLabel(displayTitle, displayYear, item,
+                        "from " + (provider == null || provider.descriptor() == null
+                                ? "provider" : safeProviderDisplayName(provider.descriptor().name))));
             } else {
-                setContentDescription(item.title + ", from "
-                        + (provider == null ? "provider" : provider.descriptor().name));
+                String accessibilityLabel = displayTitle + ", from "
+                        + (provider == null ? "provider" : provider.descriptor().name);
+                if (television && showSourceAttribution
+                        && isEligibleHomePosterSaveAction(railItem)) {
+                    accessibilityLabel += ", Hold Select to save with Save & organize";
+                }
+                setContentDescription(accessibilityLabel);
             }
             if (provider == null) {
                 setTag(null);
@@ -7455,12 +7864,12 @@ public final class OrbitShellActivity extends Activity implements
                 });
             }
 
-            titleView.setText(item.title);
-            if (homePoster) {
+            titleView.setText(displayTitle);
+            if (homePosterStyle) {
                 String kind = providerRailKindLabel(item.kind);
                 String score = validHomeFeaturedScore(item.score);
                 String rating = TextUtils.isEmpty(score) ? "" : "★ " + score;
-                String year = homePosterCaptionYear(item);
+                String year = displayYear;
                 kindLabel.setText(kind);
                 yearLabel.setText(year);
                 if (!TextUtils.isEmpty(rating)) {
@@ -7487,13 +7896,59 @@ public final class OrbitShellActivity extends Activity implements
                 metadataView.setText(metadata);
             }
             bindProviderRailArtwork(provider, item);
-            bindHomePosterSaveAction(saveAction, railItem);
+            bindHomePosterSaveAction(saveAction, railItem, television);
+            bindHomePosterInteraction(railItem);
             registerHomeFocusIndicator();
+        }
+
+        void bindHomePosterInteraction(ProviderRailItem railItem) {
+            clearHomePosterAccessibilityAction();
+            setOnLongClickListener(null);
+            setLongClickable(false);
+            boundRailItem = railItem;
+            if (!television || !homePoster || !showSourceAttribution
+                    || !isEligibleHomePosterSaveAction(railItem)) return;
+            setLongClickable(true);
+            setOnLongClickListener(view -> {
+                ProviderRailItem current = boundRailItem;
+                if (!isEligibleHomePosterSaveAction(current)) return false;
+                String focusTag = current == null ? null : String.valueOf(getTag());
+                showHomeProviderMyListDialog(current.provider, current.item, focusTag, this);
+                return true;
+            });
+            saveAccessibilityActionId = ViewCompat.addAccessibilityAction(this,
+                    "Save & organize", (view, arguments) -> {
+                        ProviderRailItem current = boundRailItem;
+                        if (!isEligibleHomePosterSaveAction(current)) return false;
+                        showHomeProviderMyListDialog(current.provider, current.item,
+                                String.valueOf(getTag()), this);
+                        return true;
+                    });
+        }
+
+        private void clearHomePosterAccessibilityAction() {
+            if (saveAccessibilityActionId == 0) return;
+            ViewCompat.removeAccessibilityAction(this, saveAccessibilityActionId);
+            saveAccessibilityActionId = 0;
+        }
+
+        void refreshSaveCueAfterDialog() {
+            if (boundRailItem != null) {
+                bindHomePosterSaveAction(saveAction, boundRailItem, television);
+            }
         }
 
         private void bindProviderRailArtwork(MediaProvider provider,
                 com.auras.orbit.providers.MediaItem item) {
-            if (!hasPosterUrl(item.posterUrl)) {
+            String profileId = provider == null ? "" : provider.profileScopeId();
+            String providerId = provider == null || provider.descriptor() == null
+                    ? "" : provider.descriptor().id;
+            com.auras.orbit.metadata.MetadataFieldPolicy.Fact posterFact =
+                    providerCardDisplayFact(profileId, providerId, item.stableId,
+                            com.auras.orbit.metadata.MetadataFieldPolicy.Field.POSTER,
+                            item.posterUrl, orbitApplication.getMetadataMode(profileId));
+            String posterUrl = posterFact == null ? item.posterUrl : posterFact.value;
+            if (!hasPosterUrl(posterUrl)) {
                 cancelDeferredArtworkRequest(poster);
                 clearPendingProviderArtworkResult(poster);
                 poster.setTag(null);
@@ -7506,9 +7961,7 @@ public final class OrbitShellActivity extends Activity implements
             fallback.setVisibility(View.VISIBLE);
             String expectedBitmapKey;
             if (provider != null) {
-                String profileId = provider.profileScopeId();
-                String providerId = provider.descriptor().id;
-                String sizedUrl = tmdbArtworkUrlForSlot(item.posterUrl,
+                String sizedUrl = tmdbArtworkUrlForSlot(posterUrl,
                         poster.getWidth(), poster.getHeight(), false);
                 String reference = providerArtworkReference(profileId, providerId, sizedUrl);
                 expectedBitmapKey = TextUtils.isEmpty(reference) ? ""
@@ -7525,21 +7978,30 @@ public final class OrbitShellActivity extends Activity implements
             if (!sameArtwork) poster.setImageDrawable(null);
             if (sameArtwork && poster.getDrawable() != null) return;
             if (provider != null) {
-                requestProviderArtworkImage(poster, provider.profileScopeId(),
-                        provider.descriptor().id, item.posterUrl,
-                        item.posterHeaders, item.posterUrl);
+                boolean catalogPoster = posterFact != null && posterFact.origin
+                        == com.auras.orbit.metadata.MetadataFieldPolicy.Origin.CATALOG;
+                requestProviderArtworkImage(poster, profileId, providerId, posterUrl,
+                        catalogPoster ? Collections.emptyMap() : item.posterHeaders,
+                        catalogPoster ? posterUrl : item.posterUrl);
             } else {
-                requestPosterImage(poster, item.posterUrl);
+                requestPosterImage(poster, posterUrl);
             }
         }
 
         void unbind() {
             unregisterHomeFocusIndicator();
             setOnClickListener(null);
+            setOnLongClickListener(null);
+            setLongClickable(false);
+            clearHomePosterAccessibilityAction();
+            boundRailItem = null;
             setTag(null);
             setContentDescription(null);
             if (saveAction != null) {
                 saveAction.setOnClickListener(null);
+                saveAction.setFocusable(false);
+                saveAction.setFocusableInTouchMode(false);
+                saveAction.setClickable(false);
                 saveAction.setTag(null);
                 saveAction.setContentDescription(null);
                 saveAction.setVisibility(View.GONE);
@@ -7562,6 +8024,26 @@ public final class OrbitShellActivity extends Activity implements
 
     private String homePosterCaptionYear(com.auras.orbit.providers.MediaItem item) {
         return item == null || TextUtils.isEmpty(item.year) ? "" : item.year;
+    }
+
+    private String providerPosterAccessibilityLabel(
+            com.auras.orbit.providers.MediaItem item, String context) {
+        return providerPosterAccessibilityLabel(item == null ? "" : item.title,
+                homePosterCaptionYear(item), item, context);
+    }
+
+    private String providerPosterAccessibilityLabel(String displayTitle, String displayYear,
+            com.auras.orbit.providers.MediaItem item, String context) {
+        StringBuilder label = new StringBuilder(displayTitle == null ? "" : displayTitle)
+                .append(", ").append(providerRailKindLabel(item.kind));
+        String year = displayYear;
+        if (!TextUtils.isEmpty(year)) label.append(", ").append(year);
+        String score = validHomeFeaturedScore(item.score);
+        if (!TextUtils.isEmpty(score)) {
+            label.append(", rating ").append(score).append(" out of 10");
+        }
+        if (!TextUtils.isEmpty(context)) label.append(", ").append(context);
+        return label.toString();
     }
 
     private final class ProviderMediaRailAdapter
@@ -7587,12 +8069,7 @@ public final class OrbitShellActivity extends Activity implements
             this.width = width;
             this.fitSixCardsAcross = fitSixCardsAcross;
             if (fitSixCardsAcross) {
-                int viewportWidthDp = televisionScreenWidthDp() - televisionRailWidthDp()
-                        - 2 * televisionPageHorizontalPaddingDp()
-                        - 2 * TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP;
-                this.tvHomeRailCardSizingPolicy = new TvHomeRailCardSizingPolicy(
-                        dp(Math.max(0, viewportWidthDp)), TV_HOME_POSTERS_VISIBLE_COUNT,
-                        dp(TV_PROVIDER_RAIL_CARD_GAP_DP), dp(1));
+                this.tvHomeRailCardSizingPolicy = newTvHomePosterCardSizingPolicy();
             } else {
                 this.tvHomeRailCardSizingPolicy = null;
             }
@@ -7677,7 +8154,11 @@ public final class OrbitShellActivity extends Activity implements
         private int cardWidthPx;
 
         static boolean shouldFitSixCardsAcross(boolean television, ShellRoute route) {
-            return television && route == ShellRoute.HOME;
+            return television && (route == ShellRoute.HOME || route == ShellRoute.SEARCH);
+        }
+
+        static boolean shouldUpdateForViewport(boolean television, ShellRoute route) {
+            return shouldFitSixCardsAcross(television, route);
         }
 
         TvHomeRailCardSizingPolicy(int availableWidthPx, int visibleCardCount, int cardGapPx,
@@ -7704,6 +8185,12 @@ public final class OrbitShellActivity extends Activity implements
             int totalGapWidthPx = (visibleCardCount - 1) * cardGapPx;
             return Math.max(minimumCardWidthPx,
                     (availableWidthPx - totalGapWidthPx) / visibleCardCount);
+        }
+    }
+
+    static final class TvPosterCaptionTitleGravityPolicy {
+        static int gravity(boolean television, int phoneGravity) {
+            return television ? Gravity.START | Gravity.BOTTOM : phoneGravity;
         }
     }
 
@@ -7864,20 +8351,31 @@ public final class OrbitShellActivity extends Activity implements
         background.addState(new int[] { android.R.attr.state_pressed }, focused);
         background.addState(new int[] {}, normal);
         organize.setBackground(background);
-        organize.setFocusable(true);
-        organize.setClickable(true);
-        addFocusLift(organize, 1.08f);
+        organize.setFocusable(!television);
+        if (television) organize.setFocusableInTouchMode(false);
+        organize.setClickable(!television);
+        organize.setImportantForAccessibility(television
+                ? View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        if (!television) addFocusLift(organize, 1.08f);
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(dp(23), dp(23),
                 Gravity.TOP | Gravity.END);
         params.topMargin = dp(7);
         params.rightMargin = dp(7);
         art.addView(organize, params);
-        bindHomePosterSaveAction(organize, railItem);
+        bindHomePosterSaveAction(organize, railItem, television);
         return organize;
     }
 
-    private void bindHomePosterSaveAction(Button organize, ProviderRailItem railItem) {
+    private void bindHomePosterSaveAction(Button organize, ProviderRailItem railItem,
+            boolean television) {
         if (organize == null) return;
+        organize.setFocusable(!television);
+        if (television) organize.setFocusableInTouchMode(false);
+        organize.setClickable(!television);
+        organize.setImportantForAccessibility(television
+                ? View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         MediaProvider provider = railItem == null ? null : railItem.provider;
         com.auras.orbit.providers.MediaItem item = railItem == null ? null : railItem.item;
         String stableId = item == null ? null : item.stableId;
@@ -7885,17 +8383,19 @@ public final class OrbitShellActivity extends Activity implements
                 || stableId.trim().isEmpty()) {
             organize.setVisibility(View.GONE);
             organize.setOnClickListener(null);
+            organize.setClickable(!television);
             organize.setTag(null);
             organize.setContentDescription(null);
             return;
         }
         Profile active = profileStore == null ? null : profileStore.getActiveProfile();
         String providerProfileId = provider == null ? null : provider.profileScopeId();
-        if (provider == null || active == null
+        if (provider == null || provider.descriptor() == null || active == null
                 || (providerProfileId != null && !TextUtils.equals(providerProfileId, active.id))
-                || !isCurrentProviderUi(providerUiGeneration, active.id, ShellRoute.HOME)) {
+                || !isEligibleHomePosterSaveAction(railItem)) {
             organize.setVisibility(View.GONE);
             organize.setOnClickListener(null);
+            organize.setClickable(!television);
             organize.setTag(null);
             organize.setContentDescription(null);
             return;
@@ -7922,8 +8422,27 @@ public final class OrbitShellActivity extends Activity implements
         background.addState(new int[] { android.R.attr.state_pressed }, focused);
         background.addState(new int[] {}, normal);
         organize.setBackground(background);
-        organize.setOnClickListener(view -> showHomeProviderMyListDialog(
-                provider, item, returnFocusTag));
+        if (television) {
+            organize.setOnClickListener(null);
+            organize.setClickable(false);
+        } else {
+            organize.setOnClickListener(view -> showHomeProviderMyListDialog(
+                    provider, item, returnFocusTag, view));
+            organize.setClickable(true);
+        }
+    }
+
+    private boolean isEligibleHomePosterSaveAction(ProviderRailItem railItem) {
+        MediaProvider provider = railItem == null ? null : railItem.provider;
+        com.auras.orbit.providers.MediaItem item = railItem == null ? null : railItem.item;
+        Profile active = profileStore == null ? null : profileStore.getActiveProfile();
+        if (provider == null || provider.descriptor() == null || item == null
+                || item.kind == MediaKind.LIVE || TextUtils.isEmpty(item.stableId)
+                || item.stableId.trim().isEmpty() || active == null) return false;
+        String providerProfileId = provider.profileScopeId();
+        return (providerProfileId == null || TextUtils.equals(providerProfileId, active.id))
+                && isCurrentProviderUi(providerUiGeneration, active.id, ShellRoute.HOME)
+                && isProviderAvailableForProfile(active.id, provider);
     }
 
     private MediaProvider findProvider(String profileId, String providerId) {
@@ -9057,6 +9576,7 @@ public final class OrbitShellActivity extends Activity implements
         providerDetailsSavedDecisionReadComplete = false;
         providerDetailsSavedDecisionReadSucceeded = false;
         providerDetailsCatalogLookupPending = false;
+        providerDetailsCatalogFromProviderId = false;
         providerDetailsCatalog = null;
         providerCatalogDisplayGeneration++;
         providerDisplayReadGeneration++;
@@ -9240,6 +9760,7 @@ public final class OrbitShellActivity extends Activity implements
                                         ? null : providerDetailsSelectedEpisode.season;
                                 applySavedProviderTitlePlaybackSelection(providerDetailsItem);
                             }
+                            refreshProviderDisplaySnapshot();
                         }
                         updateProviderDetailsStatusForLoadedItem(provider);
                     } else {
@@ -9464,6 +9985,7 @@ public final class OrbitShellActivity extends Activity implements
             providerDetailsSavedDecisionReadComplete = false;
             providerDetailsSavedDecisionReadSucceeded = false;
             providerDetailsCatalogLookupPending = false;
+            providerDetailsCatalogFromProviderId = false;
             providerDetailsResumeTitle = null;
             providerDetailsSavedPlaybackProgress = null;
             providerDetailsContinueWatchingFallbackTitle = null;
@@ -9519,6 +10041,7 @@ public final class OrbitShellActivity extends Activity implements
         providerDetailsSavedDecisionReadComplete = false;
         providerDetailsSavedDecisionReadSucceeded = false;
         providerDetailsCatalogLookupPending = false;
+        providerDetailsCatalogFromProviderId = false;
         providerDetailsCatalog = null;
         providerDetailsTmdbEpisodeArtwork = Collections.emptyMap();
         providerCatalogDisplayGeneration++;
@@ -10841,12 +11364,26 @@ public final class OrbitShellActivity extends Activity implements
                     providerDetailsSavedDecisionReadSucceeded = snapshot != null
                             && snapshot.tmdbDecisionReadSucceeded;
                     providerDetailsCatalog = null;
+                    providerDetailsCatalogFromProviderId = false;
                     final int catalogGeneration = ++providerCatalogDisplayGeneration;
                     final com.auras.orbit.metadata.store.OrbitMetadataUserDecisions.TmdbLink link =
                             snapshot == null ? null : snapshot.tmdbLink;
-                    providerDetailsCatalogLookupPending = link != null && !link.rejected
+                    final com.auras.orbit.providers.MediaItem metadataDetails =
+                            providerDetailsItem;
+                    final boolean hasManualCatalogLink = link != null && !link.rejected
                             && link.id > 0 && providerDetailsSeedItem != null
                             && providerDetailsSeedItem.kind.name().equals(link.kind);
+                    final boolean canResolveProviderIdentity = snapshot != null
+                            && snapshot.tmdbDecisionReadSucceeded && link == null
+                            && providerDetailsSeedItem != null && metadataDetails != null
+                            && metadataDetails.stableId.equals(providerDetailsSeedItem.stableId)
+                            && metadataDetails.kind == providerDetailsSeedItem.kind
+                            && (metadataDetails.kind == MediaKind.MOVIE
+                                    || metadataDetails.kind == MediaKind.SERIES)
+                            && metadataDetails.imdbId != null
+                            && metadataDetails.imdbId.matches("tt[0-9]{7,8}");
+                    providerDetailsCatalogLookupPending = hasManualCatalogLink
+                            || canResolveProviderIdentity;
                     renderProviderResultsPreservingViewport();
                     if (snapshot != null && snapshot.tmdbDecisionReadSucceeded
                             && link != null && !link.rejected && link.id > 0
@@ -10863,7 +11400,7 @@ public final class OrbitShellActivity extends Activity implements
                                     renderProviderResultsPreservingViewport();
                                 });
                     }
-                    if (providerDetailsCatalogLookupPending) {
+                    if (hasManualCatalogLink) {
                         try {
                             orbitApplication.loadVerifiedTmdbTitle(link, catalog -> {
                                 if (providerCatalogDisplayGeneration != catalogGeneration
@@ -10875,6 +11412,35 @@ public final class OrbitShellActivity extends Activity implements
                                 if (catalog != null && catalog.catalogId == link.id
                                         && link.kind.equals(catalog.kind)) {
                                     providerDetailsCatalog = catalog;
+                                    rememberProviderCatalogCard(profileId,
+                                            provider.descriptor().id,
+                                            providerDetailsSeedItem.stableId, catalog, snapshot);
+                                }
+                                providerDetailsCatalogFromProviderId = false;
+                                renderProviderResultsPreservingViewport();
+                            });
+                        } catch (RuntimeException failure) {
+                            providerDetailsCatalogLookupPending = false;
+                            renderProviderResultsPreservingViewport();
+                        }
+                    } else if (canResolveProviderIdentity) {
+                        try {
+                            orbitApplication.loadProviderTmdbTitleFromImdb(profileId,
+                                    provider.descriptor().id, providerDetailsSeedItem,
+                                    metadataDetails, link, catalog -> {
+                                if (providerCatalogDisplayGeneration != catalogGeneration
+                                        || providerDisplayReadGeneration != readGeneration
+                                        || providerDetailsDisplaySnapshot != snapshot
+                                        || !isCurrentProviderDetails(detailsGeneration,
+                                                uiGeneration, provider, profileId, route)) return;
+                                providerDetailsCatalogLookupPending = false;
+                                if (catalog != null && catalog.catalogId > 0
+                                        && metadataDetails.kind.name().equals(catalog.kind)) {
+                                    providerDetailsCatalog = catalog;
+                                    providerDetailsCatalogFromProviderId = true;
+                                    rememberProviderCatalogCard(profileId,
+                                            provider.descriptor().id,
+                                            providerDetailsSeedItem.stableId, catalog, snapshot);
                                 }
                                 renderProviderResultsPreservingViewport();
                             });
@@ -10908,9 +11474,26 @@ public final class OrbitShellActivity extends Activity implements
                 currentDetails, historical, snapshot != null && snapshot.cache != null
                         && snapshot.cache.fresh, listing, catalogText, policyField,
                 orbitApplication.getMetadataMode(providerDetailsProfileId),
-                catalog != null && snapshot != null && snapshot.tmdbLink != null
-                        && !snapshot.tmdbLink.rejected && catalog.catalogId == snapshot.tmdbLink.id
-                        && catalog.kind.equals(snapshot.tmdbLink.kind));
+                isVerifiedProviderDetailsCatalog(catalog, snapshot));
+    }
+
+    private boolean isVerifiedProviderDetailsCatalog(
+            com.auras.orbit.metadata.TitleCatalogRecord catalog,
+            OrbitApplication.MetadataDisplaySnapshot snapshot) {
+        if (catalog == null || catalog.catalogId <= 0 || snapshot == null
+                || !snapshot.tmdbDecisionReadSucceeded) return false;
+        com.auras.orbit.metadata.store.OrbitMetadataUserDecisions.TmdbLink link =
+                snapshot.tmdbLink;
+        if (link != null) {
+            return !link.rejected && link.id == catalog.catalogId
+                    && TextUtils.equals(link.kind, catalog.kind);
+        }
+        return providerDetailsCatalogFromProviderId
+                && providerDetailsSeedItem != null
+                && providerDetailsItem != null
+                && providerDetailsSeedItem.kind == providerDetailsItem.kind
+                && providerDetailsItem.stableId.equals(providerDetailsSeedItem.stableId)
+                && providerDetailsItem.kind.name().equals(catalog.kind);
     }
 
     private void openProviderDisplayCorrections() {
@@ -11106,7 +11689,11 @@ public final class OrbitShellActivity extends Activity implements
                 providerDetailsSeedItem, id, reject, saved -> {
                     if (!isCurrentProviderDetails(generation, uiGeneration,
                             provider, profileId, route)) return;
-                    if (saved) refreshProviderDisplaySnapshot();
+                    if (saved) {
+                        invalidateProviderCatalogCard(profileId, provider.descriptor().id,
+                                providerDetailsSeedItem.stableId);
+                        refreshProviderDisplaySnapshot();
+                    }
                     else Toast.makeText(this, "Could not save the TMDB link.", Toast.LENGTH_LONG).show();
                 });
     }
@@ -11131,6 +11718,8 @@ public final class OrbitShellActivity extends Activity implements
                                 Toast.LENGTH_LONG).show();
                         return;
                     }
+                    invalidateProviderCatalogCard(profileId, provider.descriptor().id,
+                            seed.stableId);
                     refreshProviderDisplaySnapshot();
                 });
     }
@@ -11149,7 +11738,11 @@ public final class OrbitShellActivity extends Activity implements
                 seed, field, undone -> {
                     if (!isCurrentProviderDetails(detailsGeneration, uiGeneration,
                             provider, profileId, route)) return;
-                    if (undone) refreshProviderDisplaySnapshot();
+                    if (undone) {
+                        invalidateProviderCatalogCard(profileId, provider.descriptor().id,
+                                seed.stableId);
+                        refreshProviderDisplaySnapshot();
+                    }
                     else Toast.makeText(this, "No matching display edit to undo.",
                             Toast.LENGTH_SHORT).show();
                 });
@@ -11328,7 +11921,12 @@ public final class OrbitShellActivity extends Activity implements
         String overview = displayedOverview.text;
         if (displayedOverview.provenance
                 == com.auras.orbit.metadata.MetadataDisplayProjection.Provenance.CATALOG) {
-            TextView catalogNote = text("TMDB metadata · explicitly linked",
+            String provenanceLabel = providerDetailsCatalogFromProviderId
+                    && providerDetailsDisplaySnapshot != null
+                    && providerDetailsDisplaySnapshot.tmdbLink == null
+                    ? "TMDB metadata · matched by provider ID"
+                    : "TMDB metadata · explicitly linked";
+            TextView catalogNote = text(provenanceLabel,
                     readableTelevisionTextSize(television ? 10 : 11,
                             TelevisionTextRole.SUPPORTING), secondaryTextColor, false);
             catalogNote.setTag("provider_details_catalog_provenance");
@@ -13401,11 +13999,18 @@ public final class OrbitShellActivity extends Activity implements
 
     private void addProviderActorCreditGrid(LinearLayout page, ActorMetadata metadata,
             PageWindow.Window window, boolean television) {
-        int columns = television ? 4 : 2;
-        int gap = dp(television ? 12 : 9);
+        int columns = television ? TV_HOME_POSTERS_VISIBLE_COUNT : 2;
+        int gap = dp(television ? TV_PROVIDER_RAIL_CARD_GAP_DP : 9);
+        int cardWidth = television ? newTvHomePosterCardSizingPolicy().getCardWidthPx() : 0;
         LinearLayout grid = column();
         grid.setTag("provider_actor_credit_grid");
         grid.setFocusable(false);
+        if (television) {
+            int railInset = dp(TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP
+                    + televisionHomePageHorizontalPaddingDp()
+                    - televisionPageHorizontalPaddingDp());
+            grid.setPadding(railInset, 0, railInset, 0);
+        }
         for (int index = window.start; index < window.end; index += columns) {
             LinearLayout row = new LinearLayout(this);
             row.setGravity(Gravity.TOP);
@@ -13414,15 +14019,16 @@ public final class OrbitShellActivity extends Activity implements
                 if (creditIndex < window.end) {
                     ActorMetadata.Credit credit = metadata.credits.get(creditIndex);
                     LinearLayout card = createProviderActorCreditCard(
-                            credit, creditIndex, television);
+                            credit, creditIndex, television, cardWidth);
                     LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                            television ? cardWidth : 0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, television ? 0f : 1f);
                     if (columnIndex > 0) params.leftMargin = gap;
                     row.addView(card, params);
                 } else {
                     View spacer = new View(this);
                     LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                            0, 1, 1f);
+                            television ? cardWidth : 0, 1, television ? 0f : 1f);
                     if (columnIndex > 0) params.leftMargin = gap;
                     row.addView(spacer, params);
                 }
@@ -13434,7 +14040,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private LinearLayout createProviderActorCreditCard(ActorMetadata.Credit credit,
-            int creditIndex, boolean television) {
+            int creditIndex, boolean television, int televisionCardWidthPx) {
         LinearLayout card = column();
         card.setFocusable(true);
         card.setFocusableInTouchMode(television);
@@ -13447,7 +14053,8 @@ public final class OrbitShellActivity extends Activity implements
                 + ". Find on enabled providers.";
         card.setContentDescription(description);
         card.setOnClickListener(view -> searchProviderActorCredit(creditIndex, credit));
-        AspectRatioFrameLayout poster = new AspectRatioFrameLayout(this, 2f / 3f);
+        FrameLayout poster = television ? new FrameLayout(this)
+                : new AspectRatioFrameLayout(this, 2f / 3f);
         poster.setBackgroundColor(raisedColor);
         poster.setTag("provider_actor_credit_poster_" + creditIndex);
         TextView fallback = text("▧", television ? 22 : 20, quietColor, true);
@@ -13467,30 +14074,47 @@ public final class OrbitShellActivity extends Activity implements
         }
         View posterFocusUnderline = television ? addFocusUnderline(poster,
                 Color.rgb(0xF2, 0x4D, 0x4D)) : null;
-        card.addView(poster, fullWidth());
+        card.addView(poster, television
+                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                        Math.round(televisionCardWidthPx * 1.5f))
+                : fullWidth());
         addFocusLift(card, television ? 1.04f : 1.025f, posterFocusUnderline);
 
-        TextView title = text(credit.title, television ? 8 : 11, textColor, true,
-                TelevisionTextRole.BODY);
+        TextView title = text(credit.title, television ? 14 : 11, textColor, true);
         title.setMinLines(2);
         title.setMaxLines(2);
-        title.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        title.setGravity(TvPosterCaptionTitleGravityPolicy.gravity(television,
+                Gravity.START | Gravity.CENTER_VERTICAL));
         title.setEllipsize(TextUtils.TruncateAt.END);
+        if (television) {
+            int captionInset = dp(TV_HOME_CAPTION_HORIZONTAL_INSET_DP);
+            title.setPadding(captionInset, 0, captionInset, 0);
+        }
         title.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         card.addView(title, fullWidth());
 
         String detail = type + (TextUtils.isEmpty(credit.year) ? "" : " · " + credit.year);
-        TextView kindAndYear = text(detail, television ? 6 : 9, secondaryTextColor, false,
-                TelevisionTextRole.METADATA);
+        TextView kindAndYear = text(detail, television ? 11 : 9, secondaryTextColor, false);
         kindAndYear.setSingleLine(true);
         kindAndYear.setEllipsize(TextUtils.TruncateAt.END);
+        if (television) {
+            int captionInset = dp(TV_HOME_CAPTION_HORIZONTAL_INSET_DP);
+            kindAndYear.setPadding(captionInset, 0, captionInset, 0);
+        }
         kindAndYear.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         card.addView(kindAndYear, fullWidth());
         if (!TextUtils.isEmpty(credit.role)) {
-            TextView role = text(credit.role, television ? 6 : 9, secondaryTextColor, false,
-                    TelevisionTextRole.SUPPORTING);
-            role.setMinLines(2);
-            role.setMaxLines(2);
+            TextView role = text(credit.role, television ? 10 : 9,
+                    secondaryTextColor, false);
+            if (television) {
+                role.setSingleLine(true);
+                role.setMaxLines(1);
+                int captionInset = dp(TV_HOME_CAPTION_HORIZONTAL_INSET_DP);
+                role.setPadding(captionInset, 0, captionInset, 0);
+            } else {
+                role.setMinLines(2);
+                role.setMaxLines(2);
+            }
             role.setEllipsize(TextUtils.TruncateAt.END);
             role.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             card.addView(role, fullWidth());
@@ -13777,11 +14401,30 @@ public final class OrbitShellActivity extends Activity implements
         return "https://image.tmdb.org/t/p/w500" + path;
     }
 
+    private TvHomeRailCardSizingPolicy newTvHomePosterCardSizingPolicy() {
+        int viewportWidthDp = televisionScreenWidthDp() - televisionRailWidthDp()
+                - 2 * televisionHomePageHorizontalPaddingDp()
+                - 2 * TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP;
+        return new TvHomeRailCardSizingPolicy(dp(Math.max(0, viewportWidthDp)),
+                TV_HOME_POSTERS_VISIBLE_COUNT, dp(TV_PROVIDER_RAIL_CARD_GAP_DP), dp(1));
+    }
+
     private void addProviderRelatedTitles(LinearLayout parent, boolean television) {
         if (providerDetailsItem == null || providerDetailsProvider == null
                 || (providerDetailsItem.kind != MediaKind.MOVIE
                         && providerDetailsItem.kind != MediaKind.SERIES)
                 || providerDetailsItem.relatedTitles.isEmpty()) return;
+        String similarProviderId = providerDetailsProvider.descriptor() == null
+                ? "" : providerDetailsProvider.descriptor().id;
+        ArrayList<OrbitApplication.ProviderCatalogCardSeed> catalogSeeds = new ArrayList<>();
+        for (com.auras.orbit.providers.MediaItem recommendation
+                : providerDetailsItem.relatedTitles) {
+            if (recommendation != null) catalogSeeds.add(
+                    new OrbitApplication.ProviderCatalogCardSeed(
+                            similarProviderId, recommendation));
+        }
+        requestCachedProviderCardCatalogs(providerDetailsProfileId, providerDetailsRoute,
+                catalogSeeds);
         View sectionDivider = new View(this);
         sectionDivider.setBackgroundColor(accentColor);
         sectionDivider.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -13794,9 +14437,18 @@ public final class OrbitShellActivity extends Activity implements
         scroller.setHorizontalScrollBarEnabled(false);
         scroller.setClipToPadding(false);
         scroller.setContentDescription("Similar titles carousel");
-        scroller.setPadding(dp(5), dp(3), dp(5), dp(10));
+        int railEdgePaddingDp = television && shellState.getRoute() == ShellRoute.SEARCH
+                ? televisionSearchPosterRailHorizontalPaddingDp()
+                : television ? TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP : 5;
+        int railEdgePadding = dp(railEdgePaddingDp);
+        scroller.setPadding(railEdgePadding, dp(3), railEdgePadding, dp(10));
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
+        TvHomeRailCardSizingPolicy televisionSizing = television
+                ? newTvHomePosterCardSizingPolicy() : null;
+        int cardWidth = televisionSizing == null ? dp(114)
+                : televisionSizing.getCardWidthPx();
+        int cardGap = dp(television ? TV_PROVIDER_RAIL_CARD_GAP_DP : 9);
         int index = 0;
         for (com.auras.orbit.providers.MediaItem recommendation : providerDetailsItem.relatedTitles) {
             if (recommendation == null
@@ -13804,128 +14456,143 @@ public final class OrbitShellActivity extends Activity implements
                             && recommendation.kind != MediaKind.SERIES)
                     || TextUtils.isEmpty(recommendation.title)
                     || TextUtils.isEmpty(recommendation.detailUrl)) continue;
+            String displayTitle = providerCardFieldValue(providerDetailsProfileId,
+                    similarProviderId, recommendation,
+                    com.auras.orbit.metadata.MetadataFieldPolicy.Field.TITLE,
+                    recommendation.title);
+            String displayYear = providerCardFieldValue(providerDetailsProfileId,
+                    similarProviderId, recommendation,
+                    com.auras.orbit.metadata.MetadataFieldPolicy.Field.RELEASE_DATE,
+                    homePosterCaptionYear(recommendation));
+            com.auras.orbit.metadata.MetadataFieldPolicy.Fact posterFact =
+                    providerCardDisplayFact(providerDetailsProfileId, similarProviderId,
+                            recommendation.stableId,
+                            com.auras.orbit.metadata.MetadataFieldPolicy.Field.POSTER,
+                            recommendation.posterUrl,
+                            orbitApplication.getMetadataMode(providerDetailsProfileId));
+            String displayPosterUrl = posterFact == null
+                    ? recommendation.posterUrl : posterFact.value;
             FrameLayout card = new FrameLayout(this);
-            int cardWidth = dp(114);
-            int cardHeight = dp(180);
             card.setFocusable(true);
             card.setClickable(true);
             card.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
             String cardTag = "provider_similar_" + index;
             card.setTag(cardTag);
-            String description = recommendation.title;
-            if (!TextUtils.isEmpty(recommendation.year)) description += ", " + recommendation.year;
-            card.setContentDescription(description + ", similar title");
+            card.setContentDescription(providerPosterAccessibilityLabel(displayTitle, displayYear,
+                    recommendation, "similar title"));
             final MediaProvider sourceProvider = providerDetailsProvider;
             final String returnFocusTag = providerDetailsReturnFocusTag;
             card.setOnClickListener(view -> openProviderRelatedTitle(
                     sourceProvider, recommendation, television, returnFocusTag));
-            View focusUnderline = null;
+            LinearLayout cardContent = column();
+            cardContent.setBackgroundColor(panelColor);
+            cardContent.setPadding(0, 0, 0, dp(4));
+            AspectRatioFrameLayout artwork = new AspectRatioFrameLayout(this, 2f / 3f);
+            artwork.setBackgroundColor(raisedColor);
+            View fallback;
             if (television) {
-                LinearLayout cardContent = column();
-                cardContent.setBackgroundColor(panelColor);
-                cardContent.setPadding(0, 0, 0, dp(4));
-                AspectRatioFrameLayout artwork = new AspectRatioFrameLayout(this, 2f / 3f);
-                artwork.setBackgroundColor(raisedColor);
-                TextView fallback = text("▧", 20, quietColor, true);
-                fallback.setGravity(Gravity.CENTER);
-                fallback.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                artwork.addView(fallback, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                if (hasPosterUrl(recommendation.posterUrl)) {
-                    ImageView poster = new ImageView(this);
-                    poster.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                    poster.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                    artwork.addView(poster, new FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT));
-                    requestProviderArtworkImage(poster, providerDetailsProfileId,
-                            sourceProvider.descriptor().id, recommendation.posterUrl,
-                            recommendation.posterHeaders, recommendation.posterUrl);
-                }
-                focusUnderline = addFocusUnderline(artwork);
-                cardContent.addView(artwork, fullWidth());
-
-                TextView title = text(recommendation.title, 16, textColor, true);
-                title.setSingleLine(true);
-                title.setEllipsize(TextUtils.TruncateAt.END);
-                title.setGravity(Gravity.START | Gravity.BOTTOM);
-                title.setPadding(dp(TV_HOME_CAPTION_HORIZONTAL_INSET_DP), 0,
-                        dp(TV_HOME_CAPTION_HORIZONTAL_INSET_DP), 0);
-                title.setBackgroundColor(panelColor);
-                title.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                cardContent.addView(title, fullWidth());
-
-                String metadata = !TextUtils.isEmpty(recommendation.year)
-                        ? recommendation.year
-                        : recommendation.kind == MediaKind.MOVIE ? "Movie" : "Series";
-                TextView year = text(metadata, 11, secondaryTextColor, false);
-                year.setSingleLine(true);
-                year.setEllipsize(TextUtils.TruncateAt.END);
-                year.setPadding(dp(TV_HOME_CAPTION_HORIZONTAL_INSET_DP), 0,
-                        dp(TV_HOME_CAPTION_HORIZONTAL_INSET_DP), 0);
-                year.setBackgroundColor(panelColor);
-                year.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                cardContent.addView(year, fullWidth());
-                card.addView(cardContent, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT));
+                TextView tvFallback = text("▧", 20, quietColor, true);
+                tvFallback.setGravity(Gravity.CENTER);
+                fallback = tvFallback;
             } else {
-                FrameLayout artwork = new FrameLayout(this);
-                ProviderSimilarFallbackArtView fallbackArt =
-                        new ProviderSimilarFallbackArtView(this, index);
-                fallbackArt.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                artwork.addView(fallbackArt, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
-                if (hasPosterUrl(recommendation.posterUrl)) {
-                    ImageView poster = new ImageView(this);
-                    poster.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                    poster.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                    artwork.addView(poster, new FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT));
-                    requestProviderArtworkImage(poster, providerDetailsProfileId,
-                            sourceProvider.descriptor().id, recommendation.posterUrl,
-                            recommendation.posterHeaders, recommendation.posterUrl);
-                }
-                View shade = new ProviderSimilarShadeView(this);
-                shade.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                artwork.addView(shade, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
-                LinearLayout copy = column();
-                copy.setGravity(Gravity.BOTTOM);
-                copy.setPadding(dp(6), dp(8), dp(6), dp(8));
-                TextView title = text(recommendation.title, 8, textColor, true);
-                title.setSingleLine(true);
-                title.setEllipsize(TextUtils.TruncateAt.END);
-                title.setShadowLayer(dp(5), 0, dp(1), 0xcc000000);
-                title.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                copy.addView(title, fullWidth());
-                if (!TextUtils.isEmpty(recommendation.year)) {
-                    addSpace(copy, 4);
-                    TextView year = text(recommendation.year, 6.5f, secondaryTextColor, false);
-                    year.setSingleLine(true);
-                    year.setEllipsize(TextUtils.TruncateAt.END);
-                    year.setShadowLayer(dp(5), 0, dp(1), 0xcc000000);
-                    year.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                    copy.addView(year, fullWidth());
-                }
-                artwork.addView(copy, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
-                card.addView(artwork, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
+                fallback = new ProviderSimilarFallbackArtView(this, index);
             }
+            fallback.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            artwork.addView(fallback, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            if (hasPosterUrl(displayPosterUrl)) {
+                ImageView poster = new ImageView(this);
+                poster.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                poster.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                artwork.addView(poster, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+                boolean catalogPoster = posterFact != null && posterFact.origin
+                        == com.auras.orbit.metadata.MetadataFieldPolicy.Origin.CATALOG;
+                requestProviderArtworkImage(poster, providerDetailsProfileId,
+                        similarProviderId, displayPosterUrl,
+                        catalogPoster ? Collections.emptyMap() : recommendation.posterHeaders,
+                        catalogPoster ? displayPosterUrl : recommendation.posterUrl);
+            }
+            View focusUnderline = television ? addFocusUnderline(artwork) : null;
+            cardContent.addView(artwork, fullWidth());
+
+            TextView title = text(displayTitle, television ? 14 : 10,
+                    textColor, true);
+            title.setMinLines(2);
+            title.setMaxLines(2);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            title.setGravity(TvPosterCaptionTitleGravityPolicy.gravity(television,
+                    Gravity.START | Gravity.CENTER_VERTICAL));
+            int captionInset = television ? dp(TV_HOME_CAPTION_HORIZONTAL_INSET_DP) : 0;
+            title.setPadding(captionInset, 0, captionInset, 0);
+            if (television) title.setBackgroundColor(panelColor);
+            title.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            cardContent.addView(title, fullWidth());
+
+            String kind = providerRailKindLabel(recommendation.kind);
+            String year = displayYear;
+            String score = validHomeFeaturedScore(recommendation.score);
+            String rating = TextUtils.isEmpty(score) ? "" : "★ " + score;
+            LinearLayout metadata = new LinearLayout(this);
+            metadata.setOrientation(LinearLayout.HORIZONTAL);
+            metadata.setGravity(Gravity.CENTER_VERTICAL);
+            metadata.setPadding(captionInset, 0, captionInset, 0);
+            if (television) metadata.setBackgroundColor(panelColor);
+            float metadataSizeSp = television ? 11 : 8;
+            TextView kindLabel = text(kind, metadataSizeSp, secondaryTextColor, false);
+            TextView yearLabel = text(year, metadataSizeSp, secondaryTextColor, false);
+            TextView ratingLabel = text(rating, metadataSizeSp, secondaryTextColor, false);
+            kindLabel.setSingleLine(true);
+            yearLabel.setSingleLine(true);
+            ratingLabel.setSingleLine(true);
+            kindLabel.setEllipsize(TextUtils.TruncateAt.END);
+            yearLabel.setEllipsize(TextUtils.TruncateAt.END);
+            ratingLabel.setEllipsize(TextUtils.TruncateAt.END);
+            kindLabel.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            yearLabel.setGravity(Gravity.CENTER);
+            ratingLabel.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            if (!TextUtils.isEmpty(rating)) {
+                SpannableString styledRating = new SpannableString(rating);
+                styledRating.setSpan(new ForegroundColorSpan(EPISODE_RATING_STAR_COLOR), 0, 1,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ratingLabel.setText(styledRating);
+            }
+            metadata.addView(kindLabel, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            int separatorSlotWidthDp = 8;
+            int separatorSizeDp = 3;
+            boolean hasYear = !TextUtils.isEmpty(year);
+            boolean hasRating = !TextUtils.isEmpty(rating);
+            View kindYearSeparator = hasYear
+                    ? centeredDotSeparator(Color.rgb(0x79, 0x9b, 0x95), separatorSizeDp)
+                    : new View(this);
+            metadata.addView(kindYearSeparator, new LinearLayout.LayoutParams(
+                    dp(separatorSlotWidthDp), dp(separatorSizeDp)));
+            metadata.addView(yearLabel, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            View yearRatingSeparator = hasYear && hasRating
+                    ? centeredDotSeparator(Color.rgb(0x79, 0x9b, 0x95), separatorSizeDp)
+                    : new View(this);
+            metadata.addView(yearRatingSeparator, new LinearLayout.LayoutParams(
+                    dp(separatorSlotWidthDp), dp(separatorSizeDp)));
+            metadata.addView(ratingLabel, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            cardContent.addView(metadata, fullWidth());
+            card.addView(cardContent, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
             addFocusLift(card, television ? 1.05f : 1.035f, focusUnderline);
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(cardWidth,
-                    television ? ViewGroup.LayoutParams.WRAP_CONTENT : cardHeight);
-            params.rightMargin = dp(10);
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            params.rightMargin = cardGap;
             row.addView(card, params);
             index++;
         }
         if (row.getChildCount() == 0) return;
+        // Similar titles keep the same poster width as Home. Their details-page viewport can
+        // be narrower (for example, when opened from Search), so let this rail scroll instead
+        // of resizing its cards to fit the available width.
         scroller.addView(row, new HorizontalScrollView.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         parent.addView(scroller, fullWidth());
@@ -14782,6 +15449,12 @@ public final class OrbitShellActivity extends Activity implements
 
     private void showHomeProviderMyListDialog(MediaProvider provider,
             com.auras.orbit.providers.MediaItem item, String returnFocusTag) {
+        showHomeProviderMyListDialog(provider, item, returnFocusTag, null);
+    }
+
+    private void showHomeProviderMyListDialog(MediaProvider provider,
+            com.auras.orbit.providers.MediaItem item, String returnFocusTag,
+            View returnFocusView) {
         Profile active = profileStore == null ? null : profileStore.getActiveProfile();
         int uiGeneration = providerUiGeneration;
         if (provider == null || item == null || item.kind == MediaKind.LIVE || active == null
@@ -14789,7 +15462,7 @@ public final class OrbitShellActivity extends Activity implements
                 || !isCurrentProviderUi(uiGeneration, active.id, ShellRoute.HOME)
                 || !isProviderAvailableForProfile(active.id, provider)) return;
         showProviderMyListDialog(provider, item, active.id, providerDetailsGeneration,
-                uiGeneration, ShellRoute.HOME, returnFocusTag, null, false);
+                uiGeneration, ShellRoute.HOME, returnFocusTag, null, false, returnFocusView);
     }
 
     private boolean isCurrentProviderMyListContext(boolean detailsContext, int detailsGeneration,
@@ -14806,6 +15479,15 @@ public final class OrbitShellActivity extends Activity implements
             com.auras.orbit.providers.MediaItem item, String profileId, int detailsGeneration,
             int uiGeneration, ShellRoute route, String returnTag,
             com.auras.orbit.providers.MediaItem fallbackArtworkItem, boolean detailsContext) {
+        showProviderMyListDialog(provider, item, profileId, detailsGeneration, uiGeneration,
+                route, returnTag, fallbackArtworkItem, detailsContext, null);
+    }
+
+    private void showProviderMyListDialog(MediaProvider provider,
+            com.auras.orbit.providers.MediaItem item, String profileId, int detailsGeneration,
+            int uiGeneration, ShellRoute route, String returnTag,
+            com.auras.orbit.providers.MediaItem fallbackArtworkItem, boolean detailsContext,
+            View returnFocusView) {
         Profile active = profileStore == null ? null : profileStore.getActiveProfile();
         if (provider == null || item == null || active == null || item.kind == MediaKind.LIVE
                 || !active.id.equals(profileId)
@@ -14916,11 +15598,31 @@ public final class OrbitShellActivity extends Activity implements
         dialog.setOnDismissListener(ignored -> {
             if (isCurrentProviderMyListContext(detailsContext, detailsGeneration,
                     uiGeneration, provider, profileId, route)) {
+                if (!detailsContext && isViewInsideExpandedHomeRailDialog(returnFocusView)) {
+                    if (returnFocusView instanceof ProviderMediaRailTile) {
+                        ((ProviderMediaRailTile) returnFocusView).refreshSaveCueAfterDialog();
+                    }
+                    returnFocusView.post(() -> {
+                        if (isViewInsideExpandedHomeRailDialog(returnFocusView)
+                                && returnFocusView.isFocusable()) {
+                            returnFocusView.requestFocus();
+                        }
+                    });
+                    return;
+                }
                 pendingFocusTag = returnTag;
                 renderProviderResultsPreservingViewport();
             }
         });
         dialog.show();
+    }
+
+    private boolean isViewInsideExpandedHomeRailDialog(View candidate) {
+        AlertDialog expanded = expandedHomeRailDialog;
+        Window window = expanded == null ? null : expanded.getWindow();
+        return candidate != null && expanded != null && expanded.isShowing()
+                && window != null && candidate.isAttachedToWindow()
+                && candidate.getRootView() == window.getDecorView();
     }
 
     private ArrayList<ArtworkRepository.Candidate> providerPosterCandidates(String profileId,
@@ -14937,13 +15639,18 @@ public final class OrbitShellActivity extends Activity implements
             com.auras.orbit.metadata.store.OrbitMetadataUserDecisions.TmdbLink link =
                     providerDetailsDisplaySnapshot.tmdbLink;
             com.auras.orbit.providers.MediaItem seed = providerDetailsSeedItem;
-            if (link != null && !link.rejected && link.id > 0
+            boolean manuallyVerified = link != null && !link.rejected && link.id > 0
+                    && item.kind.name().equals(link.kind)
+                    && providerDetailsCatalog.catalogId == link.id
+                    && link.kind.equals(providerDetailsCatalog.kind);
+            boolean providerIdVerified = link == null
+                    && providerDetailsCatalogFromProviderId
+                    && providerDetailsCatalog.catalogId > 0
+                    && item.kind.name().equals(providerDetailsCatalog.kind);
+            if ((manuallyVerified || providerIdVerified)
                     && seed != null && seed.kind == item.kind
                     && TextUtils.equals(seed.stableId, item.stableId)
                     && TextUtils.equals(seed.detailUrl, item.detailUrl)
-                    && item.kind.name().equals(link.kind)
-                    && providerDetailsCatalog.catalogId == link.id
-                    && link.kind.equals(providerDetailsCatalog.kind)
                     && hasHttpArtworkUrl(providerDetailsCatalog.posterUrl)) {
                 try {
                     addArtworkCandidate(candidates, ArtworkRepository.Candidate.tmdb(
@@ -17598,7 +18305,11 @@ public final class OrbitShellActivity extends Activity implements
     private AspectRatioFrameLayout savedTitlePosterArtwork(SavedTitle title, boolean television) {
         AspectRatioFrameLayout artwork = new AspectRatioFrameLayout(this, 2f / 3f);
         artwork.setBackgroundColor(panelColor);
-        artwork.setContentDescription(title.title + " poster");
+        String displayTitle = savedTitleCardFieldValue(title,
+                com.auras.orbit.metadata.MetadataFieldPolicy.Field.TITLE, title.title);
+        String posterUrl = savedTitleCardFieldValue(title,
+                com.auras.orbit.metadata.MetadataFieldPolicy.Field.POSTER, title.posterUrl);
+        artwork.setContentDescription(displayTitle + " poster");
         LinearLayout fallback = new LinearLayout(this);
         fallback.setOrientation(LinearLayout.VERTICAL);
         fallback.setGravity(Gravity.CENTER);
@@ -17610,12 +18321,12 @@ public final class OrbitShellActivity extends Activity implements
         fallback.addView(unavailable);
         artwork.addView(fallback, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        if (hasPosterUrl(title.posterUrl)) {
+        if (hasPosterUrl(posterUrl)) {
             ImageView image = new ImageView(this);
             image.setScaleType(ImageView.ScaleType.CENTER_CROP);
             artwork.addView(image, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            requestPosterImage(image, title.posterUrl);
+            requestPosterImage(image, posterUrl);
         }
         return artwork;
     }
@@ -19109,6 +19820,10 @@ public final class OrbitShellActivity extends Activity implements
         int selectedPage = inCollection ? libraryCollectionTitlePage : libraryListTitlePage;
         PageWindow.Window window = PageWindow.of(titles.size(),
                 selectedPage, LIBRARY_TITLE_PAGE_SIZE);
+        Profile activeProfile = profileStore == null ? null : profileStore.getActiveProfile();
+        if (activeProfile != null) requestSavedTitleCatalogCards(activeProfile.id,
+                shellState == null ? null : shellState.getRoute(), titles,
+                window.start, window.end);
         if (inCollection) libraryCollectionTitlePage = window.page;
         else libraryListTitlePage = window.page;
         for (int itemIndex = window.start; itemIndex < window.end; itemIndex++) {
@@ -19167,6 +19882,9 @@ public final class OrbitShellActivity extends Activity implements
 
     private void addRecentlySavedPosterRail(LinearLayout parent, List<SavedTitle> titles,
             boolean television, String profileId) {
+        requestSavedTitleCatalogCards(profileId,
+                shellState == null ? null : shellState.getRoute(), titles, 0,
+                titles == null ? 0 : titles.size());
         HorizontalScrollView scroll = new HorizontalScrollView(this);
         scroll.setHorizontalScrollBarEnabled(false);
         scroll.setFillViewport(false);
@@ -19217,11 +19935,15 @@ public final class OrbitShellActivity extends Activity implements
         LinearLayout captions = column();
         if (television) captions.setBackgroundColor(panelColor);
         int horizontalInset = television ? TV_HOME_CAPTION_HORIZONTAL_INSET_DP : 2;
-        TextView name = text(title.title, television ? 14 : 12, textColor, true,
+        String displayTitle = savedTitleCardFieldValue(title,
+                com.auras.orbit.metadata.MetadataFieldPolicy.Field.TITLE, title.title);
+        TextView name = text(displayTitle, television ? 14 : 12, textColor, true,
                 TelevisionTextRole.BODY);
         name.setMinLines(2);
         name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.END);
+        name.setGravity(TvPosterCaptionTitleGravityPolicy.gravity(television,
+                Gravity.START | Gravity.TOP));
         name.setPadding(dp(horizontalInset), dp(3), dp(horizontalInset), 0);
         name.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         captions.addView(name, fullWidth());
@@ -19251,7 +19973,9 @@ public final class OrbitShellActivity extends Activity implements
         row.setPadding(dp(horizontalInset), 0, dp(horizontalInset), 0);
         float metadataSize = television ? 11 : 9;
         String mediaType = savedTitlePosterMediaType(title.mediaType);
-        String year = TextUtils.isEmpty(title.year) ? "" : title.year.trim();
+        String year = savedTitleCardFieldValue(title,
+                com.auras.orbit.metadata.MetadataFieldPolicy.Field.RELEASE_DATE,
+                TextUtils.isEmpty(title.year) ? "" : title.year.trim());
         String score = validHomeFeaturedScore(title.score);
         String rating = TextUtils.isEmpty(score) ? "" : "★ " + score;
         TextView kindLabel = text(mediaType, metadataSize, secondaryTextColor, false);
@@ -22726,7 +23450,211 @@ public final class OrbitShellActivity extends Activity implements
                 page.addView(row, fullWidthHeight(68));
                 addSpace(page, 7);
             }
+            page.addView(settingsPhoneHelpRow(), fullWidthHeight(68));
         }
+    }
+
+    private LinearLayout settingsPhoneHelpRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(8), dp(12), dp(8));
+        row.setFocusable(true);
+        row.setClickable(true);
+        row.setTag("settings_help_manual");
+        row.setContentDescription("Help & Manual, offline guide");
+        row.setBackgroundResource(R.drawable.orbit_focus_button);
+        TextView iconTile = text("?", 19, accentColor, true);
+        iconTile.setGravity(Gravity.CENTER);
+        iconTile.setBackgroundColor(panelColor);
+        row.addView(iconTile, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        addSpace(row, 11);
+        LinearLayout copy = column();
+        copy.addView(text("Help & Manual", 15, textColor, true));
+        addSpace(copy, 3);
+        copy.addView(text("Search the offline Android guide", 11,
+                secondaryTextColor, false));
+        row.addView(copy, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        ImageView chevron = chevronIconView(R.drawable.orbit_chevron_right);
+        row.addView(chevron, new LinearLayout.LayoutParams(dp(9), dp(9)));
+        addFocusLift(row, 1.025f);
+        row.setOnClickListener(view -> openHelpManual());
+        return row;
+    }
+
+    private void addHelpPage(LinearLayout page, boolean television) {
+        HelpManualCatalog.Article selectedArticle = helpArticleById(helpSelectedArticleId);
+        if (selectedArticle != null) {
+            addEyebrow(page, "HELP & MANUAL  /  "
+                    + selectedArticle.getSection().toUpperCase(Locale.ROOT));
+            addSpace(page, 5);
+            page.addView(text(selectedArticle.getTitle(), television
+                    ? televisionTypeSizeSp(TelevisionTextRole.PAGE_TITLE) : 23,
+                    textColor, true), fullWidth());
+            addSpace(page, 5);
+            TextView summary = text(selectedArticle.getSummary(), television
+                    ? televisionTypeSizeSp(TelevisionTextRole.SUPPORTING) : 14,
+                    secondaryTextColor, false);
+            page.addView(summary, fullWidth());
+            addSpace(page, 13);
+            Button back = actionButton("‹  Help & Manual", false,
+                    () -> closeHelpArticle());
+            back.setTag("help_article_back");
+            page.addView(back, fullWidthHeight(television ? 48 : 44));
+            addSpace(page, 14);
+            for (String step : selectedArticle.getSteps()) {
+                addHelpParagraph(page, step, television);
+            }
+            addHelpSubheading(page, "Notes", television);
+            for (String note : selectedArticle.getNotes()) {
+                addHelpParagraph(page, note, television);
+            }
+            addHelpSubheading(page, "If you need to try again", television);
+            addHelpParagraph(page, selectedArticle.getRecovery(), television);
+            return;
+        }
+
+        if (television) {
+            // The fixed TV shell header already shows this route title and subtitle.
+            // Repeating them here pushed the search field down and clipped the header.
+            addSpace(page, 8);
+        } else {
+            // Phone routes use the Orbit brand in the fixed header, so keep the page title here.
+            addEyebrow(page, "ORBIT HELP");
+            page.addView(text("Help & Manual", PHONE_ROUTE_TITLE_SP, textColor, true),
+                    fullWidth());
+            addSpace(page, 4);
+            page.addView(text("Search this offline guide for Android features and controls.",
+                    13, secondaryTextColor, false), fullWidth());
+            addSpace(page, 12);
+        }
+        EditText search = new EditText(this);
+        search.setSingleLine(true);
+        search.setTag("help_search");
+        search.setHint("Search Help & Manual");
+        search.setTextColor(textColor);
+        search.setHintTextColor(quietColor);
+        search.setTextSize(TypedValue.COMPLEX_UNIT_SP, television ? 16 : 15);
+        search.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        search.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        search.setPadding(dp(14), dp(8), dp(14), dp(8));
+        search.setBackgroundResource(R.drawable.orbit_input);
+        LinearLayout.LayoutParams searchParams = fullWidthHeight(television ? 52 : 50);
+        searchParams.bottomMargin = dp(12);
+        page.addView(search, searchParams);
+        LinearLayout results = column();
+        results.setTag("help_results");
+        page.addView(results, fullWidth());
+        String restoredQuery = helpQuery == null ? "" : helpQuery;
+        search.setText(restoredQuery);
+        renderHelpResults(results, restoredQuery, television);
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start,
+                    int count, int after) { }
+            @Override public void onTextChanged(CharSequence value, int start,
+                    int before, int count) { }
+            @Override public void afterTextChanged(android.text.Editable value) {
+                helpQuery = value == null ? "" : value.toString();
+                renderHelpResults(results, helpQuery, television);
+            }
+        });
+    }
+
+    private void renderHelpResults(LinearLayout results, String query, boolean television) {
+        results.removeAllViews();
+        List<HelpManualCatalog.Article> matches = HelpManualCatalog.search(query);
+        if (matches.isEmpty()) {
+            TextView empty = text("No help articles match this search. Try another word.",
+                    television ? televisionTypeSizeSp(TelevisionTextRole.BODY) : 14,
+                    secondaryTextColor, false);
+            results.addView(empty, fullWidth());
+            return;
+        }
+        for (HelpManualCatalog.Article article : matches) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(14), dp(10), dp(14), dp(10));
+            row.setFocusable(true);
+            row.setClickable(true);
+            row.setTag("help_article_" + article.getId());
+            row.setContentDescription(article.getTitle() + ", " + article.getSection());
+            row.setBackgroundResource(R.drawable.orbit_focus_button);
+            row.addView(text(article.getTitle(), television
+                    ? televisionTypeSizeSp(TelevisionTextRole.SECTION_HEADING) : 16,
+                    textColor, true), fullWidth());
+            addSpace(row, 3);
+            row.addView(text(article.getSummary(), television
+                    ? televisionTypeSizeSp(TelevisionTextRole.SUPPORTING) : 12,
+                    secondaryTextColor, false), fullWidth());
+            row.setOnClickListener(view -> {
+                helpSelectedArticleId = article.getId();
+                renderHelpAndRestoreFocus("help_article_back");
+            });
+            results.addView(row, fullWidth());
+            addSpace(results, 7);
+        }
+    }
+
+    private void addHelpSubheading(LinearLayout page, String title, boolean television) {
+        addSpace(page, 9);
+        page.addView(text(title, television
+                ? televisionTypeSizeSp(TelevisionTextRole.SECTION_HEADING) : 16,
+                textColor, true), fullWidth());
+        addSpace(page, 3);
+    }
+
+    private void addHelpParagraph(LinearLayout page, String content, boolean television) {
+        TextView paragraph = text(content, television
+                ? televisionTypeSizeSp(TelevisionTextRole.BODY) : 14,
+                secondaryTextColor, false);
+        paragraph.setTag(content);
+        page.addView(paragraph, fullWidth());
+        addSpace(page, 7);
+    }
+
+    private HelpManualCatalog.Article helpArticleById(String id) {
+        if (TextUtils.isEmpty(id)) return null;
+        for (HelpManualCatalog.Article article : HelpManualCatalog.all()) {
+            if (TextUtils.equals(article.getId(), id)) return article;
+        }
+        return null;
+    }
+
+    private void openHelpManual() {
+        helpSelectedArticleId = null;
+        if (TextUtils.isEmpty(helpQuery)) helpQuery = "";
+        pendingFocusTag = "help_search";
+        navigate(ShellRoute.HELP);
+        if (!isTelevision) postFocusRestore("help_search");
+    }
+
+    private void closeHelpArticle() {
+        String resultTag = "help_article_" + helpSelectedArticleId;
+        helpSelectedArticleId = null;
+        renderHelpAndRestoreFocus(resultTag);
+    }
+
+    private void renderHelpAndRestoreFocus(String focusTag) {
+        pendingFocusTag = focusTag;
+        render();
+        if (!isTelevision) postFocusRestore(focusTag);
+    }
+
+    private void postFocusRestore(String focusTag) {
+        if (TextUtils.isEmpty(focusTag)) return;
+        View decor = getWindow() == null ? null : getWindow().getDecorView();
+        if (decor == null) return;
+        decor.post(() -> {
+            if (shellState == null) return;
+            View target = findTaggedView(getWindow().getDecorView(), focusTag);
+            if (target != null && target.isShown() && target.isFocusable()) {
+                target.requestFocus();
+                if (TextUtils.equals(pendingFocusTag, focusTag)) pendingFocusTag = null;
+            }
+        });
     }
 
     private void addTelevisionSettings(LinearLayout page, Profile profile) {
@@ -26991,6 +27919,9 @@ public final class OrbitShellActivity extends Activity implements
 
     private void addHomeListPosterRail(LinearLayout parent, List<SavedTitle> titles,
                                        boolean television, String listName, String profileId) {
+        requestSavedTitleCatalogCards(profileId,
+                shellState == null ? null : shellState.getRoute(), titles, 0,
+                titles == null ? 0 : titles.size());
         HorizontalScrollView scroll = new HorizontalScrollView(this);
         scroll.setHorizontalScrollBarEnabled(false);
         scroll.setFillViewport(false);
@@ -27023,6 +27954,9 @@ public final class OrbitShellActivity extends Activity implements
 
     private void addHomeContinueWatchingRail(LinearLayout parent, List<SavedTitle> titles,
             boolean television, String profileId) {
+        requestSavedTitleCatalogCards(profileId,
+                shellState == null ? null : shellState.getRoute(), titles, 0,
+                titles == null ? 0 : titles.size());
         HorizontalScrollView scroll = new HorizontalScrollView(this);
         scroll.setHorizontalScrollBarEnabled(false);
         scroll.setFillViewport(false);
@@ -27381,7 +28315,9 @@ public final class OrbitShellActivity extends Activity implements
         }
         card.addView(still, fullWidth());
 
-        TextView name = text(title.title, 12, textColor, true);
+        TextView name = text(savedTitleCardFieldValue(title,
+                com.auras.orbit.metadata.MetadataFieldPolicy.Field.TITLE, title.title),
+                12, textColor, true);
         name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.END);
         name.setPadding(dp(2), dp(5), dp(2), 0);
@@ -27464,7 +28400,9 @@ public final class OrbitShellActivity extends Activity implements
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         card.addView(still, fullWidth());
 
-        TextView name = text(title.title, compact ? 11 : 13, textColor, true);
+        TextView name = text(savedTitleCardFieldValue(title,
+                com.auras.orbit.metadata.MetadataFieldPolicy.Field.TITLE, title.title),
+                compact ? 11 : 13, textColor, true);
         name.setMaxLines(1);
         name.setEllipsize(TextUtils.TruncateAt.END);
         name.setPadding(dp(2), dp(4), dp(2), 0);

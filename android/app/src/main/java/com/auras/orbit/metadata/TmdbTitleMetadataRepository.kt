@@ -17,10 +17,18 @@ import java.util.Locale
  */
 class TmdbTitleMetadataRepository internal constructor(
     private val source: TmdbTitleMetadataSource,
+    private val identityResolver: TmdbImdbIdentityResolver,
 ) {
-    constructor() : this(RetrofitTmdbTitleMetadataSource(createOrbitTmdbClient()))
+    internal constructor(source: TmdbTitleMetadataSource) : this(
+        source, TmdbImdbIdentityResolver())
 
-    constructor(tmdb: Tmdb) : this(RetrofitTmdbTitleMetadataSource(tmdb))
+    constructor() : this(createOrbitTmdbClient())
+
+    constructor(tmdb: Tmdb) : this(
+        RetrofitTmdbTitleMetadataSource(tmdb), TmdbImdbIdentityResolver(tmdb))
+
+    constructor(identityResolver: TmdbImdbIdentityResolver) : this(
+        RetrofitTmdbTitleMetadataSource(createOrbitTmdbClient()), identityResolver)
 
     /**
      * Loads the exact catalog ID and kind. Missing display text in a non-English locale is filled
@@ -56,6 +64,33 @@ class TmdbTitleMetadataRepository internal constructor(
             image(localized.posterPath),
             image(localized.backdropPath),
         )
+    }
+
+    /** Resolve a provider's exact typed IMDb identity, then load display metadata by TMDb ID. */
+    @JvmOverloads
+    @Throws(IOException::class)
+    fun loadFromImdbId(
+        imdbId: String,
+        kind: String,
+        languageTag: String = ENGLISH_LANGUAGE,
+    ): TitleCatalogRecord? {
+        val id = resolveCatalogIdFromImdbId(imdbId, kind) ?: return null
+        return load(id, kind, languageTag)
+    }
+
+    /** Resolve a validated provider IMDb ID to its exact typed TMDb ID without loading fields. */
+    @Throws(IOException::class)
+    fun resolveCatalogIdFromImdbId(imdbId: String, kind: String): Int? {
+        val id = try {
+            identityResolver.resolve(imdbId, kind)
+        } catch (failure: TmdbImdbIdentityFailure.RateLimited) {
+            throw TmdbTitleMetadataFailure.RateLimited(failure.retryAfterHeader)
+        } catch (failure: TmdbImdbIdentityFailure.HttpStatus) {
+            throw TmdbTitleMetadataFailure.HttpStatus(failure.statusCode ?: 0)
+        } catch (failure: IOException) {
+            throw TmdbTitleMetadataFailure.Transport(failure)
+        }
+        return id
     }
 
     private fun lookup(id: Int, kind: String, language: String): TmdbTitleMetadataBody? {

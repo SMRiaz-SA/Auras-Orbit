@@ -121,6 +121,72 @@ public final class OrbitMetadataPersistenceQualificationInstrumentationTest {
         assertTableExists(migrated, "identity_correction_history");
     }
 
+    @Test public void versionTwoMetadataCacheUpgradeAddsProviderIdentityWithoutDroppingRows() {
+        IsolatedDatabaseContext context = newIsolatedContext("metadata-cache-v2");
+        SQLiteDatabase fixture = context.openOrCreateDatabase(
+                OrbitMetadataCacheDatabase.DATABASE_NAME, Context.MODE_PRIVATE, null);
+        fixture.execSQL("CREATE TABLE source_display (legacy_value TEXT NOT NULL)");
+        fixture.execSQL("INSERT INTO source_display(legacy_value) VALUES('keep-me')");
+        fixture.setVersion(2);
+        fixture.close();
+
+        OrbitMetadataCacheDatabase cache = newCache(context);
+        SQLiteDatabase upgraded = cache.getWritableDatabase();
+        assertEquals(3, upgraded.getVersion());
+        assertTableExists(upgraded, "provider_catalog_identity");
+        try (Cursor rows = upgraded.rawQuery(
+                "SELECT legacy_value FROM source_display", null)) {
+            assertTrue(rows.moveToFirst());
+            assertEquals("keep-me", rows.getString(0));
+        }
+        cache.saveProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID, STABLE_ID,
+                "tt0133093", "MOVIE", 603, 10_000_000L);
+        OrbitMetadataCacheDatabase.ProviderCatalogIdentity migrated =
+                cache.readProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID, STABLE_ID,
+                        "tt0133093", "MOVIE", 10_000_001L);
+        assertNotNull(migrated);
+        assertEquals(603, migrated.catalogId);
+    }
+
+    @Test public void providerCatalogIdentityIsExactProfileProviderIdKindAndTtlScoped() {
+        IsolatedDatabaseContext context = newIsolatedContext("provider-catalog-identity");
+        OrbitMetadataCacheDatabase cache = newCache(context);
+        long now = 10_000_000L;
+        cache.saveProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID, STABLE_ID,
+                "tt0133093", "MOVIE", 603, now);
+        cache.saveProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID, STABLE_ID + "-miss",
+                "tt0000001", "SERIES", 0, now);
+
+        OrbitMetadataCacheDatabase.ProviderCatalogIdentity match =
+                cache.readProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID, STABLE_ID,
+                        "tt0133093", "MOVIE", now + 1L);
+        assertNotNull(match);
+        assertEquals(603, match.catalogId);
+        assertEquals("visible poster cards can use the cached typed mapping without a listing IMDb ID",
+                603, cache.readProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID, STABLE_ID,
+                        "MOVIE", now + 1L).catalogId);
+        assertNull(cache.readProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID, STABLE_ID,
+                "tt0133094", "MOVIE", now + 1L));
+        assertNull(cache.readProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID, STABLE_ID,
+                "tt0133093", "SERIES", now + 1L));
+        assertNull(cache.readProviderCatalogIdentity(PROFILE_ID + "-other", PROVIDER_ID,
+                STABLE_ID, "tt0133093", "MOVIE", now + 1L));
+        assertNull(cache.readProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID + "-other",
+                STABLE_ID, "tt0133093", "MOVIE", now + 1L));
+        assertNull(cache.readProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID,
+                STABLE_ID + "-other", "tt0133093", "MOVIE", now + 1L));
+
+        OrbitMetadataCacheDatabase.ProviderCatalogIdentity miss =
+                cache.readProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID, STABLE_ID + "-miss",
+                        "tt0000001", "SERIES", now + 1L);
+        assertNotNull(miss);
+        assertFalse(miss.matched());
+        assertNull(cache.readProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID, STABLE_ID + "-miss",
+                "tt0000001", "SERIES", now + 24L * 60L * 60_000L + 1L));
+        assertNull(cache.readProviderCatalogIdentity(PROFILE_ID, PROVIDER_ID, STABLE_ID,
+                "tt0133093", "MOVIE", now + 7L * 24L * 60L * 60_000L + 1L));
+    }
+
     @Test public void walCacheAndDurableOverridesSurviveHelperCloseAndReopen() {
         IsolatedDatabaseContext context = newIsolatedContext("wal-reopen");
         OrbitMetadataCacheDatabase cache = newCache(context);

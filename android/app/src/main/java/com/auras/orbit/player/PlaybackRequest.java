@@ -9,7 +9,6 @@ import androidx.media3.common.util.UnstableApi;
 import com.auras.orbit.providers.Cs3PlaybackHooks;
 import com.auras.orbit.providers.ProviderLinkCandidate;
 import com.auras.orbit.providers.ProviderLinkResult;
-import com.auras.orbit.providers.ProviderTrailerResult;
 import com.auras.orbit.providers.ProviderLinkLabelFormatter;
 import com.auras.orbit.providers.ProviderMediaTypeMapper;
 import com.auras.orbit.providers.ProviderSubtitleCandidate;
@@ -227,21 +226,6 @@ public final class PlaybackRequest {
         if (sources.isEmpty()) throw new IllegalArgumentException("No Orbit-compatible provider links were returned.");
         return new PlaybackRequest(profileId, observerKey, media, episode, sources,
                 sources.get(0).id, Collections.emptyList(), queue, initialPositionMs);
-    }
-
-    /** Builds a trailer-only request which cannot be correlated with title progress observers. */
-    public static PlaybackRequest fromProviderTrailerResult(String profileId,
-            MediaMetadata media, ProviderTrailerResult result, String providerName) {
-        if (result == null || !result.available || result.links.isEmpty()) {
-            throw new IllegalArgumentException("Provider trailer links are required.");
-        }
-        ProviderLinkResult links = new ProviderLinkResult(true, result.links,
-                Collections.emptyList(), "");
-        ArrayList<Source> sources = providerSources(links, providerName,
-                Collections.emptyList());
-        if (sources.isEmpty()) throw new IllegalArgumentException("No playable trailer links were returned.");
-        return new PlaybackRequest(profileId, "", media, EpisodeMetadata.EMPTY, sources,
-                sources.get(0).id, Collections.emptyList(), Collections.emptyList(), 0L, true);
     }
 
     /** Merges one full provider callback snapshot while preserving published Source identities. */

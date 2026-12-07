@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="navigation_help_label_expanded">Help &amp;\nManual</string>
     <string name="episode_action_play_in_format">Play in %1$s</string>
     <string name="archive_recovery_blocked_message">Auras Orbit could not safely recover an interrupted library import. Profiles, library changes, downloads and extensions remain locked to protect existing data. Close Orbit and reopen it to retry. If this message persists, preserve the app’s data and seek recovery assistance. Do not clear the app’s storage or reinstall it.</string>
     <string name="download_episode">Download episode</string>

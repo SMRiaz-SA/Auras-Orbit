@@ -26,7 +26,7 @@ import java.util.Map;
  */
 public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
     public static final String DATABASE_NAME = "orbit_metadata_cache.db";
-    public static final int SCHEMA_VERSION = 2;
+    public static final int SCHEMA_VERSION = 3;
     private static final long FRESH_MS = 6L * 60 * 60_000L;
     private static final long STALE_MS = 7L * 24 * 60 * 60_000L;
     private static final long RETAIN_MS = 30L * 24 * 60 * 60_000L;
@@ -35,6 +35,9 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
     private static final long EPISODE_ARTWORK_RETAIN_MS = 30L * 24 * 60 * 60_000L;
     private static final int MAX_EPISODE_ARTWORK_SNAPSHOTS = 1000;
     private static final long MAX_EPISODE_ARTWORK_BYTES = 4L * 1024L * 1024L;
+    private static final long PROVIDER_CATALOG_IDENTITY_TTL_MS = 7L * 24 * 60 * 60_000L;
+    private static final long PROVIDER_CATALOG_MISS_TTL_MS = 24L * 60 * 60_000L;
+    private static final int MAX_PROVIDER_CATALOG_IDENTITIES = 2500;
 
     public static final class Display {
         public final String title;
@@ -46,6 +49,23 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
             this.title = title; this.synopsis = synopsis; this.year = year;
             this.posterUrl = posterUrl; this.fresh = fresh;
         }
+    }
+
+    /** Disposable exact external-ID match; never contains provider action or URL data. */
+    public static final class ProviderCatalogIdentity {
+        public final String imdbId;
+        public final String mediaKind;
+        /** Zero means a valid lookup completed without one unambiguous result. */
+        public final int catalogId;
+        public final long expiresAtMs;
+        public ProviderCatalogIdentity(String imdbId, String mediaKind, int catalogId,
+                                       long expiresAtMs) {
+            this.imdbId = imdbId;
+            this.mediaKind = mediaKind;
+            this.catalogId = catalogId;
+            this.expiresAtMs = expiresAtMs;
+        }
+        public boolean matched() { return catalogId > 0; }
     }
 
     public OrbitMetadataCacheDatabase(Context context) {
@@ -98,7 +118,24 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
                 + "verified_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,"
                 + "PRIMARY KEY(catalog_scope,field,origin,locale,source_ref))");
         db.execSQL("CREATE INDEX catalog_expiry ON catalog_field(expires_at_ms)");
+        createProviderCatalogIdentityTable(db);
         createEpisodeArtworkTables(db);
+    }
+
+    private static void createProviderCatalogIdentityTable(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS provider_catalog_identity ("
+                + "source_key TEXT PRIMARY KEY NOT NULL CHECK(length(source_key)=64),"
+                + "profile_scope TEXT NOT NULL CHECK(length(profile_scope)=64),"
+                + "provider_scope TEXT NOT NULL CHECK(length(provider_scope)=64),"
+                + "stable_id_hash TEXT NOT NULL CHECK(length(stable_id_hash)=64),"
+                + "imdb_id TEXT NOT NULL CHECK(length(imdb_id) BETWEEN 9 AND 10),"
+                + "media_kind TEXT NOT NULL CHECK(media_kind IN ('MOVIE','SERIES')) ,"
+                + "catalog_id INTEGER NOT NULL CHECK(catalog_id>=0),"
+                + "resolved_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms>resolved_ms))");
+        db.execSQL("CREATE INDEX IF NOT EXISTS provider_catalog_identity_profile "
+                + "ON provider_catalog_identity(profile_scope,provider_scope)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS provider_catalog_identity_expiry "
+                + "ON provider_catalog_identity(expires_at_ms)");
     }
 
     private static void createEpisodeArtworkTables(SQLiteDatabase db) {
@@ -124,6 +161,95 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
         if (oldVersion >= newVersion) return;
         if (oldVersion < 2) createEpisodeArtworkTables(db);
+        if (oldVersion < 3) createProviderCatalogIdentityTable(db);
+    }
+
+    /** Store a short-lived exact IMDb-to-TMDB lookup keyed only by safe provider identity. */
+    public synchronized void saveProviderCatalogIdentity(String profileId, String providerId,
+            String stableId, String imdbId, String mediaKind, int catalogId, long nowMs) {
+        if (profileId == null || providerId == null || stableId == null
+                || !isValidImdbId(imdbId)
+                || !("MOVIE".equals(mediaKind) || "SERIES".equals(mediaKind))
+                || catalogId < 0) return;
+        long ttl = catalogId > 0 ? PROVIDER_CATALOG_IDENTITY_TTL_MS
+                : PROVIDER_CATALOG_MISS_TTL_MS;
+        String source = stableSourceKey(profileId, providerId, stableId);
+        ContentValues row = new ContentValues();
+        row.put("source_key", source);
+        row.put("profile_scope", digest(profileId));
+        row.put("provider_scope", digest(providerId));
+        row.put("stable_id_hash", digest(stableId));
+        row.put("imdb_id", imdbId);
+        row.put("media_kind", mediaKind);
+        row.put("catalog_id", catalogId);
+        row.put("resolved_ms", nowMs);
+        row.put("expires_at_ms", nowMs + ttl);
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        Throwable primaryFailure = null;
+        try {
+            db.insertWithOnConflict("provider_catalog_identity", null, row,
+                    SQLiteDatabase.CONFLICT_REPLACE);
+            pruneProviderCatalogIdentitiesLocked(db, nowMs);
+            db.setTransactionSuccessful();
+        } catch (RuntimeException | Error failure) {
+            primaryFailure = failure;
+            throw failure;
+        } finally { endTransactionPreservingFailure(db, primaryFailure); }
+    }
+
+    /** Returns only an unexpired match for the same provider identity, IMDb ID and media kind. */
+    public ProviderCatalogIdentity readProviderCatalogIdentity(String profileId,
+            String providerId, String stableId, String imdbId, String mediaKind, long nowMs) {
+        if (profileId == null || providerId == null || stableId == null
+                || !isValidImdbId(imdbId)
+                || !("MOVIE".equals(mediaKind) || "SERIES".equals(mediaKind))) return null;
+        String source = stableSourceKey(profileId, providerId, stableId);
+        try (Cursor cursor = getReadableDatabase().query("provider_catalog_identity",
+                new String[]{"imdb_id", "media_kind", "catalog_id", "expires_at_ms"},
+                "source_key=? AND expires_at_ms>=?", new String[]{source, Long.toString(nowMs)},
+                null, null, null, "1")) {
+            if (!cursor.moveToFirst() || !imdbId.equals(cursor.getString(0))
+                    || !mediaKind.equals(cursor.getString(1))) return null;
+            return new ProviderCatalogIdentity(cursor.getString(0), cursor.getString(1),
+                    cursor.getInt(2), cursor.getLong(3));
+        }
+    }
+
+    /** Cache-only card lookup when the provider listing does not expose its IMDb ID. */
+    public ProviderCatalogIdentity readProviderCatalogIdentity(String profileId,
+            String providerId, String stableId, String mediaKind, long nowMs) {
+        if (profileId == null || providerId == null || stableId == null
+                || !("MOVIE".equals(mediaKind) || "SERIES".equals(mediaKind))) return null;
+        String source = stableSourceKey(profileId, providerId, stableId);
+        try (Cursor cursor = getReadableDatabase().query("provider_catalog_identity",
+                new String[]{"imdb_id", "media_kind", "catalog_id", "expires_at_ms"},
+                "source_key=? AND expires_at_ms>=?", new String[]{source, Long.toString(nowMs)},
+                null, null, null, "1")) {
+            if (!cursor.moveToFirst() || !mediaKind.equals(cursor.getString(1))) return null;
+            return new ProviderCatalogIdentity(cursor.getString(0), cursor.getString(1),
+                    cursor.getInt(2), cursor.getLong(3));
+        }
+    }
+
+    private static boolean isValidImdbId(String value) {
+        return value != null && value.matches("tt[0-9]{7,8}");
+    }
+
+    private static void pruneProviderCatalogIdentitiesLocked(SQLiteDatabase db, long nowMs) {
+        db.delete("provider_catalog_identity", "expires_at_ms<?",
+                new String[]{Long.toString(nowMs)});
+        try (Cursor rows = db.rawQuery("SELECT COUNT(*) FROM provider_catalog_identity", null)) {
+            if (!rows.moveToFirst() || rows.getLong(0) <= MAX_PROVIDER_CATALOG_IDENTITIES) return;
+        }
+        db.execSQL("DELETE FROM provider_catalog_identity WHERE source_key IN ("
+                + "SELECT source_key FROM provider_catalog_identity ORDER BY resolved_ms ASC "
+                + "LIMIT MAX(0,(SELECT COUNT(*) FROM provider_catalog_identity)-?))",
+                new Object[]{MAX_PROVIDER_CATALOG_IDENTITIES});
+    }
+
+    private static String stableSourceKey(String profileId, String providerId, String stableId) {
+        return digest(lengthDelimited(profileId, providerId, stableId));
     }
 
     /** An untrusted provider's content is never persisted beyond a safe display projection. */
@@ -337,6 +463,7 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
         try {
             db.delete("catalog_field", null, null);
             db.delete("source_display", null, null);
+            db.delete("provider_catalog_identity", null, null);
             db.delete("episode_artwork_item", null, null);
             db.delete("episode_artwork_snapshot", null, null);
             db.setTransactionSuccessful();
@@ -359,6 +486,8 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
         if (profileId == null) return;
         getWritableDatabase().delete("source_display", "profile_scope=?",
                 new String[]{digest(profileId)});
+        getWritableDatabase().delete("provider_catalog_identity", "profile_scope=?",
+                new String[]{digest(profileId)});
         getWritableDatabase().delete("episode_artwork_snapshot", "profile_scope=?",
                 new String[]{digest(profileId)});
     }
@@ -366,6 +495,7 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
     private static void pruneLocked(SQLiteDatabase db, long now) {
         db.delete("source_display", "retain_until_ms < ?", new String[]{Long.toString(now)});
         db.delete("catalog_field", "expires_at_ms < ?", new String[]{Long.toString(now)});
+        pruneProviderCatalogIdentitiesLocked(db, now);
         // Both quota decisions are against actual stored text estimates, independent of UI paging.
         try (Cursor stats = db.rawQuery("SELECT COUNT(*), COALESCE(SUM(measured_bytes),0) FROM source_display", null)) {
             if (!stats.moveToFirst()) return;

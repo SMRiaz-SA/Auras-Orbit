@@ -21,6 +21,8 @@ import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.jvm.JvmOverloads
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -31,7 +33,7 @@ import kotlin.coroutines.resumeWithException
  * coordinator revokes each fork on profile/plugin transitions and waits for active
  * interceptor/verifier calls to leave their provider boundary before cleanup continues.
  */
-internal class Cs3PlaybackHooks(
+internal class Cs3PlaybackHooks @JvmOverloads constructor(
     private val pluginId: String,
     private val profileId: String,
     private val providerId: String,
@@ -43,6 +45,7 @@ internal class Cs3PlaybackHooks(
     extractorData: String?,
     stillCurrent: () -> Boolean,
     private val registrationCoordinator: ProviderOperationCoordinator,
+    private val validateCurrentOnInit: Boolean = true,
 ) : AutoCloseable {
     private val apiClassName: String = provider.javaClass.name
     private val lock = Any()
@@ -51,7 +54,7 @@ internal class Cs3PlaybackHooks(
     private val scope = CoroutineScope(scopeJob + Dispatchers.IO)
     private val hasVideoInterceptor = videoInterceptorLink != null
     private val hasExtractorVerifierData = extractorData != null
-    private val videoInterceptorHandles = CopyOnWriteArrayList<AtomicReference<Interceptor?>>()
+    private val videoInterceptorHandles = CopyOnWriteArrayList<VideoInterceptorHandle>()
     private val revocationListener = AtomicReference<Runnable?>(null)
 
     @Volatile private var provider: MainAPI? = provider
@@ -68,21 +71,22 @@ internal class Cs3PlaybackHooks(
         registration = registrationCoordinator.registerWeakProviderResource(
             pluginId, profileId, Runnable { owner.get()?.close() },
         )
-        if (!isStillCurrent()) close()
+        if (validateCurrentOnInit && !isStillCurrent()) close()
     }
 
     /** A distinct, independently cancellable owner for one playback or download use. */
     fun fork(): Cs3PlaybackHooks = synchronized(lock) {
+        if (closed.get()) {
+            throw CancellationException("The CS3 provider playback hook is no longer active")
+        }
         val currentProvider = provider
             ?: throw CancellationException("The CS3 provider playback hook is no longer active")
         val currentStillCurrent = stillCurrent
             ?: throw CancellationException("The CS3 provider playback hook is no longer active")
-        if (!currentStillCurrent()) {
-            throw CancellationException("The CS3 provider playback hook is no longer active")
-        }
         Cs3PlaybackHooks(pluginId, profileId, providerId, registrationIndex, apiName,
             pluginArchiveSha256, currentProvider, videoInterceptorLink,
-            extractorData, currentStillCurrent, registrationCoordinator)
+            extractorData, currentStillCurrent, registrationCoordinator,
+            validateCurrentOnInit = false)
     }
 
     /**
@@ -151,7 +155,7 @@ internal class Cs3PlaybackHooks(
     /** Register ownership before handing the link to Orbit's player or download queue. */
     fun activate(operationCoordinator: ProviderOperationCoordinator) {
         synchronized(lock) {
-            if (closed.get() || !isStillCurrent()) {
+            if (closed.get() || provider == null || stillCurrent == null) {
                 throw CancellationException("The CS3 provider link is no longer active")
             }
             if (operationCoordinator !== registrationCoordinator) {
@@ -164,7 +168,8 @@ internal class Cs3PlaybackHooks(
                 pluginId, profileId, Runnable { close() },
             )
             activeOwner = true
-            if (!isStillCurrent()) {
+            if (closed.get() || provider == null || coordinator !== operationCoordinator
+                || registration == null || !activeOwner || !isStillCurrent()) {
                 close()
                 throw CancellationException("The CS3 provider link is no longer active")
             }
@@ -180,29 +185,10 @@ internal class Cs3PlaybackHooks(
         if (closed.get()) throw IOException("The provider playback hook is no longer active.")
         val operationCoordinator = coordinator
             ?: throw IOException("The provider playback hook is not active.")
-        if (!isStillCurrent()) throw IOException("The provider playback hook is no longer active.")
-        val token = try {
-            operationCoordinator.beginOwnedProviderOperation(pluginId, profileId)
-        } catch (_: CancellationException) {
-            throw IOException("The provider playback hook is no longer active.")
-        }
-        val delegate = try {
-            if (closed.get() || !isStillCurrent()) {
-                throw IOException("The provider playback hook is no longer active.")
-            }
-            val currentProvider = provider
-                ?: throw IOException("The provider playback hook is no longer active.")
-            val link = videoInterceptorLink
-                ?: throw IOException("The provider playback hook is no longer active.")
-            currentProvider.getVideoInterceptor(link)
-        } finally {
-            token.close()
-        } ?: return null
-
-        val handle = AtomicReference<Interceptor?>(delegate)
+        val handle = VideoInterceptorHandle()
         synchronized(lock) {
-            if (closed.get() || !isStillCurrent()) {
-                handle.set(null)
+            if (closed.get() || coordinator !== operationCoordinator) {
+                handle.revoke()
                 throw IOException("The provider playback hook is no longer active.")
             }
             videoInterceptorHandles.add(handle)
@@ -218,16 +204,28 @@ internal class Cs3PlaybackHooks(
                 } catch (_: CancellationException) {
                     throw IOException("The provider playback hook is no longer active.")
                 }
-                return try {
+                try {
                     if (closed.get() || !isStillCurrent()) {
                         throw IOException("The provider playback hook is no longer active.")
                     }
-                    val delegate = handle.get()
-                        ?: throw IOException("The provider playback hook is no longer active.")
-                    delegate.intercept(chain)
+                    val resolved = handle.resolve {
+                        if (closed.get() || !isStillCurrent()) {
+                            throw IOException("The provider playback hook is no longer active.")
+                        }
+                        val currentProvider = provider
+                            ?: throw IOException("The provider playback hook is no longer active.")
+                        val link = videoInterceptorLink
+                            ?: throw IOException("The provider playback hook is no longer active.")
+                        currentProvider.getVideoInterceptor(link)
+                    }
+                    if (closed.get() || !isStillCurrent()) {
+                        throw IOException("The provider playback hook is no longer active.")
+                    }
+                    if (resolved != null) return resolved.intercept(chain)
                 } finally {
                     token.close()
                 }
+                return chain.proceed(chain.request())
             }
         }
     }
@@ -238,7 +236,7 @@ internal class Cs3PlaybackHooks(
         cancelVerifierJob()
         val operationCoordinator = coordinator ?: return
         val currentProvider = provider ?: return
-        if (closed.get() || !isStillCurrent()) return
+        if (closed.get() || !activeOwner || registration == null) return
         val token = try {
             operationCoordinator.beginOwnedProviderOperation(pluginId, profileId)
         } catch (_: CancellationException) {
@@ -262,7 +260,8 @@ internal class Cs3PlaybackHooks(
             }
         }
         synchronized(lock) {
-            if (closed.get() || !isStillCurrent() || provider !== currentProvider) {
+            if (closed.get() || !activeOwner || registration == null
+                || coordinator !== operationCoordinator || provider !== currentProvider) {
                 job.cancel()
             } else {
                 verifierJob = job
@@ -293,7 +292,7 @@ internal class Cs3PlaybackHooks(
             videoInterceptorLink = null
             extractorData = null
             stillCurrent = null
-            for (handle in videoInterceptorHandles) handle.set(null)
+            for (handle in videoInterceptorHandles) handle.revoke()
             videoInterceptorHandles.clear()
             job to ownerRegistration
         }
@@ -307,6 +306,79 @@ internal class Cs3PlaybackHooks(
         stillCurrent?.invoke() == true
     } catch (_: Throwable) {
         false
+    }
+
+    /** Resolves the plugin callback once on the interceptor request thread and forgets it on close. */
+    private class VideoInterceptorHandle {
+        private val lock = ReentrantLock()
+        private val resolvedCondition = lock.newCondition()
+        private var resolving = false
+        private var resolved = false
+        private var closed = false
+        private var callbackFailed = false
+        private var delegate: Interceptor? = null
+
+        fun resolve(getDelegate: () -> Interceptor?): Interceptor? {
+            lock.lock()
+            try {
+                while (resolving && !closed) {
+                    try {
+                        resolvedCondition.await()
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw IOException("The provider playback hook is no longer active.")
+                    }
+                }
+                if (closed) throw IOException("The provider playback hook is no longer active.")
+                if (resolved) return resolvedDelegate()
+                resolving = true
+            } finally {
+                lock.unlock()
+            }
+
+            var loadedDelegate: Interceptor? = null
+            var failed = false
+            try {
+                loadedDelegate = getDelegate()
+            } catch (_: Throwable) {
+                // Provider exception details may contain sensitive request or plugin data.
+                failed = true
+            }
+
+            lock.lock()
+            try {
+                resolving = false
+                if (closed) {
+                    resolvedCondition.signalAll()
+                    throw IOException("The provider playback hook is no longer active.")
+                }
+                delegate = loadedDelegate
+                callbackFailed = failed
+                resolved = true
+                resolvedCondition.signalAll()
+                return resolvedDelegate()
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        fun revoke() {
+            lock.lock()
+            try {
+                closed = true
+                resolved = false
+                callbackFailed = false
+                delegate = null
+                resolvedCondition.signalAll()
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        private fun resolvedDelegate(): Interceptor? {
+            if (callbackFailed) throw IOException("The provider playback interceptor failed.")
+            return delegate
+        }
     }
 
     /** Bridges MainAPI's Java suspend ABI to this cancellable coroutine. */

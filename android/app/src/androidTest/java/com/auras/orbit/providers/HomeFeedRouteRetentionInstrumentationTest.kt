@@ -7,16 +7,21 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
+import android.os.Bundle
 import android.os.Debug
 import android.os.SystemClock
 import android.util.Log
+import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.MotionEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ImageView
 import android.widget.TextView
@@ -29,6 +34,7 @@ import com.auras.orbit.OrbitApplication
 import com.auras.orbit.extensions.CloudStreamExtensionManager
 import com.auras.orbit.extensions.CS3PluginRuntime
 import com.auras.orbit.extensions.OrbitCs3HostServices
+import com.auras.orbit.library.LocalLibraryStore
 import com.auras.orbit.navigation.ShellRoute
 import com.auras.orbit.profile.LocalProfileStore
 import com.auras.orbit.profile.ProviderSelectionStore
@@ -657,6 +663,10 @@ class HomeFeedRouteRetentionInstrumentationTest {
         }
         awaitHomeRailFocusReady(shell!!, rail, firstCard, 0,
             "the first Home card is attached, laid out, and eligible for remote focus")
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT)
+        await("TV remote input leaves touch mode before assigning poster focus") {
+            onMainValue { !shell!!.window.decorView.isInTouchMode }
+        }
         Log.i("OrbitNonScrollableRail", "stage=focus-ready")
         val firstCardFocusState = homeRailFocusDiagnostics(shell!!, rail, firstCard)
         onMain {
@@ -1279,6 +1289,128 @@ class HomeFeedRouteRetentionInstrumentationTest {
     }
 
     @Test
+    fun televisionHelpIsReachableFromTheRailAndOpensAHelpArticle() {
+        val help = findTagged(shell!!, "nav_HELP")
+        assertNotNull("TV navigation exposes Help & Manual", help)
+        val settings = findTagged(shell!!, "nav_SETTINGS")
+            ?: throw AssertionError("TV navigation exposes Settings")
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT)
+        await("TV remote input leaves touch mode before checking navigation focus order") {
+            onMainValue { !shell!!.window.decorView.isInTouchMode }
+        }
+        assertFalse("the Help rail focus order is checked in remote mode",
+            onMainValue { shell!!.window.decorView.isInTouchMode })
+        assertSame("Help is directly above Settings in remote focus order", help,
+            onMainValue { settings.focusSearch(View.FOCUS_UP) })
+
+        onMain { assertTrue("the Help rail item opens the manual", help!!.performClick()) }
+        await("the shell enters Help") { shellState(shell!!).name == "HELP" }
+        assertNotNull("the manual exposes its offline search field",
+            findTagged(shell!!, "help_search"))
+        assertEquals("TV Help title is rendered once in the shell header", 1,
+            countText(shell!!, "Help & Manual"))
+        val routeTitle = findText(shell!!, "Help & Manual")
+            ?: throw AssertionError("the TV shell header shows the Help title")
+        val subtitle = findText(shell!!, "Search the offline Orbit guide")
+            ?: throw AssertionError("the TV Help subtitle remains in the fixed header")
+        onMain {
+            routeTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+            subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            routeTitle.requestLayout()
+            subtitle.requestLayout()
+        }
+        await("the TV Help header is remeasured at the largest title text size") {
+            onMainValue { !routeTitle.isLayoutRequested && !subtitle.isLayoutRequested }
+        }
+        val titleFullyVisible = onMainValue {
+            val visibleTitleBounds = Rect()
+            routeTitle.getGlobalVisibleRect(visibleTitleBounds)
+                && visibleTitleBounds.width() == routeTitle.width
+                && visibleTitleBounds.height() == routeTitle.height
+        }
+        assertTrue("the TV Help title is fully visible", titleFullyVisible)
+        val subtitleFullyVisible = onMainValue {
+            val visibleSubtitleBounds = Rect()
+            val visible = subtitle.getLocalVisibleRect(visibleSubtitleBounds)
+            visible && subtitle.height == visibleSubtitleBounds.height()
+        }
+        assertTrue("the TV Help subtitle is fully visible", subtitleFullyVisible)
+        assertNull("the duplicate page eyebrow is omitted on TV",
+            findText(shell!!, "ORBIT HELP"))
+        val activeHelp = findTagged(shell!!, "nav_HELP")
+            ?: throw AssertionError("the TV Help rail remains mounted on the Help route")
+        val helpLabel = findView(activeHelp) {
+            it is TextView && it.text?.toString()?.startsWith("Help") == true
+        } as? TextView ?: throw AssertionError("the TV rail has a visible Help label")
+        assertEquals("the complete TV Help label is visible", "Help &\nManual",
+            helpLabel.text.toString())
+        assertEquals("the full TV Help label wraps onto two lines", 2, helpLabel.lineCount)
+        assertNull("the TV Help label is not ellipsized", helpLabel.ellipsize)
+        val labelParent = helpLabel.parent as? View
+            ?: throw AssertionError("the TV Help label has a visible rail parent")
+        val labelFullyVisible = onMainValue {
+            val visibleLabelBounds = Rect()
+            val parentBounds = Rect()
+            helpLabel.getGlobalVisibleRect(visibleLabelBounds)
+                && labelParent.getGlobalVisibleRect(parentBounds)
+                && visibleLabelBounds.width() == helpLabel.width
+                && visibleLabelBounds.height() == helpLabel.height
+                && parentBounds.contains(visibleLabelBounds)
+        }
+        assertTrue("the full TV Help rail label fits within its parent", labelFullyVisible)
+        val search = findTagged(shell!!, "help_search") as? EditText
+            ?: throw AssertionError("Help exposes an editable search field")
+        onMain { search.setText("hold select") }
+        await("search finds the TV poster guide") {
+            findTagged(shell!!, "help_article_tv_home_posters") != null
+        }
+        val article = findTagged(shell!!, "help_article_tv_home_posters")
+            ?: throw AssertionError("the TV Home poster guide is a search result")
+        onMain { assertTrue("the TV Home poster guide opens", article.performClick()) }
+        await("the selected guide explains the remote gesture") {
+            findView(shell!!.window.decorView) {
+                it is TextView && it.text?.toString()?.contains("Hold Select") == true
+            } != null
+        }
+        onMain { shell!!.onBackPressed() }
+        await("Back returns from the article to Help search results") {
+            shellState(shell!!).name == "HELP"
+                && findTagged(shell!!, "help_article_tv_home_posters") != null
+        }
+        onMain { shell!!.onBackPressed() }
+        await("Back returns from TV Help to Home") {
+            shellState(shell!!) == ShellRoute.HOME
+        }
+    }
+
+    @Test
+    fun phoneHelpIsOpenedFromSettingsAndBackReturnsToSettingsWithoutANavTab() {
+        val activity = shell ?: throw AssertionError("the isolated shell must be open")
+        setField(activity, "isTelevision", false)
+        onMain { invokeRender(activity) }
+        clickRoute("nav_SETTINGS", ShellRoute.SETTINGS)
+
+        val helpEntry = findTagged(activity, "settings_help_manual")
+        assertNotNull("phone Settings overview links to Help & Manual", helpEntry)
+        assertNull("Help does not add a phone bottom-navigation tab",
+            findTagged(activity, "nav_HELP"))
+        onMain { assertTrue("the Settings Help entry opens the manual", helpEntry!!.performClick()) }
+        await("phone Settings opens Help") { shellState(activity).name == "HELP" }
+        assertNotNull("phone Help keeps its in-page eyebrow", findText(activity, "ORBIT HELP"))
+        assertNotNull("phone Help keeps its in-page title", findText(activity, "Help & Manual"))
+        assertNotNull("phone Help keeps its guide description",
+            findText(activity, "Search this offline guide for Android features and controls."))
+        assertNull("Help still does not appear in the phone bottom navigation",
+            findTagged(activity, "nav_HELP"))
+        onMain { activity.onBackPressed() }
+        await("Back from phone Help returns to Settings") {
+            shellState(activity) == ShellRoute.SETTINGS
+        }
+        assertEquals("Back restores focus to the Settings Help entry", "settings_help_manual",
+            onMainValue { activity.currentFocus?.tag })
+    }
+
+    @Test
     fun homeFeedSurvivesRoutesAndActivityStopsUntilMetadataChanges() {
         val profileId = fixtureProfileId
             ?: throw AssertionError("the disposable profile was not prepared")
@@ -1586,7 +1718,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 + "targets=$heroArtworkTags",
             heroArtworkTags.size >= 2)
         val shortTitleTile = findView(shell!!.window.decorView) {
-            it.contentDescription?.toString() == "$TITLE Short, from $PROVIDER_NAME"
+            it.contentDescription?.toString()?.startsWith(
+                "$TITLE Short, from $PROVIDER_NAME") == true
         } ?: throw AssertionError("the provider short-title tile must be mounted")
         assertNull("hero detail metadata must not supply a Home poster caption year",
             findView(shortTitleTile) {
@@ -1597,7 +1730,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
         await("the provider long-shelf first tile attaches after its row is positioned") {
             onMainValue {
                 longTitleTile = findView(shell!!.window.decorView) {
-                    it.contentDescription?.toString() == "$TITLE 0, from $PROVIDER_NAME"
+                    it.contentDescription?.toString()?.startsWith(
+                        "$TITLE 0, from $PROVIDER_NAME") == true
                 }
                 longTitleTile?.isAttachedToWindow == true && longTitleTile?.isShown == true
             }
@@ -1664,9 +1798,9 @@ class HomeFeedRouteRetentionInstrumentationTest {
         val secondFocusUnderline = findView(secondFocusCard) {
             it.tag == "home_rail_focus_indicator"
         } ?: throw AssertionError("the second Home card must expose its focus underline")
-        val nestedSaveButton = findView(firstFocusCard) {
+        val saveCue = findView(firstFocusCard) {
             it is Button && it.contentDescription?.toString()?.startsWith("Save or organize ") == true
-        } ?: throw AssertionError("the first Home card must expose its nested save action")
+        } ?: throw AssertionError("the first Home card must show its save cue")
         val outsideHomeCard = findTagged(shell!!, "nav_HOME")
             ?: throw AssertionError("Home navigation must provide an outside focus target")
         assertEquals("an inactive Home underline remains laid out", View.INVISIBLE,
@@ -1705,14 +1839,20 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 val artwork = firstFocusUnderline.parent as ViewGroup
                 artwork.getChildAt(artwork.childCount - 1)
             })
-        onMain {
-            assertTrue("the nested save action receives focus", nestedSaveButton.requestFocus())
-        }
-        assertSame("focus enters the nested save action", nestedSaveButton,
+        assertEquals("the eligible plus remains visible as a static cue", View.VISIBLE,
+            onMainValue { saveCue.visibility })
+        assertFalse("the TV plus is not a second D-pad focus stop",
+            onMainValue { saveCue.isFocusable })
+        assertFalse("the TV plus does not handle clicks independently",
+            onMainValue { saveCue.isClickable })
+        assertEquals("the TV plus is hidden from accessibility traversal",
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO,
+            onMainValue { saveCue.importantForAccessibility })
+        assertSame("focus stays on the Home poster", firstFocusCard,
             onMainValue { shell!!.currentFocus })
         assertEquals("the underline remains visible while focus stays inside its card",
             View.VISIBLE, onMainValue { firstFocusUnderline.visibility })
-        assertSame("the nested save focus leaves the underline as the last artwork child",
+        assertSame("the poster focus leaves the underline as the last artwork child",
             firstFocusUnderline, onMainValue {
                 val artwork = firstFocusUnderline.parent as ViewGroup
                 artwork.getChildAt(artwork.childCount - 1)
@@ -1730,7 +1870,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
         onMain { startDispatcher.invoke(railFocusDispatcher, shell!!.window.decorView) }
         assertEquals("restarting attaches one observer to the live decor",
             1, onMainValue { readField(railFocusDispatcher, "globalObserverRegistrationCount") })
-        assertEquals("restarting restores the underline for the still-focused nested action",
+        assertEquals("restarting restores the underline for the still-focused poster",
             View.VISIBLE, onMainValue { firstFocusUnderline.visibility })
         onMain {
             assertTrue("a different Home card receives focus", secondFocusCard.requestFocus())
@@ -1829,8 +1969,37 @@ class HomeFeedRouteRetentionInstrumentationTest {
                         drawable is BitmapDrawable && drawable.bitmap.getPixel(0, 0) == Color.GREEN
                     }
             }
-            assertEquals("the reusable card updates its accessibility title to the new item",
-                "$TITLE 1, from $PROVIDER_NAME", targetTileAfterRebind.contentDescription)
+            assertTrue("the reusable card updates its accessibility title to the new item",
+                targetTileAfterRebind.contentDescription?.toString()
+                    ?.startsWith("$TITLE 1, from $PROVIDER_NAME") == true)
+            val recycledItem = readField(targetTileAfterRebind, "boundRailItem")
+                ?: throw AssertionError("the recycled poster tile keeps its current bound item")
+            val unbindTile = targetTileAfterRebind.javaClass.getDeclaredMethod("unbind")
+                .apply { isAccessible = true }
+            val bindTile = targetTileAfterRebind.javaClass.getDeclaredMethod(
+                "bind", recycledItem.javaClass).apply { isAccessible = true }
+            assertEquals("the rebound eligible poster exposes one Save & organize action", 1,
+                onMainValue {
+                    targetTileAfterRebind.createAccessibilityNodeInfo().actionList.count {
+                        it.label?.toString() == "Save & organize"
+                    }
+                })
+            onMain { unbindTile.invoke(targetTileAfterRebind) }
+            assertEquals("recycling removes its old Save & organize action", 0,
+                onMainValue {
+                    targetTileAfterRebind.createAccessibilityNodeInfo().actionList.count {
+                        it.label?.toString() == "Save & organize"
+                    }
+                })
+            assertFalse("recycling removes the old poster long-press listener",
+                onMainValue { targetTileAfterRebind.performLongClick() })
+            onMain { bindTile.invoke(targetTileAfterRebind, recycledItem) }
+            assertEquals("rebinding adds exactly one current Save & organize action", 1,
+                onMainValue {
+                    targetTileAfterRebind.createAccessibilityNodeInfo().actionList.count {
+                        it.label?.toString() == "Save & organize"
+                    }
+                })
             assertNotNull("the reusable card updates its visible title to the new item",
                 findView(targetTileAfterRebind) {
                     it is TextView && it.text?.toString() == "$TITLE 1"
@@ -2021,6 +2190,126 @@ class HomeFeedRouteRetentionInstrumentationTest {
             HOME_ITEM_COUNT + 1, expandedAdapter.itemCount)
         assertEquals("the loading footer occupies exactly the final grid row", 1,
             expandedAdapter.getItemViewType(HOME_ITEM_COUNT))
+        await("the first View all poster is attached") {
+            onMainValue { expandedList.findViewHolderForAdapterPosition(0) != null }
+        }
+        val expandedPoster = onMainValue {
+            val holder = expandedList.findViewHolderForAdapterPosition(0)
+                ?: throw AssertionError("the first View all poster must remain attached")
+            (holder.itemView as? ViewGroup)?.getChildAt(0)
+                ?: throw AssertionError("the View all poster tile must be mounted")
+        }
+        val expandedSaveCue = findView(expandedPoster) {
+            it is Button && it.contentDescription?.toString()?.startsWith("Save or organize ") == true
+        } ?: throw AssertionError("the View all poster keeps its visible save cue")
+        assertEquals("the View all plus remains visible without a separate focus stop",
+            View.VISIBLE, onMainValue { expandedSaveCue.visibility })
+        assertFalse("View all plus is not focusable", onMainValue { expandedSaveCue.isFocusable })
+        onMain {
+            assertTrue("the View all poster can receive remote focus", expandedPoster.requestFocus())
+            assertTrue("held Select opens Save & organize from View all",
+                expandedPoster.performLongClick())
+        }
+        await("View all poster long-press shows Save & organize") {
+            activeWindowHasExactText("Save & organize")
+        }
+        val expandedDialog = readField(shell!!, "expandedHomeRailDialog") as? AlertDialog
+            ?: throw AssertionError("the View all dialog remains mounted below Save & organize")
+        assertTrue("Save & organize is opened over the still-visible View all grid",
+            expandedDialog.isShowing)
+        val canceledViewAllSave = clickActiveWindowText("Cancel")
+        assertTrue("the View all save dialog can be canceled; "
+                + activeWindowTextDiagnostics("Cancel"), canceledViewAllSave)
+        await("cancel returns focus to the originating View all poster") {
+            !activeWindowHasExactText("Save & organize")
+                && onMainValue { expandedList.findFocus() === expandedPoster }
+        }
+        val saveProvider = OrbitShellActivity::class.java.getDeclaredMethod(
+            "findProvider", String::class.java, String::class.java)
+            .apply { isAccessible = true }.invoke(shell, profileId, providerId)
+            ?: throw AssertionError("the fixture provider remains available for saving")
+        val savedStableId = saveProvider.javaClass.getDeclaredMethod(
+            "stableId", String::class.java).apply { isAccessible = true }
+            .invoke(saveProvider, "$FIXTURE_TITLE_URL/0") as String
+        val homeLibraryStore = readField(shell!!, "libraryStore")
+            ?: throw AssertionError("the shell keeps the local library store available")
+        val getSavedTitle = homeLibraryStore.javaClass.getDeclaredMethod(
+            "getSavedTitle", String::class.java, String::class.java)
+            .apply { isAccessible = true }
+        fun savedFixtureTitle(): LocalLibraryStore.SavedTitle? = onMainValue {
+            getSavedTitle.invoke(homeLibraryStore, profileId, savedStableId)
+                as? LocalLibraryStore.SavedTitle
+        }
+        assertNull("the disposable fixture title starts unsaved", savedFixtureTitle())
+        onMain { assertTrue("the View all poster can reopen Save & organize",
+            expandedPoster.performLongClick()) }
+        await("the View all poster reopens Save & organize for a successful save") {
+            activeWindowHasExactText("Save & organize")
+        }
+        assertTrue("Watching can be selected in Save & organize",
+            clickActiveWindowText("Watching"))
+        assertTrue("the selected Watching status can be saved",
+            clickActiveWindowText("Save"))
+        fun saveStateSnapshot(): String {
+            val saved = savedFixtureTitle()
+            val pendingFocus = onMainValue { readField(shell!!, "pendingFocusTag") }
+            val focusedNodes = onMainValue {
+                shell!!.currentFocus to expandedList.findFocus()
+            }
+            val activityFocus = focusedNodes.first
+            val gridFocus = focusedNodes.second
+            val dialogDecor = onMainValue { expandedDialog.window?.decorView }
+            return "dialogOpen=${activeWindowHasExactText("Save & organize")}, " +
+                "savedStableId=${saved?.stableId}, savedStatus=${saved?.watchStatus}, " +
+                "pendingFocusTag=$pendingFocus, activityFocusTag=${activityFocus?.tag}, " +
+                "activityFocusClass=${activityFocus?.javaClass?.simpleName}, " +
+                "gridFocusTag=${gridFocus?.tag}, gridFocusClass=${gridFocus?.javaClass?.simpleName}, " +
+                "gridFocusAttached=${gridFocus?.isAttachedToWindow}, " +
+                "gridFocusInDialog=${gridFocus?.rootView === dialogDecor}, " +
+                "viewAllOpen=${expandedDialog.isShowing}"
+        }
+        Log.i("OrbitSaveFocus", "after Save click: ${saveStateSnapshot()}")
+        try {
+            await("Save closes after its successful save operation") {
+                !activeWindowHasExactText("Save & organize")
+            }
+        } catch (failure: AssertionError) {
+            Log.e("OrbitSaveFocus", "Save dialog close timed out: ${saveStateSnapshot()}", failure)
+            throw failure
+        }
+        Log.i("OrbitSaveFocus", "after dialog close: ${saveStateSnapshot()}")
+        await("successful save persists the Watching status") {
+            savedFixtureTitle()?.watchStatus == LocalLibraryStore.STATUS_WATCHING
+        }
+        Log.i("OrbitSaveFocus", "after Watching persisted: ${saveStateSnapshot()}")
+        fun focusedSavedTile(): View? = onMainValue {
+            val focused = expandedList.findFocus() ?: return@onMainValue null
+            val dialogDecor = expandedDialog.window?.decorView ?: return@onMainValue null
+            if (!expandedDialog.isShowing || focused.rootView !== dialogDecor
+                || focused.tag != expandedPoster.tag || !focused.isAttachedToWindow) {
+                return@onMainValue null
+            }
+            val itemView = expandedList.findContainingItemView(focused)
+                ?: return@onMainValue null
+            findViewOnUi(itemView) {
+                it.tag == expandedPoster.tag && it.isFocusable && it.isFocused
+                    && it.javaClass.simpleName == "ProviderMediaRailTile"
+            }
+        }
+        await("successful save restores focus to the tagged View all provider poster") {
+            focusedSavedTile() != null
+        }
+        assertEquals("successful save persists the selected Watching status",
+            LocalLibraryStore.STATUS_WATCHING, savedFixtureTitle()?.watchStatus)
+        assertTrue("successful save keeps the expanded View all dialog open",
+            expandedDialog.isShowing)
+        val focusedSavedPoster = focusedSavedTile()
+        assertNotNull("focus returns to a ProviderMediaRailTile in the expanded grid",
+            focusedSavedPoster)
+        assertTrue("the saved poster with the originating stable tag is attached and focused",
+            focusedSavedPoster!!.isAttachedToWindow && focusedSavedPoster.isFocused)
+        assertEquals("the successful-save focus target keeps the originating poster tag",
+            expandedPoster.tag, focusedSavedPoster.tag)
         val expandedAdapterChanges = CopyOnWriteArrayList<String>()
         onMain {
             expandedAdapter.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
@@ -2352,6 +2641,114 @@ class HomeFeedRouteRetentionInstrumentationTest {
             fixtureApi.homeRequests.size)
         assertTrue("the metadata refresh replaces the old Home batch",
             readField(shell!!, "homeProviderBatch") !== initialBatch)
+
+        scrollHomeShelfToTop(shell!!, LONG_SHELF_TITLE)
+        val refreshedLongRail = findHomeRail(shell!!, LONG_SHELF_TITLE)
+            ?: throw AssertionError("the refreshed long-shelf rail is attached")
+        onMain {
+            val layout = refreshedLongRail.layoutManager as? LinearLayoutManager
+                ?: throw AssertionError("the refreshed Home rail keeps a linear layout manager")
+            layout.scrollToPositionWithOffset(0, 0)
+        }
+        try {
+            await("the refreshed long-shelf poster is attached before save checks") {
+                onMainValue {
+                    findViewOnUi(shell!!.window.decorView) {
+                        it.tag is String && it.contentDescription?.toString()
+                            ?.startsWith("$TITLE 0, from $PROVIDER_NAME") == true
+                    } != null
+                }
+            }
+        } catch (failure: AssertionError) {
+            throw AssertionError("the refreshed long-shelf poster is not attached; "
+                + mountedProviderPosterDiagnostics(shell!!), failure)
+        }
+        val savePoster = findView(shell!!.window.decorView) {
+            it.tag is String && it.contentDescription?.toString()
+                ?.startsWith("$TITLE 0, from $PROVIDER_NAME") == true
+        } ?: throw AssertionError("the refreshed Home rail exposes its provider poster; "
+                + mountedProviderPosterDiagnostics(shell!!))
+        val savePosterTag = savePoster.tag as String
+        assertTrue("the poster announces the hold-Select gesture to screen readers",
+            savePoster.contentDescription?.toString()
+                ?.contains("Hold Select to save with Save & organize") == true)
+        val posterSaveAction = onMainValue {
+            savePoster.createAccessibilityNodeInfo().actionList.firstOrNull {
+                it.label?.toString() == "Save & organize"
+            }
+        }
+        assertNotNull("screen readers can invoke Save & organize on the poster itself",
+            posterSaveAction)
+        onMain {
+            assertTrue("the poster accessibility action opens Save & organize",
+                savePoster.performAccessibilityAction(posterSaveAction!!.id, Bundle()))
+        }
+        await("the accessibility action shows Save & organize") {
+            activeWindowHasExactText("Save & organize")
+        }
+        assertFalse("saving from the accessibility action does not open title details",
+            readField(shell!!, "providerTitleDetailsOpen") as Boolean)
+        assertTrue("Save & organize can be dismissed with Cancel",
+            clickActiveWindowText("Cancel"))
+        await("Cancel closes the save dialog") {
+            !activeWindowHasExactText("Save & organize")
+                && shell!!.currentFocus?.tag == savePosterTag
+        }
+
+        val selectDownTime = SystemClock.uptimeMillis()
+        instrumentation.sendKeySync(KeyEvent(selectDownTime, selectDownTime,
+            KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER, 0))
+        SystemClock.sleep(android.view.ViewConfiguration.getLongPressTimeout() + 250L)
+        instrumentation.sendKeySync(KeyEvent(selectDownTime, SystemClock.uptimeMillis(),
+            KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER, 0))
+        await("a held remote Select opens Save & organize") {
+            activeWindowHasExactText("Save & organize")
+        }
+        assertFalse("held remote Select does not open title details",
+            readField(shell!!, "providerTitleDetailsOpen") as Boolean)
+        assertTrue("the remote long-press dialog can be canceled",
+            clickActiveWindowText("Cancel"))
+        await("canceling remote long-press save restores focus to the poster") {
+            !activeWindowHasExactText("Save & organize")
+                && shell!!.currentFocus?.tag == savePosterTag
+        }
+
+        onMain {
+            assertTrue("holding Select on the Home poster opens Save & organize",
+                savePoster.performLongClick())
+        }
+        await("the Home poster long-press shows Save & organize") {
+            activeWindowHasExactText("Save & organize")
+        }
+        assertFalse("poster long-press does not also open title details",
+            readField(shell!!, "providerTitleDetailsOpen") as Boolean)
+        assertTrue("the poster long-press dialog can be canceled",
+            clickActiveWindowText("Cancel"))
+        await("canceling long-press save restores focus to the poster") {
+            !activeWindowHasExactText("Save & organize")
+                && shell!!.currentFocus?.tag == savePosterTag
+        }
+
+        val activity = shell ?: throw AssertionError("the isolated shell must remain open")
+        setField(activity, "isTelevision", false)
+        onMain { invokeRender(activity) }
+        val phoneSaveCue = findView(activity.window.decorView) {
+            it is Button && it.contentDescription?.toString()
+                ?.startsWith("Save or organize $TITLE 0") == true
+        } ?: throw AssertionError("phone Home retains the poster save button")
+        assertTrue("phone Home keeps its save button focusable", phoneSaveCue.isFocusable)
+        assertTrue("phone Home keeps its save button clickable", phoneSaveCue.isClickable)
+        assertTrue("phone Home keeps the save button in accessibility traversal",
+            phoneSaveCue.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO)
+        val phoneSaveNode = onMainValue { phoneSaveCue.createAccessibilityNodeInfo() }
+        assertTrue("phone Home exposes an accessibility click for the save button",
+            phoneSaveNode.isClickable && phoneSaveNode.actionList.any {
+                it.id == AccessibilityNodeInfo.ACTION_CLICK
+            })
+        onMain { assertTrue("the phone save button opens Save & organize", phoneSaveCue.performClick()) }
+        await("phone save button shows Save & organize") { activeWindowHasExactText("Save & organize") }
+        assertTrue("phone save dialog can be canceled", clickActiveWindowText("Cancel"))
+        await("phone save dialog closes") { !activeWindowHasExactText("Save & organize") }
     }
 
     @After
@@ -2603,8 +3000,10 @@ class HomeFeedRouteRetentionInstrumentationTest {
         val focused = activity.currentFocus
         "rail(attached=${rail.isAttachedToWindow}, shown=${rail.isShown}, " +
             "windowFocus=${rail.hasWindowFocus()}, size=${rail.width}x${rail.height}), " +
+            "touchMode=${activity.window.decorView.isInTouchMode}, " +
             "target(attached=${target.isAttachedToWindow}, shown=${target.isShown}, " +
-            "focusable=${target.isFocusable}, enabled=${target.isEnabled}, " +
+            "focusable=${target.isFocusable}, focusableInTouchMode=${target.isFocusableInTouchMode}, " +
+            "enabled=${target.isEnabled}, " +
             "size=${target.width}x${target.height}, itemPosition=" +
             "${if (item == null) RecyclerView.NO_POSITION else rail.getChildAdapterPosition(item)}), " +
             "currentFocusTag=${focused?.tag}"
@@ -2639,6 +3038,43 @@ class HomeFeedRouteRetentionInstrumentationTest {
         } as? TextView
     }
 
+    private fun countText(activity: OrbitShellActivity, expected: String): Int = onUiValue {
+        var matches = 0
+        fun count(view: View) {
+            if (view is TextView && view.text?.toString() == expected) matches++
+            if (view is ViewGroup) for (index in 0 until view.childCount) {
+                count(view.getChildAt(index))
+            }
+        }
+        count(activity.window.decorView)
+        matches
+    }
+
+    private fun activeWindowHasExactText(expectedText: String): Boolean {
+        val root = instrumentation.uiAutomation.rootInActiveWindow ?: return false
+        return root.findAccessibilityNodeInfosByText(expectedText).any { node ->
+            node.text?.toString() == expectedText
+                || node.contentDescription?.toString() == expectedText
+        }
+    }
+
+    private fun clickActiveWindowText(expectedText: String): Boolean {
+        val root = instrumentation.uiAutomation.rootInActiveWindow ?: return false
+        val target = root.findAccessibilityNodeInfosByText(expectedText).firstOrNull { node ->
+            node.text?.toString()?.equals(expectedText, ignoreCase = true) == true
+                || node.contentDescription?.toString()
+                    ?.equals(expectedText, ignoreCase = true) == true
+        } ?: return false
+        return target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
+    private fun activeWindowTextDiagnostics(expectedText: String): String {
+        val root = instrumentation.uiAutomation.rootInActiveWindow
+            ?: return "no active accessibility window"
+        val matches = root.findAccessibilityNodeInfosByText(expectedText)
+        return "root=$root; matches=${matches.joinToString { it.toString() }}"
+    }
+
     private fun fixtureArtworkColor(image: ImageView): Int? = onMainValue {
         val bitmap = (image.drawable as? BitmapDrawable)?.bitmap ?: return@onMainValue null
         if (bitmap.width <= 0 || bitmap.height <= 0) return@onMainValue null
@@ -2660,6 +3096,41 @@ class HomeFeedRouteRetentionInstrumentationTest {
             if (child != null) findViewOnUi(child, predicate)?.let { return it }
         }
         return null
+    }
+
+    private fun mountedProviderPosterDiagnostics(activity: OrbitShellActivity): String = onUiValue {
+        val labels = ArrayList<String>()
+        val viewport = findTagged(activity, "route_page_scroll") as? RecyclerView
+        val viewportDetails = if (viewport == null) "<no Home viewport>" else {
+            val layout = viewport.layoutManager as? LinearLayoutManager
+            val adapter = viewport.adapter
+            val rows = if (adapter == null) emptyList<Any?>()
+                else readField(adapter, "rows") as? List<*> ?: emptyList<Any?>()
+            val row = rows.firstOrNull { it != null
+                && readField(it, "title") == LONG_SHELF_TITLE }
+            val state = if (row == null) null else readField(row, "railState")
+            val items = if (state == null) emptyList<Any?>()
+                else readField(state, "items") as? List<*> ?: emptyList<Any?>()
+            "visible=${layout?.findFirstVisibleItemPosition()}..${layout?.findLastVisibleItemPosition()}, " +
+                "longRowIndex=${rows.indexOf(row)}, longRow=$row, " +
+                "longItems=${items.size}, loading=${state?.let { readField(it, "loading") }}, " +
+                "failed=${state?.let { readField(it, "failed") }}"
+        }
+        fun inspect(view: View) {
+            val description = view.contentDescription?.toString()
+            val tag = view.tag?.toString()
+            if ((description?.contains(TITLE) == true)
+                || (tag?.startsWith("home_provider_") == true)) {
+                labels.add("tag=$tag, description=$description, shown=${view.isShown}, "
+                    + "attached=${view.isAttachedToWindow}")
+            }
+            if (view is ViewGroup) for (index in 0 until view.childCount) {
+                inspect(view.getChildAt(index))
+            }
+        }
+        inspect(activity.window.decorView)
+        "route=${shellState(activity)}, television=${readField(activity, "isTelevision")}, " +
+            "viewport=$viewportDetails, posters=$labels"
     }
 
     private fun await(message: String, predicate: () -> Boolean) {
@@ -2717,6 +3188,31 @@ class HomeFeedRouteRetentionInstrumentationTest {
             onMain(action)
             await("the Home shelf row attaches after programmatic positioning") {
                 onMainValue { findText(activity, sectionTitle) != null }
+            }
+        }
+    }
+
+    private fun scrollHomeShelfToTop(activity: OrbitShellActivity, sectionTitle: String) {
+        val viewport = findTagged(activity, "route_page_scroll") as? RecyclerView
+            ?: throw AssertionError("the Home viewport must be a vertical RecyclerView")
+        val adapter = viewport.adapter
+            ?: throw AssertionError("the Home viewport must expose its row adapter")
+        val rows = readField(adapter, "rows") as? List<*>
+            ?: throw AssertionError("the Home viewport must expose semantic rows")
+        val position = rows.indexOfFirst { row ->
+            row != null && readField(row, "title") == sectionTitle
+        }
+        assertTrue("the refreshed Home rows include $sectionTitle", position >= 0)
+        onMain {
+            val layout = viewport.layoutManager as? LinearLayoutManager
+                ?: throw AssertionError("the Home viewport keeps a linear layout manager")
+            layout.scrollToPositionWithOffset(position, 0)
+        }
+        await("$sectionTitle attaches at the top of the Home viewport") {
+            onMainValue {
+                val heading = findText(activity, sectionTitle) ?: return@onMainValue false
+                heading.isAttachedToWindow && heading.isShown
+                    && viewport.findContainingViewHolder(heading) != null
             }
         }
     }

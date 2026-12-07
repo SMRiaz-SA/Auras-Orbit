@@ -27,6 +27,7 @@ import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -696,30 +697,34 @@ class Cs3ProviderFlowInstrumentationTest {
 
         val activity = shell ?: error("OrbitShellActivity was not retained")
         onMain { invokeRender(activity) }
+        val isTelevision = readField(activity, "isTelevision") as? Boolean == true
+        val expectedHomeShelves = listOf(
+            SHELF_A_TITLE to "$MOVIE_A_TITLE, from $FIXTURE_PROVIDER_NAME",
+            SHELF_B_TITLE to "$MOVIE_B_TITLE, from $FIXTURE_PROVIDER_NAME",
+            SECONDARY_SHELF_A_TITLE to "$SECONDARY_MOVIE_G_TITLE, from $SECONDARY_PROVIDER_NAME",
+            SECONDARY_SHELF_B_TITLE to "$SECONDARY_MOVIE_H_TITLE, from $SECONDARY_PROVIDER_NAME",
+        )
         await("ordered fixture movie shelves must arrive on Home",
             failureDetails = {
                 homeFeedFailureSummary(activity, profileId, selectedProviderIds, provider,
                     secondaryProvider)
             }) {
-            findText(activity, SHELF_A_TITLE) != null && findText(activity, SHELF_B_TITLE) != null
-                && findText(activity, SECONDARY_SHELF_A_TITLE) != null
-                && findText(activity, SECONDARY_SHELF_B_TITLE) != null
-                && findText(activity, MOVIE_A_TITLE) != null && findText(activity, MOVIE_B_TITLE) != null
-                && findText(activity, SECONDARY_MOVIE_G_TITLE) != null
-                && findText(activity, SECONDARY_MOVIE_H_TITLE) != null
-                && isVisibleLaidOut(findText(activity, SHELF_A_TITLE))
-                && isVisibleLaidOut(findText(activity, SHELF_B_TITLE))
-                && isVisibleLaidOut(findText(activity, SECONDARY_SHELF_A_TITLE))
-                && isVisibleLaidOut(findText(activity, SECONDARY_SHELF_B_TITLE))
-                && isVisibleLaidOut(findContentDescription(activity,
-                    "$MOVIE_A_TITLE, from $FIXTURE_PROVIDER_NAME"))
-                && isVisibleLaidOut(findContentDescription(activity,
-                    "$MOVIE_B_TITLE, from $FIXTURE_PROVIDER_NAME"))
-                && isVisibleLaidOut(findContentDescription(activity,
-                    "$SECONDARY_MOVIE_G_TITLE, from $SECONDARY_PROVIDER_NAME"))
-                && isVisibleLaidOut(findContentDescription(activity,
-                    "$SECONDARY_MOVIE_H_TITLE, from $SECONDARY_PROVIDER_NAME"))
+            if (isTelevision) {
+                val shelfRows = tvHomeRows(activity)
+                expectedHomeShelves.all { (title, _) ->
+                    shelfRows.any { it.title == title && it.key.startsWith("home:rail:") }
+                }
+            } else {
+                expectedHomeShelves.all { (title, description) ->
+                    isVisibleLaidOut(findText(activity, title))
+                        && isVisibleLaidOut(findContentDescription(activity, description))
+                } && listOf(MOVIE_A_TITLE, MOVIE_B_TITLE,
+                    SECONDARY_MOVIE_G_TITLE, SECONDARY_MOVIE_H_TITLE).all {
+                    findText(activity, it) != null
+                }
+            }
         }
+        if (isTelevision) scrollTvHomeToRow(activity, "home:featured")
         await("the featured Home title must use the deterministic coast artwork") {
             val hero = findContentDescription(activity, "$MOVIE_A_TITLE from $FIXTURE_PROVIDER_NAME")
             hero != null && findView(hero) { it is android.widget.ImageView }?.let {
@@ -736,49 +741,95 @@ class Cs3ProviderFlowInstrumentationTest {
             secondaryProvider.homeRequests.take(2))
         val initialHomeRequests = provider.homeRequests.toList()
         val initialSecondaryHomeRequests = secondaryProvider.homeRequests.toList()
-        val shelfA = findText(activity, SHELF_A_TITLE)!!
-        val shelfB = findText(activity, SHELF_B_TITLE)!!
-        val shelfC = findText(activity, SECONDARY_SHELF_A_TITLE)!!
-        val shelfD = findText(activity, SECONDARY_SHELF_B_TITLE)!!
-        Log.i(TAG, "HOME_SHELF_LAYOUT " +
-            "A=(x=${locationX(shelfA)},y=${locationY(shelfA)}) " +
-            "B=(x=${locationX(shelfB)},y=${locationY(shelfB)}) " +
-            "C=(x=${locationX(shelfC)},y=${locationY(shelfC)}) " +
-            "D=(x=${locationX(shelfD)},y=${locationY(shelfD)})")
-        val homeMovieA = findContentDescription(activity, "$MOVIE_A_TITLE, from $FIXTURE_PROVIDER_NAME")
-        val homeMovieB = findContentDescription(activity, "$MOVIE_B_TITLE, from $FIXTURE_PROVIDER_NAME")
-        val homeMovieG = findContentDescription(activity,
-            "$SECONDARY_MOVIE_G_TITLE, from $SECONDARY_PROVIDER_NAME")
-        val homeMovieH = findContentDescription(activity,
-            "$SECONDARY_MOVIE_H_TITLE, from $SECONDARY_PROVIDER_NAME")
-        assertNotNull("the first shelf movie is attributed to its provider", homeMovieA)
-        assertNotNull("the second shelf movie is attributed to its provider", homeMovieB)
-        assertNotNull("the third shelf movie is attributed to the second provider", homeMovieG)
-        assertNotNull("the fourth shelf movie is attributed to the second provider", homeMovieH)
-        scrollToTop(shelfA)
-        captureScreenshot("home-featured-populated.png", listOf(
-            "$MOVIE_A_TITLE from $FIXTURE_PROVIDER_NAME",
-        ))
-        captureScreenshot("home-top-populated.png", listOf(
-            "$MOVIE_A_TITLE from $FIXTURE_PROVIDER_NAME",
-        ))
-        bringIntoView(shelfA)
-        captureScreenshot("home.png", listOf(
-            SHELF_A_TITLE,
-            "$MOVIE_A_TITLE, from $FIXTURE_PROVIDER_NAME",
-        ))
-        assertTrue("the first Home movie precedes the second Home movie",
-            locationY(homeMovieA!!) < locationY(homeMovieB!!))
-        assertTrue("Home preserves selected provider order across source-attributed rails",
-            locationY(shelfA) < locationY(shelfB)
-                && locationY(shelfB) < locationY(shelfC) && locationY(shelfC) < locationY(shelfD)
-                && locationY(homeMovieB) < locationY(homeMovieG!!)
-                && locationY(homeMovieG) < locationY(homeMovieH!!))
-        bringIntoView(shelfC)
-        captureScreenshot("home-second-provider-rail.png", listOf(
-            SECONDARY_SHELF_A_TITLE,
-            "$SECONDARY_MOVIE_G_TITLE, from $SECONDARY_PROVIDER_NAME",
-        ))
+        if (isTelevision) {
+            captureScreenshot("home-featured-populated.png", listOf(
+                "$MOVIE_A_TITLE from $FIXTURE_PROVIDER_NAME",
+            ))
+            captureScreenshot("home-top-populated.png", listOf(
+                "$MOVIE_A_TITLE from $FIXTURE_PROVIDER_NAME",
+            ))
+            val shelfRows = expectedHomeShelves.map { (title, _) ->
+                tvHomeRow(activity, title)
+                    ?: throw AssertionError("TV Home adapter must contain shelf row $title")
+            }
+            assertTrue("TV Home preserves provider shelf order in adapter positions",
+                shelfRows.zipWithNext().all { (first, second) -> first.position < second.position })
+            expectedHomeShelves.forEachIndexed { index, (title, description) ->
+                scrollTvHomeToRow(activity, shelfRows[index].position)
+                await("TV Home must lay out the $title header and card", failureDetails = {
+                    homeFeedFailureSummary(activity, profileId, selectedProviderIds, provider,
+                        secondaryProvider)
+                }) {
+                    isVisibleLaidOut(findText(activity, title))
+                        && isVisibleLaidOut(findProviderHomeShelfCard(activity, description))
+                }
+                val card = findProviderHomeShelfCard(activity, description)
+                    ?: throw AssertionError("TV Home shelf card must render: $description")
+                val renderedCardDescription = card.contentDescription?.toString()
+                    ?: throw AssertionError("TV Home shelf card must expose an accessibility description")
+                assertTrue("TV Home shelf card attribution must match the expected provider",
+                    renderedCardDescription.startsWith(description))
+                assertEquals("each fixture shelf card keeps its adapter position in the rail",
+                    0, recyclerAdapterPosition(card))
+                if (title == SHELF_A_TITLE) captureScreenshot("home.png", listOf(
+                    SHELF_A_TITLE,
+                    renderedCardDescription,
+                ))
+                if (title == SECONDARY_SHELF_A_TITLE) {
+                    captureScreenshot("home-second-provider-rail.png", listOf(
+                        SECONDARY_SHELF_A_TITLE,
+                        renderedCardDescription,
+                    ))
+                }
+            }
+        } else {
+            val shelfA = findText(activity, SHELF_A_TITLE)!!
+            val shelfB = findText(activity, SHELF_B_TITLE)!!
+            val shelfC = findText(activity, SECONDARY_SHELF_A_TITLE)!!
+            val shelfD = findText(activity, SECONDARY_SHELF_B_TITLE)!!
+            Log.i(TAG, "HOME_SHELF_LAYOUT " +
+                "A=(x=${locationX(shelfA)},y=${locationY(shelfA)}) " +
+                "B=(x=${locationX(shelfB)},y=${locationY(shelfB)}) " +
+                "C=(x=${locationX(shelfC)},y=${locationY(shelfC)}) " +
+                "D=(x=${locationX(shelfD)},y=${locationY(shelfD)})")
+            val homeMovieA = findContentDescription(activity,
+                "$MOVIE_A_TITLE, from $FIXTURE_PROVIDER_NAME")
+            val homeMovieB = findContentDescription(activity,
+                "$MOVIE_B_TITLE, from $FIXTURE_PROVIDER_NAME")
+            val homeMovieG = findContentDescription(activity,
+                "$SECONDARY_MOVIE_G_TITLE, from $SECONDARY_PROVIDER_NAME")
+            val homeMovieH = findContentDescription(activity,
+                "$SECONDARY_MOVIE_H_TITLE, from $SECONDARY_PROVIDER_NAME")
+            assertNotNull("the first shelf movie is attributed to its provider", homeMovieA)
+            assertNotNull("the second shelf movie is attributed to its provider", homeMovieB)
+            assertNotNull("the third shelf movie is attributed to the second provider", homeMovieG)
+            assertNotNull("the fourth shelf movie is attributed to the second provider", homeMovieH)
+            scrollToTop(shelfA)
+            captureScreenshot("home-featured-populated.png", listOf(
+                "$MOVIE_A_TITLE from $FIXTURE_PROVIDER_NAME",
+            ))
+            captureScreenshot("home-top-populated.png", listOf(
+                "$MOVIE_A_TITLE from $FIXTURE_PROVIDER_NAME",
+            ))
+            bringIntoView(shelfA)
+            captureScreenshot("home.png", listOf(
+                SHELF_A_TITLE,
+                "$MOVIE_A_TITLE, from $FIXTURE_PROVIDER_NAME",
+            ))
+            assertTrue("the first Home movie precedes the second Home movie",
+                locationY(homeMovieA!!) < locationY(homeMovieB!!))
+            assertTrue("Home preserves selected provider order across source-attributed rails",
+                locationY(shelfA) < locationY(shelfB)
+                    && locationY(shelfB) < locationY(shelfC) && locationY(shelfC) < locationY(shelfD)
+                    && locationY(homeMovieB) < locationY(homeMovieG!!)
+                    && locationY(homeMovieG) < locationY(homeMovieH!!))
+            bringIntoView(shelfC)
+            captureScreenshot("home-second-provider-rail.png", listOf(
+                SECONDARY_SHELF_A_TITLE,
+                "$SECONDARY_MOVIE_G_TITLE, from $SECONDARY_PROVIDER_NAME",
+            ))
+        }
+        if (isTelevision) scrollTvHomeToRow(activity, "home:continue")
         val continueWatchingHeading = findText(activity, "Continue Watching")
             ?: throw AssertionError("Home must show the Continue Watching section")
         val continueWatchingDescriptions = listOf(
@@ -809,11 +860,11 @@ class Cs3ProviderFlowInstrumentationTest {
             findContentDescription(activity, description)
                 ?: throw AssertionError("Continue Watching card must be visible to Orbit's view tree: $description")
         }
+        bringIntoView(continueCardViews.first())
         val visibleContinueCards = continueCardViews.count { view ->
             val rect = Rect()
             view.getGlobalVisibleRect(rect) && rect.width() >= view.width * 0.98f
         }
-        val isTelevision = readField(activity, "isTelevision") as? Boolean == true
         if (!isTelevision) {
             val expectedPhoneCardWidthPx = Math.round(
                 176f * activity.resources.displayMetrics.density)
@@ -902,8 +953,12 @@ class Cs3ProviderFlowInstrumentationTest {
             assertTrue("Home navigation returns to the provider fixture", homeNav!!.performClick())
         }
         await("Home can return from the populated personal Library") {
-            shellState(activity).route == ShellRoute.HOME && findText(activity, SHELF_A_TITLE) != null
+            shellState(activity).route == ShellRoute.HOME
+                && homeShelfAvailable(activity, SHELF_A_TITLE)
         }
+        awaitTvHomeShelfAfterReturn(activity, SHELF_A_TITLE,
+            "$MOVIE_A_TITLE, from $FIXTURE_PROVIDER_NAME",
+            "TV Home first provider shelf must be visible after returning from Library")
         assertEquals("returning from Library reuses the active Home provider feed",
             initialHomeRequests, provider.homeRequests.toList())
         assertEquals("returning from Library reuses the secondary Home provider feed",
@@ -936,8 +991,12 @@ class Cs3ProviderFlowInstrumentationTest {
             assertTrue("Home navigation returns to the provider fixture", homeNav!!.performClick())
         }
         await("Home can return from Settings") {
-            shellState(activity).route == ShellRoute.HOME && findText(activity, SHELF_A_TITLE) != null
+            shellState(activity).route == ShellRoute.HOME
+                && homeShelfAvailable(activity, SHELF_A_TITLE)
         }
+        awaitTvHomeShelfAfterReturn(activity, SHELF_A_TITLE,
+            "$MOVIE_A_TITLE, from $FIXTURE_PROVIDER_NAME",
+            "TV Home first provider shelf must be visible after returning from Settings")
         assertEquals("returning from Settings reuses the active Home provider feed",
             initialHomeRequests, provider.homeRequests.toList())
         assertEquals("returning from Settings reuses the secondary Home provider feed",
@@ -958,8 +1017,12 @@ class Cs3ProviderFlowInstrumentationTest {
             assertTrue("Home navigation returns to the active provider feed", homeNav!!.performClick())
         }
         await("Home can return from universal Search") {
-            shellState(activity).route == ShellRoute.HOME && findText(activity, SHELF_A_TITLE) != null
+            shellState(activity).route == ShellRoute.HOME
+                && homeShelfAvailable(activity, SHELF_A_TITLE)
         }
+        awaitTvHomeShelfAfterReturn(activity, SHELF_A_TITLE,
+            "$MOVIE_A_TITLE, from $FIXTURE_PROVIDER_NAME",
+            "TV Home first provider shelf must be visible after returning from Search")
         assertEquals("returning from Search reuses the active Home provider feed",
             initialHomeRequests, provider.homeRequests.toList())
         assertEquals("returning from Search reuses the secondary Home provider feed",
@@ -3685,6 +3748,74 @@ class Cs3ProviderFlowInstrumentationTest {
         }
     }
 
+    private data class TvHomeRowSnapshot(
+        val position: Int,
+        val key: String,
+        val title: String,
+    )
+
+    private fun tvHomeRows(activity: OrbitShellActivity): List<TvHomeRowSnapshot> = onMain {
+        val adapter = readField(activity, "homeFeedRowsAdapter") ?: return@onMain emptyList()
+        val rows = readField(adapter, "rows") as? List<*> ?: return@onMain emptyList()
+        rows.mapIndexedNotNull { position, row ->
+            if (row == null) return@mapIndexedNotNull null
+            TvHomeRowSnapshot(position, readField(row, "key") as? String ?: "",
+                readField(row, "title") as? String ?: "")
+        }
+    }
+
+    private fun tvHomeRow(activity: OrbitShellActivity, title: String): TvHomeRowSnapshot? =
+        tvHomeRows(activity).firstOrNull { it.title == title }
+
+    private fun scrollTvHomeToRow(activity: OrbitShellActivity, key: String) {
+        val row = tvHomeRows(activity).firstOrNull { it.key == key }
+            ?: throw AssertionError("TV Home adapter must contain row $key")
+        scrollTvHomeToRow(activity, row.position)
+    }
+
+    private fun scrollTvHomeToRow(activity: OrbitShellActivity, position: Int) {
+        onMain {
+            val viewport = readField(activity, "homeFeedRowsViewport") as? RecyclerView
+                ?: throw AssertionError("TV Home row viewport must be available")
+            val layoutManager = viewport.layoutManager as? LinearLayoutManager
+                ?: throw AssertionError("TV Home must use a vertical LinearLayoutManager")
+            layoutManager.scrollToPositionWithOffset(position, 0)
+        }
+        instrumentation.waitForIdleSync()
+    }
+
+    private fun awaitTvHomeShelfAfterReturn(
+        activity: OrbitShellActivity,
+        title: String,
+        cardDescription: String,
+        description: String,
+    ) {
+        if (readField(activity, "isTelevision") as? Boolean != true) return
+        val row = tvHomeRow(activity, title)
+            ?: throw AssertionError("TV Home adapter must contain shelf row $title")
+        scrollTvHomeToRow(activity, row.position)
+        await(description) {
+            isVisibleLaidOut(findText(activity, title))
+                && isVisibleLaidOut(findProviderHomeShelfCard(activity, cardDescription))
+        }
+    }
+
+    private fun homeShelfAvailable(activity: OrbitShellActivity, title: String): Boolean =
+        if (readField(activity, "isTelevision") as? Boolean == true) {
+            tvHomeRows(activity).any { it.title == title && it.key.startsWith("home:rail:") }
+        } else {
+            findText(activity, title) != null
+        }
+
+    private fun recyclerAdapterPosition(view: View): Int {
+        val recycler = findAncestorRecyclerView(view) ?: return RecyclerView.NO_POSITION
+        var item = view
+        while (item.parent !== recycler) {
+            item = item.parent as? View ?: return RecyclerView.NO_POSITION
+        }
+        return recycler.getChildAdapterPosition(item)
+    }
+
     private fun homeFeedFailureSummary(
         activity: OrbitShellActivity,
         profileId: String,
@@ -3704,6 +3835,19 @@ class Cs3ProviderFlowInstrumentationTest {
                 val host = value as? ViewGroup
                 "$key:children=${host?.childCount ?: -1}"
             }
+        val television = readField(activity, "isTelevision") as? Boolean == true
+        val tvRows = if (television) tvHomeRows(activity).joinToString(
+            prefix = "[", postfix = "]") { "${it.position}:${it.key}=${it.title}" } else "n/a"
+        val tvViewport = if (television) {
+            val viewport = readField(activity, "homeFeedRowsViewport") as? RecyclerView
+            val attachedPositions = if (viewport == null) emptyList() else
+                (0 until viewport.childCount).map { index ->
+                    viewport.getChildAdapterPosition(viewport.getChildAt(index))
+                }.filter { it >= 0 }
+            "scrollY=${viewport?.scrollY ?: -1},scrollOffset=${viewport?.computeVerticalScrollOffset() ?: -1}," +
+                "scrollRange=${viewport?.computeVerticalScrollRange() ?: -1}," +
+                "attachedAdapterPositions=$attachedPositions"
+        } else "n/a"
         val expectedKey = OrbitShellActivity::class.java
             .getDeclaredMethod("selectedHomeProviderBatchKey", String::class.java)
             .apply { isAccessible = true }
@@ -3716,6 +3860,8 @@ class Cs3ProviderFlowInstrumentationTest {
             "batchPresent=${batch != null} batchComplete=${batch?.isComplete()} " +
             "batchSnapshot=${homeOutcomeSummary(batchSnapshot)} " +
             "storedOutcomes=${homeOutcomeSummary(storedOutcomes)} feedHosts=$feedHosts " +
+            "tvRowCount=${if (television) tvHomeRows(activity).size else "n/a"} " +
+            "tvRows=$tvRows tvViewport={$tvViewport} " +
             "homeRequests=${provider.homeRequests} secondaryHomeRequests=${secondaryProvider.homeRequests} " +
             "ui=$ui"
     }
@@ -3855,6 +4001,11 @@ class Cs3ProviderFlowInstrumentationTest {
 
     private fun findContentDescription(activity: OrbitShellActivity, description: String): View? =
         findView(activity.window.decorView) { it.contentDescription?.toString() == description }
+
+    private fun findProviderHomeShelfCard(activity: OrbitShellActivity, descriptionPrefix: String): View? =
+        findView(activity.window.decorView) {
+            it.contentDescription?.toString()?.startsWith(descriptionPrefix) == true
+        }
 
     private fun findAncestorRecyclerView(view: View): RecyclerView? {
         var parent = view.parent

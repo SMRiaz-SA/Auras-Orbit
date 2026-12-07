@@ -6,7 +6,7 @@ import java.util.Objects;
 public final class MetadataFieldPolicy {
     private MetadataFieldPolicy() { }
     public enum Mode { INTELLIGENT_HYBRID, PROVIDER_FIRST, CATALOG_FIRST }
-    public enum Field { TITLE, SYNOPSIS, RELEASE_DATE, GENRE, CAST, BACKDROP, RATING,
+    public enum Field { TITLE, SYNOPSIS, RELEASE_DATE, GENRE, CAST, POSTER, BACKDROP, RATING,
         SOURCE_EPISODE, SOURCE_AVAILABILITY, SOURCE_ACTION, SOURCE_HEADERS }
     public enum Origin { PROVIDER, CATALOG, USER, JELLYFIN_LOCAL }
 
@@ -40,7 +40,8 @@ public final class MetadataFieldPolicy {
         if (mode == Mode.CATALOG_FIRST) return external != null && external.present() ? external : local;
         // Hybrid improves missing art/descriptions only after a verified canonical match.
         boolean enrichable = field == Field.SYNOPSIS || field == Field.BACKDROP
-                || field == Field.CAST || field == Field.GENRE;
+                || field == Field.CAST || field == Field.GENRE
+                || (field == Field.POSTER && local == null);
         return enrichable && external != null && external.present() ? external
                 : local != null && local.present() ? local : external;
     }

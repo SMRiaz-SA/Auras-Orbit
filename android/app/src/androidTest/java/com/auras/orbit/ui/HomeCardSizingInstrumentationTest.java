@@ -8,8 +8,11 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.drawable.BitmapDrawable;
 import android.util.DisplayMetrics;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -22,12 +25,14 @@ import androidx.test.platform.app.InstrumentationRegistry;
 import com.auras.orbit.OrbitApplication;
 import com.auras.orbit.artwork.ArtworkRepository;
 import com.auras.orbit.library.LocalLibraryStore;
+import com.auras.orbit.metadata.ActorMetadata;
 import com.auras.orbit.navigation.ShellRoute;
 import com.auras.orbit.navigation.ShellState;
 import com.auras.orbit.profile.LocalProfileStore;
 import com.auras.orbit.providers.MediaItem;
 import com.auras.orbit.providers.MediaKind;
 import com.auras.orbit.providers.MediaProvider;
+import com.auras.orbit.providers.ProviderDescriptor;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -46,12 +51,16 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -607,20 +616,32 @@ public final class HomeCardSizingInstrumentationTest {
         }
     }
 
-    @Test public void tvHomeProviderShelfFitsSixPostersAndPhoneAndSearchStayUnchanged()
+    @Test public void providerPosterRailsMatchHomeSizingAcrossPhoneAndTv()
             throws Exception {
         AtomicInteger homeWidthPx = new AtomicInteger();
         AtomicInteger searchWidthPx = new AtomicInteger();
+        AtomicInteger similarPhoneWidthPx = new AtomicInteger();
         AtomicInteger televisionHomeWidthPx = new AtomicInteger();
         AtomicInteger televisionSearchWidthPx = new AtomicInteger();
+        AtomicInteger similarTelevisionWidthPx = new AtomicInteger();
+        AtomicInteger homeRailContentWidthPx = new AtomicInteger();
+        AtomicInteger searchRailContentWidthPx = new AtomicInteger();
         AtomicReference<Throwable> failure = new AtomicReference<>();
 
         instrumentation.runOnMainSync(() -> {
             try {
                 homeWidthPx.set(providerRailCardWidthPx(ShellRoute.HOME, false, false));
                 searchWidthPx.set(providerRailCardWidthPx(ShellRoute.SEARCH, false, false));
+                similarPhoneWidthPx.set(((ViewGroup.LayoutParams)
+                        createProviderSimilarPosterCard(false, ShellRoute.SEARCH)
+                                .getLayoutParams()).width);
                 televisionHomeWidthPx.set(providerRailCardWidthPx(ShellRoute.HOME, true, true));
                 televisionSearchWidthPx.set(providerRailCardWidthPx(ShellRoute.SEARCH, true, false));
+                similarTelevisionWidthPx.set(((ViewGroup.LayoutParams)
+                        createProviderSimilarPosterCard(true, ShellRoute.SEARCH)
+                                .getLayoutParams()).width);
+                homeRailContentWidthPx.set(televisionPosterRailContentWidthPx(ShellRoute.HOME));
+                searchRailContentWidthPx.set(televisionPosterRailContentWidthPx(ShellRoute.SEARCH));
             } catch (Throwable error) {
                 failure.set(error);
             }
@@ -630,18 +651,445 @@ public final class HomeCardSizingInstrumentationTest {
         float density = activity.getResources().getDisplayMetrics().density;
         assertEquals("Home phone posters must match the 114dp mockup width",
                 Math.round(114 * density), homeWidthPx.get());
-        assertEquals("phone Search posters keep their existing 93dp width",
-                Math.round(93 * density), searchWidthPx.get());
-        assertEquals("TV Search posters keep their existing 94dp width",
-                Math.round(94 * density), televisionSearchWidthPx.get());
+        assertEquals("phone Search posters match the 114dp Home poster width",
+                Math.round(114 * density), searchWidthPx.get());
+        assertEquals("phone Similar posters match the 114dp Home poster width",
+                homeWidthPx.get(), similarPhoneWidthPx.get());
+        assertEquals("TV Search posters match the six-across Home poster width",
+                televisionHomeWidthPx.get(), televisionSearchWidthPx.get());
+        assertEquals("TV Similar posters match the six-across Home poster width",
+                televisionHomeWidthPx.get(), similarTelevisionWidthPx.get());
+        assertEquals("TV Search keeps the same usable poster width as Home",
+                homeRailContentWidthPx.get(), searchRailContentWidthPx.get());
 
         int gapPx = Math.round(11 * density);
-        int availableWidthPx = televisionHomeRailContentWidthPx();
-        int cardSlotPx = televisionHomeWidthPx.get() + gapPx;
-        assertTrue("six larger TV Home posters must fit in the rail",
-                cardSlotPx * 6 <= availableWidthPx);
-        assertTrue("a seventh TV Home poster must fall beyond the viewport",
-                cardSlotPx * 7 > availableWidthPx);
+        int availableWidthPx = homeRailContentWidthPx.get();
+        int sixPosterExtentPx = televisionHomeWidthPx.get() * 6 + gapPx * 5;
+        int sevenPosterExtentPx = televisionHomeWidthPx.get() * 7 + gapPx * 6;
+        assertTrue("six larger TV Home posters and five gaps fit in the rail",
+                sixPosterExtentPx <= availableWidthPx);
+        assertTrue("a seventh TV Home poster falls beyond the viewport",
+                sevenPosterExtentPx > availableWidthPx);
+    }
+
+    @Test public void similarTitlesKeepHomePosterWidthAfterAttachedNarrowLayout()
+            throws Exception {
+        AtomicInteger expectedWidthPx = new AtomicInteger();
+        AtomicInteger actualWidthPx = new AtomicInteger(-1);
+        AtomicInteger homeRailContentWidthPx = new AtomicInteger();
+        AtomicInteger similarViewportWidthPx = new AtomicInteger(-1);
+        AtomicReference<Boolean> similarRailCanScroll = new AtomicReference<>(false);
+        AtomicReference<View> similarCard = new AtomicReference<>();
+        AtomicReference<HorizontalScrollView> similarScroller = new AtomicReference<>();
+        AtomicReference<FrameLayout> hostReference = new AtomicReference<>();
+        AtomicReference<ViewGroup> contentReference = new AtomicReference<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        CountDownLatch postLayoutFrames = new CountDownLatch(1);
+
+        instrumentation.runOnMainSync(() -> {
+            try {
+                expectedWidthPx.set(providerRailCardWidthPx(ShellRoute.HOME, true, true));
+                homeRailContentWidthPx.set(televisionPosterRailContentWidthPx(ShellRoute.HOME));
+                LinearLayout similarPage = createProviderSimilarPosterPage(true,
+                        ShellRoute.SEARCH, 7);
+                FrameLayout host = new FrameLayout(activity);
+                host.setVisibility(View.INVISIBLE);
+                host.setFocusable(false);
+                host.addView(similarPage, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+                ViewGroup content = (ViewGroup) activity.findViewById(android.R.id.content);
+                int narrowViewportWidth = Math.round(600 * activity.getResources()
+                        .getDisplayMetrics().density);
+                int viewportHeight = Math.round(420 * activity.getResources()
+                        .getDisplayMetrics().density);
+                content.addView(host, new FrameLayout.LayoutParams(narrowViewportWidth,
+                        viewportHeight, Gravity.BOTTOM | Gravity.END));
+                similarCard.set(findTagged(similarPage, "provider_similar_0"));
+                ViewGroup cardRow = (ViewGroup) similarCard.get().getParent();
+                HorizontalScrollView scroller = (HorizontalScrollView) cardRow.getParent();
+                similarScroller.set(scroller);
+                hostReference.set(host);
+                contentReference.set(content);
+                // Production previously resized cards in a postOnAnimation callback. Wait
+                // through attached layout and subsequent frames before checking their width.
+                scroller.postOnAnimation(() -> scroller.postOnAnimation(
+                        () -> scroller.postOnAnimation(postLayoutFrames::countDown)));
+            } catch (Throwable error) {
+                failure.set(error);
+            }
+        });
+
+        if (failure.get() != null) {
+            throw new AssertionError("Could not attach a narrow Similar Titles viewport",
+                    failure.get());
+        }
+        assertNotNull("attached Similar Titles fixture must contain its poster",
+                similarCard.get());
+        try {
+            assertTrue("Similar Titles viewport must finish attached layout callbacks",
+                    postLayoutFrames.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS));
+            instrumentation.runOnMainSync(() -> {
+                HorizontalScrollView scroller = similarScroller.get();
+                actualWidthPx.set(similarCard.get().getLayoutParams().width);
+                similarViewportWidthPx.set(scroller.getWidth() - scroller.getPaddingLeft()
+                        - scroller.getPaddingRight());
+                similarRailCanScroll.set(scroller.canScrollHorizontally(1));
+            });
+        } finally {
+            instrumentation.runOnMainSync(() -> {
+                FrameLayout host = hostReference.get();
+                ViewGroup content = contentReference.get();
+                if (host != null && content != null) content.removeView(host);
+            });
+        }
+        assertTrue("fixture viewport is narrower than the Home poster rail",
+                similarViewportWidthPx.get() < homeRailContentWidthPx.get());
+        assertEquals("Similar Titles stays at Home poster width in a narrower viewport",
+                expectedWidthPx.get(), actualWidthPx.get());
+        assertTrue("Similar Titles remains horizontally scrollable at Home poster width",
+                similarRailCanScroll.get());
+    }
+
+    @Test public void searchAndSimilarCaptionsMatchHomePosterMetadataOnPhoneAndTv()
+            throws Exception {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            try {
+                for (boolean television : new boolean[] {false, true}) {
+                    View searchCard = createProviderSearchPosterTile(television);
+                    assertPosterCaption(searchCard, television,
+                            "Movie", "Fixture Search Title, Movie, 2025, rating 8.4 out of 10, from Fixture Provider");
+                    View similarCard = createProviderSimilarPosterCard(television);
+                    assertPosterCaption(similarCard, television,
+                            "Series", "Fixture Similar Title, Series, 2025, rating 8.4 out of 10, similar title");
+                    if (television) {
+                        assertNotNull("focused TV Search posters use the Home teal underline",
+                                findTagged(searchCard, "home_rail_focus_indicator"));
+                        View similarUnderline = similarPosterFocusUnderline(similarCard);
+                        assertNotNull("TV Similar posters keep their teal underline",
+                                similarUnderline);
+                        assertEquals("unfocused Similar poster underline starts hidden",
+                                View.GONE, similarUnderline.getVisibility());
+                        assertEquals("TV Search and Similar use the same teal underline color",
+                                activityIntField("accentColor"),
+                                ((android.graphics.drawable.ColorDrawable)
+                                        similarUnderline.getBackground()).getColor());
+                    }
+                }
+            } catch (Throwable error) {
+                failure.set(error);
+            }
+        });
+        if (failure.get() != null) {
+            throw new AssertionError("Could not inspect Search and Similar poster captions",
+                    failure.get());
+        }
+    }
+
+    @Test public void posterCaptionTitlesUseHomeTvLineAlignmentAcrossRenderers()
+            throws Exception {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            try {
+                for (boolean television : new boolean[] {false, true}) {
+                    View homeCard = createProviderHomePosterTile(television);
+                    View searchCard = createProviderSearchPosterTile(television);
+                    View similarCard = createProviderSimilarPosterCard(television);
+                    View savedTitleCard = createSavedTitlePosterCard(television);
+                    View actorCreditCard = createProviderActorCreditCard(television);
+                    assertPosterTitleGravity(homeCard,
+                            television, Gravity.START | Gravity.CENTER_VERTICAL);
+                    assertPosterTitleGravity(searchCard,
+                            television, Gravity.START | Gravity.CENTER_VERTICAL);
+                    assertPosterTitleGravity(similarCard,
+                            television, Gravity.START | Gravity.CENTER_VERTICAL);
+                    assertPosterTitleGravity(savedTitleCard,
+                            television, Gravity.START | Gravity.TOP);
+                    assertPosterTitleGravity(actorCreditCard,
+                            television, Gravity.START | Gravity.CENTER_VERTICAL);
+                    if (television) {
+                        assertTvPosterCaptionLinePlacement(homeCard);
+                        assertTvPosterCaptionLinePlacement(searchCard);
+                        assertTvPosterCaptionLinePlacement(similarCard);
+                        assertTvPosterCaptionLinePlacement(savedTitleCard);
+                        assertTvPosterCaptionLinePlacement(actorCreditCard);
+                    }
+                }
+            } catch (Throwable error) {
+                failure.set(error);
+            }
+        });
+        if (failure.get() != null) {
+            throw new AssertionError("Could not inspect shared poster title alignment",
+                    failure.get());
+        }
+    }
+
+    @Test public void invalidatingCardProjectionDiscardsCachedDataAndInFlightReads()
+            throws Exception {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            try {
+                String providerId = "sizing-fixture";
+                String stableId = "card-correction-fixture";
+                String key = OrbitApplication.providerCatalogDisplayKey(profileId, providerId, stableId);
+                @SuppressWarnings("unchecked")
+                Map<String, OrbitApplication.ProviderCatalogCardDisplay> records =
+                        (Map<String, OrbitApplication.ProviderCatalogCardDisplay>) activityField(
+                                "providerCatalogCardRecords");
+                @SuppressWarnings("unchecked")
+                Set<String> checks = (Set<String>) activityField("providerCatalogCardChecks");
+                @SuppressWarnings("unchecked")
+                Set<String> pending = (Set<String>) activityField("providerCatalogCardPending");
+                records.put(key, new OrbitApplication.ProviderCatalogCardDisplay(
+                        null, "Old correction", null, null, false));
+                checks.add(key);
+                pending.add("other-in-flight-key");
+                int previousGeneration = activityIntField("providerCatalogCardRequestGeneration");
+
+                Method invalidate = OrbitShellActivity.class.getDeclaredMethod(
+                        "invalidateProviderCatalogCard", String.class, String.class, String.class);
+                invalidate.setAccessible(true);
+                invalidate.invoke(activity, profileId, providerId, stableId);
+
+                assertFalse("the corrected title must no longer use its cached card projection",
+                        records.containsKey(key));
+                assertFalse("the corrected title must be eligible for a fresh cache read",
+                        checks.contains(key));
+                assertTrue("old batch reads must not remain marked in flight", pending.isEmpty());
+                assertEquals("old callbacks must fail their activity-generation check",
+                        previousGeneration + 1,
+                        activityIntField("providerCatalogCardRequestGeneration"));
+            } catch (Throwable error) {
+                failure.set(error);
+            }
+        });
+        if (failure.get() != null)
+            throw new AssertionError("Card projection invalidation failed", failure.get());
+    }
+
+    private void assertPosterTitleGravity(View card, boolean television, int phoneGravity) {
+        assertNotNull("poster card must be created", card);
+        assertTrue("poster card exposes its child layout", card instanceof ViewGroup);
+        TextView title = posterCaptionTitle(card);
+        assertEquals("TV one-line titles sit on line two; phone gravity is preserved",
+                television ? Gravity.START | Gravity.BOTTOM : phoneGravity,
+                title.getGravity());
+        assertEquals("poster titles reserve the Home two-line caption height",
+                2, title.getMinLines());
+        assertEquals("poster titles keep the Home two-line cap", 2, title.getMaxLines());
+    }
+
+    private void assertTvPosterCaptionLinePlacement(View card) {
+        TextView title = posterCaptionTitle(card);
+        int widthPx = Math.round(200 * activity.getResources().getDisplayMetrics().density);
+        title.setText("Single title");
+        measurePosterCaptionTitle(title, widthPx);
+        assertEquals("a short TV poster title uses one rendered line",
+                1, title.getLayout().getLineCount());
+        int singleLineBaseline = title.getBaseline();
+
+        title.setText("First title line\nSecond title line");
+        measurePosterCaptionTitle(title, widthPx);
+        assertEquals("a two-line TV poster title uses both caption lines",
+                2, title.getLayout().getLineCount());
+        int firstLineBaseline = title.getBaseline();
+        int lineBaselineDelta = title.getLayout().getLineBaseline(1)
+                - title.getLayout().getLineBaseline(0);
+        int secondLineBaseline = firstLineBaseline + lineBaselineDelta;
+        assertTrue("the first title line occupies the upper caption row",
+                firstLineBaseline < secondLineBaseline);
+        assertEquals("a one-line title sits on the same baseline as line two",
+                secondLineBaseline, singleLineBaseline);
+    }
+
+    private void measurePosterCaptionTitle(TextView title, int widthPx) {
+        title.measure(View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        title.layout(0, 0, widthPx, title.getMeasuredHeight());
+    }
+
+    private TextView posterCaptionTitle(View card) {
+        ViewGroup cardGroup = (ViewGroup) card;
+        View artwork = cardGroup.getChildAt(0);
+        if ("saved_title_poster_art".equals(artwork.getTag())) {
+            ViewGroup captions = (ViewGroup) cardGroup.getChildAt(1);
+            return (TextView) captions.getChildAt(0);
+        }
+        if ("provider_actor_credit_poster_0".equals(artwork.getTag())) {
+            return (TextView) cardGroup.getChildAt(1);
+        }
+        ViewGroup cardContent = (ViewGroup) artwork;
+        return (TextView) cardContent.getChildAt(1);
+    }
+
+    private View createSavedTitlePosterCard(boolean television) throws Exception {
+        LocalLibraryStore.SavedTitle title = new LocalLibraryStore.SavedTitle(
+                "poster-gravity-fixture", "fixture", "Fixture Saved Title", "MOVIE",
+                "", "", "2025", "");
+        Method create = OrbitShellActivity.class.getDeclaredMethod("savedTitlePosterCard",
+                LocalLibraryStore.SavedTitle.class, boolean.class, String.class, Runnable.class);
+        create.setAccessible(true);
+        return (View) create.invoke(activity, title, television, null, null);
+    }
+
+    private View createProviderActorCreditCard(boolean television) throws Exception {
+        ActorMetadata.Credit credit = new ActorMetadata.Credit(
+                "Fixture Actor Credit", "2025", "MOVIE", "Fixture role");
+        Method create = OrbitShellActivity.class.getDeclaredMethod(
+                "createProviderActorCreditCard", ActorMetadata.Credit.class,
+                int.class, boolean.class);
+        create.setAccessible(true);
+        return (View) create.invoke(activity, credit, 0, television);
+    }
+
+    private void assertPosterCaption(View card, boolean television, String expectedKind,
+            String expectedDescription) {
+        assertNotNull("poster card must be created", card);
+        assertEquals("accessibility label follows the visible title and metadata",
+                expectedDescription, card.getContentDescription().toString());
+        ViewGroup cardContent = (ViewGroup) ((ViewGroup) card).getChildAt(0);
+        assertEquals("artwork, title and metadata are separate rows",
+                3, cardContent.getChildCount());
+        TextView title = (TextView) cardContent.getChildAt(1);
+        float expectedTitleSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,
+                television ? 14f : 10f,
+                activity.getResources().getDisplayMetrics());
+        assertEquals("title text matches the Home poster size on this form factor",
+                expectedTitleSizePx, title.getTextSize(), 0.5f);
+        LinearLayout metadata = (LinearLayout) cardContent.getChildAt(2);
+        assertEquals("type is shown in the caption row", expectedKind,
+                ((TextView) metadata.getChildAt(0)).getText().toString());
+        assertEquals("year is shown in the caption row", "2025",
+                ((TextView) metadata.getChildAt(2)).getText().toString());
+        assertEquals("valid rating is shown in the caption row", "★ 8.4",
+                ((TextView) metadata.getChildAt(4)).getText().toString());
+    }
+
+    private View createProviderHomePosterTile(boolean television) throws Exception {
+        return createProviderPosterTile(television, ShellRoute.HOME);
+    }
+
+    private View createProviderSearchPosterTile(boolean television) throws Exception {
+        return createProviderPosterTile(television, ShellRoute.SEARCH);
+    }
+
+    private View createProviderPosterTile(boolean television, ShellRoute route) throws Exception {
+        Field shellStateField = OrbitShellActivity.class.getDeclaredField("shellState");
+        shellStateField.setAccessible(true);
+        ShellState shellState = (ShellState) shellStateField.get(activity);
+        ShellRoute previousRoute = shellState.getRoute();
+        shellState.navigateTo(route);
+        try {
+            MediaProvider provider = sizingFixtureProvider();
+            MediaItem item = sizingFixtureItem("search", "Fixture Search Title",
+                    MediaKind.MOVIE, "fixture://search", Collections.emptyList());
+            Class<?> railItemType = Class.forName(
+                    OrbitShellActivity.class.getName() + "$ProviderRailItem");
+            Constructor<?> railItemConstructor = railItemType.getDeclaredConstructor(
+                    MediaProvider.class, MediaItem.class, String.class);
+            railItemConstructor.setAccessible(true);
+            Object railItem = railItemConstructor.newInstance(provider, item, "search_fixture");
+            Method create = OrbitShellActivity.class.getDeclaredMethod(
+                    "createProviderMediaRailTile", railItemType, boolean.class,
+                    boolean.class, boolean.class);
+            create.setAccessible(true);
+            return (View) create.invoke(activity, railItem, television,
+                    route == ShellRoute.HOME, false);
+        } finally {
+            shellState.navigateTo(previousRoute);
+        }
+    }
+
+    private View createProviderSimilarPosterCard(boolean television) throws Exception {
+        return createProviderSimilarPosterCard(television, ShellRoute.HOME);
+    }
+
+    private View createProviderSimilarPosterCard(boolean television, ShellRoute route)
+            throws Exception {
+        return findTagged(createProviderSimilarPosterPage(television, route),
+                "provider_similar_0");
+    }
+
+    private LinearLayout createProviderSimilarPosterPage(boolean television, ShellRoute route)
+            throws Exception {
+        return createProviderSimilarPosterPage(television, route, 1);
+    }
+
+    private LinearLayout createProviderSimilarPosterPage(boolean television, ShellRoute route,
+            int relatedTitleCount) throws Exception {
+        Field shellStateField = OrbitShellActivity.class.getDeclaredField("shellState");
+        shellStateField.setAccessible(true);
+        ShellState shellState = (ShellState) shellStateField.get(activity);
+        ShellRoute previousRoute = shellState.getRoute();
+        MediaProvider provider = sizingFixtureProvider();
+        ArrayList<MediaItem> relatedTitles = new ArrayList<>();
+        for (int index = 0; index < Math.max(1, relatedTitleCount); index++) {
+            String recommendationTitle = index == 0 ? "Fixture Similar Title"
+                    : "Fixture Similar Title " + index;
+            relatedTitles.add(sizingFixtureItem("similar-" + index,
+                    recommendationTitle, MediaKind.SERIES,
+                    "fixture://similar/" + index, Collections.emptyList()));
+        }
+        MediaItem details = sizingFixtureItem("details", "Fixture Details Title",
+                MediaKind.MOVIE, "fixture://details", relatedTitles);
+        setActivityField("providerDetailsItem", details);
+        setActivityField("providerDetailsProvider", provider);
+        setActivityField("providerDetailsProfileId", profileId);
+        setActivityField("providerDetailsReturnFocusTag", "fixture_return");
+        shellState.navigateTo(route);
+        try {
+            LinearLayout page = new LinearLayout(activity);
+            page.setOrientation(LinearLayout.VERTICAL);
+            Method addSimilar = OrbitShellActivity.class.getDeclaredMethod(
+                    "addProviderRelatedTitles", LinearLayout.class, boolean.class);
+            addSimilar.setAccessible(true);
+            addSimilar.invoke(activity, page, television);
+            return page;
+        } finally {
+            shellState.navigateTo(previousRoute);
+        }
+    }
+
+    private MediaProvider sizingFixtureProvider() {
+        ProviderDescriptor descriptor = new ProviderDescriptor("sizing-fixture",
+                "Fixture Provider", false, true, false, false, false, false, false);
+        return new MediaProvider() {
+            @Override public ProviderDescriptor descriptor() { return descriptor; }
+            @Override public String profileScopeId() { return profileId; }
+        };
+    }
+
+    private MediaItem sizingFixtureItem(String suffix, String title, MediaKind kind,
+            String detailUrl, List<MediaItem> relatedTitles) {
+        return new MediaItem("poster-fixture-" + suffix, title, kind, detailUrl, "", "2025", "",
+                "", Collections.emptyList(), 0, "", "", "", Collections.emptyMap(), "8.4",
+                Collections.emptyList(), relatedTitles);
+    }
+
+    private void setActivityField(String name, Object value) throws Exception {
+        Field field = OrbitShellActivity.class.getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(activity, value);
+    }
+
+    private Object activityField(String name) throws Exception {
+        Field field = OrbitShellActivity.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(activity);
+    }
+
+    private View similarPosterFocusUnderline(View card) {
+        ViewGroup cardContent = (ViewGroup) ((ViewGroup) card).getChildAt(0);
+        ViewGroup artwork = (ViewGroup) cardContent.getChildAt(0);
+        return artwork.getChildAt(artwork.getChildCount() - 1);
+    }
+
+    private int activityIntField(String name) throws Exception {
+        Field field = OrbitShellActivity.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.getInt(activity);
     }
 
     private int providerRailCardWidthPx(ShellRoute route, boolean television, boolean homeFeed)
@@ -713,9 +1161,30 @@ public final class HomeCardSizingInstrumentationTest {
         return Math.round(contentWidthDp * metrics.density);
     }
 
-    private int televisionHomeRailContentWidthPx() throws Exception {
-        float density = activity.getResources().getDisplayMetrics().density;
-        return televisionHomeViewportWidthPx() - Math.round(4 * density);
+    private int televisionPosterRailContentWidthPx(ShellRoute route) throws Exception {
+        Field shellStateField = OrbitShellActivity.class.getDeclaredField("shellState");
+        shellStateField.setAccessible(true);
+        ShellState shellState = (ShellState) shellStateField.get(activity);
+        ShellRoute previousRoute = shellState.getRoute();
+        shellState.navigateTo(route);
+        try {
+            int horizontalPaddingDp;
+            if (route == ShellRoute.SEARCH) {
+                Method searchPadding = OrbitShellActivity.class.getDeclaredMethod(
+                        "televisionSearchPosterRailHorizontalPaddingDp");
+                searchPadding.setAccessible(true);
+                horizontalPaddingDp = (Integer) searchPadding.invoke(activity);
+            } else {
+                Field paddingField = OrbitShellActivity.class.getDeclaredField(
+                        "TV_PROVIDER_RAIL_HORIZONTAL_PADDING_DP");
+                paddingField.setAccessible(true);
+                horizontalPaddingDp = paddingField.getInt(null);
+            }
+            float density = activity.getResources().getDisplayMetrics().density;
+            return televisionHomeViewportWidthPx() - 2 * Math.round(horizontalPaddingDp * density);
+        } finally {
+            shellState.navigateTo(previousRoute);
+        }
     }
 
     private LocalLibraryStore.SavedTitle findProgress(String stableId) {

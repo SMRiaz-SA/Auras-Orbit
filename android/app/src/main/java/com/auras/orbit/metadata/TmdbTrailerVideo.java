@@ -17,10 +17,6 @@ public final class TmdbTrailerVideo {
         this.countryCode = bounded(countryCode, 8);
     }
 
-    public String youtubeUrl() {
-        return "https://www.youtube.com/watch?v=" + key;
-    }
-
     private static String required(String value, int maximum) {
         String cleaned = value == null ? "" : value.trim();
         if (cleaned.isEmpty() || cleaned.length() > maximum) {

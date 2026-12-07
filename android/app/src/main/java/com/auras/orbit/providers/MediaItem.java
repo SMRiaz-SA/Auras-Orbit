@@ -12,8 +12,6 @@ import java.util.Locale;
 /** Provider-neutral title identity and display metadata. URLs are metadata only, never auto-opened. */
 public final class MediaItem {
     public static final int MAX_EPISODES = 25_000;
-    public static final int MAX_TRAILERS = 8;
-    public static final int MAX_TRAILER_METADATA_CHARS = 64 * 1024;
     /** Scan limits count malformed entries as work; output-only caps can still scan indefinitely. */
     private static final int METADATA_INPUT_SCAN_MULTIPLIER = 4;
     public static final int MAX_EPISODE_DATA_CHARS = 65_536;
@@ -49,8 +47,6 @@ public final class MediaItem {
     public final List<SeasonInfo> seasonNames;
     /** Ephemeral next-airing metadata, when provided by CS3. */
     public final NextAiringInfo nextAiring;
-    /** Ephemeral provider-supplied trailer requests; never serialized to library/history. */
-    public final List<ProviderTrailer> trailers;
     /** Validated IMDb identity from typed CS3 sync data; never inferred from a title or URL. */
     public final String imdbId;
     /** Validated MyAnimeList identity from typed CS3 sync data; empty for non-anime providers. */
@@ -122,7 +118,7 @@ public final class MediaItem {
         this(stableId, title, kind, detailUrl, posterUrl, year, overview, providerData,
                 tags, durationMinutes, contentRating, backgroundPosterUrl, logoUrl,
                 posterHeaders, score, cast, relatedTitles, episodes, seriesStatus,
-                seasonNames, nextAiring, Collections.emptyList());
+                seasonNames, nextAiring, "", "");
     }
 
     public MediaItem(String stableId, String title, MediaKind kind, String detailUrl,
@@ -132,35 +128,7 @@ public final class MediaItem {
                      Map<String, String> posterHeaders, String score, List<CastMember> cast,
                      List<MediaItem> relatedTitles, List<EpisodeItem> episodes,
                      ShowStatus seriesStatus, List<SeasonInfo> seasonNames,
-                     NextAiringInfo nextAiring, List<ProviderTrailer> trailers) {
-        this(stableId, title, kind, detailUrl, posterUrl, year, overview, providerData,
-                tags, durationMinutes, contentRating, backgroundPosterUrl, logoUrl,
-                posterHeaders, score, cast, relatedTitles, episodes, seriesStatus,
-                seasonNames, nextAiring, trailers, "");
-    }
-
-    public MediaItem(String stableId, String title, MediaKind kind, String detailUrl,
-                     String posterUrl, String year, String overview, String providerData,
-                     List<String> tags, int durationMinutes, String contentRating,
-                     String backgroundPosterUrl, String logoUrl,
-                     Map<String, String> posterHeaders, String score, List<CastMember> cast,
-                     List<MediaItem> relatedTitles, List<EpisodeItem> episodes,
-                     ShowStatus seriesStatus, List<SeasonInfo> seasonNames,
-                     NextAiringInfo nextAiring, List<ProviderTrailer> trailers, String imdbId) {
-        this(stableId, title, kind, detailUrl, posterUrl, year, overview, providerData,
-                tags, durationMinutes, contentRating, backgroundPosterUrl, logoUrl,
-                posterHeaders, score, cast, relatedTitles, episodes, seriesStatus,
-                seasonNames, nextAiring, trailers, imdbId, "");
-    }
-
-    public MediaItem(String stableId, String title, MediaKind kind, String detailUrl,
-                     String posterUrl, String year, String overview, String providerData,
-                     List<String> tags, int durationMinutes, String contentRating,
-                     String backgroundPosterUrl, String logoUrl,
-                     Map<String, String> posterHeaders, String score, List<CastMember> cast,
-                     List<MediaItem> relatedTitles, List<EpisodeItem> episodes,
-                     ShowStatus seriesStatus, List<SeasonInfo> seasonNames,
-                     NextAiringInfo nextAiring, List<ProviderTrailer> trailers,
+                     NextAiringInfo nextAiring,
                      String imdbId, String malId) {
         this.stableId = requireText(stableId, "stable title id");
         this.title = requireText(title, "title");
@@ -184,7 +152,6 @@ public final class MediaItem {
         this.seriesStatus = seriesStatus;
         this.seasonNames = immutableSeasonNames(seasonNames);
         this.nextAiring = nextAiring;
-        this.trailers = immutableTrailers(trailers);
         this.imdbId = safeImdbId(imdbId);
         this.malId = safeMalId(malId);
     }
@@ -343,24 +310,6 @@ public final class MediaItem {
             if (result.size() >= 100) break;
         }
         return Collections.unmodifiableList(result);
-    }
-
-    private static List<ProviderTrailer> immutableTrailers(List<ProviderTrailer> values) {
-        if (values == null || values.isEmpty()) return Collections.emptyList();
-        int count = values.size();
-        if (count < 0) throw new IllegalArgumentException("Invalid provider trailer collection size.");
-        ArrayList<ProviderTrailer> result = new ArrayList<>(Math.min(count, MAX_TRAILERS));
-        int scanLimit = Math.min(count, MAX_TRAILERS * METADATA_INPUT_SCAN_MULTIPLIER);
-        int retainedChars = 0;
-        for (int index = 0; index < scanLimit && result.size() < MAX_TRAILERS; index++) {
-            ProviderTrailer value = values.get(index);
-            if (value == null) continue;
-            int itemChars = value.retainedCharacterCount();
-            if (itemChars > MAX_TRAILER_METADATA_CHARS - retainedChars) continue;
-            result.add(value);
-            retainedChars += itemChars;
-        }
-        return result.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(result);
     }
 
     public static final class CastMember {
