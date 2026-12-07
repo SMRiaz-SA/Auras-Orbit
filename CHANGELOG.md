@@ -1,10 +1,10 @@
 # Release history
 
-The **Unreleased** section records changes being prepared for the next release. Versioned sections record published releases available from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases).
+The **Unreleased** section records changes being prepared for the next release. Versioned sections contain release notes; their headings link to GitHub Releases after publication.
 
 ## [Unreleased]
 
-## [1.0.0.17](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.17) — 2026-12-07
+## 1.0.0.17 — 2026-12-07
 
 - Android TV Home quick search now refreshes provider status and title results as the search completes or is retried.
 - Android TV actor filmographies now use Home-sized posters and captions, with cast roles kept as a compact secondary line.
