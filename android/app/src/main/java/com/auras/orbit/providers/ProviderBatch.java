@@ -63,6 +63,12 @@ public final class ProviderBatch<T> implements AutoCloseable {
     private final Listener<T> listener;
     private final CloseCallback closeCallback;
     private boolean closed;
+    private int metaPriority = 0;
+
+    ProviderBatch<T> withMetaPriority(int priority) {
+        metaPriority = priority;
+        return this;
+    }
     private final Object notificationLock = new Object();
 
     ProviderBatch(List<MediaProvider> providers, ExecutorService workers, ScheduledExecutorService timer,
@@ -198,7 +204,7 @@ public final class ProviderBatch<T> implements AutoCloseable {
             entry.status = ProviderOutcome.Status.LOADING;
             entry.value = null;
             entry.message = "";
-            task = new FutureTask<T>(() -> progressCall == null
+            task = new MetaProviderQueue.Task<T>(metaPriority, () -> progressCall == null
                     ? call.run(entry.provider)
                     : progressCall.run(entry.provider,
                             value -> publishProgress(entry, attempt, value))) {

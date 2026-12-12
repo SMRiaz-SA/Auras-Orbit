@@ -213,11 +213,14 @@ android {
 
     defaultConfig {
         applicationId = "com.auras.orbit"
+        val metaMode = providers.gradleProperty("META_LOOKAHEAD").orElse("adaptive").get()
+        require(metaMode in listOf("baseline", "fixed", "adaptive"))
+        buildConfigField("String", "META_LOOKAHEAD", "\"$metaMode\"")
         testApplicationId = when {
             orbitWebViewResolverAndroidTest -> "com.auras.orbit.webviewfixture.test"
             orbitIncomingRequestAndroidTest -> "com.auras.orbit.debug.test"
             orbitArchiveRecoveryAndroidTest -> "com.auras.orbit.archivefixture.test"
-            else -> "com.auras.orbit.test"
+            else -> "com.auras.orbit.meta.test"
         }
         testInstrumentationRunner = "com.auras.orbit.testing.OrbitIsolatedAndroidJUnitRunner"
         minSdk = libs.versions.minSdk.get().toInt()
@@ -242,6 +245,10 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            applicationIdSuffix = ".meta"
+            versionNameSuffix = "-Meta"
+        }
         getByName("release") {
             isDebuggable = false
             isMinifyEnabled = false

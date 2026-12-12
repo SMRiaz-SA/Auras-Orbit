@@ -49,6 +49,12 @@ public final class HomeContinuationTriggerPolicyTest {
                 0, "cursor-b", "cursor-c", Collections.emptySet()));
     }
 
+    @Test public void metaCanAdvancePastDuplicateProviderSectionsWithoutCycling() {
+        assertTrue(HomeContinuationTriggerPolicy.hasAdvancingCursor("b", "c", Collections.singleton("b")));
+        assertFalse(HomeContinuationTriggerPolicy.hasAdvancingCursor("b", "b", Collections.emptySet()));
+        assertFalse(HomeContinuationTriggerPolicy.hasAdvancingCursor("b", "a", Collections.singleton("a")));
+    }
+
     @Test public void downwardGestureRemainsEligibleForBottomReachedDuringFling() {
         boolean activeAfterRelease = HomeContinuationTriggerPolicy
                 .keepDownwardGestureActiveAfterRelease(true, true);

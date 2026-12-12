@@ -110,6 +110,7 @@ internal class Cs3MediaProviderAdapter(
     override fun linkResolutionTimeoutMs(): Long =
         api.loadLinksTimeoutMs ?: MediaProvider.DEFAULT_LINK_RESOLUTION_TIMEOUT_MS
     override fun isRegistrationCurrent(): Boolean = try { stillCurrent() } catch (_: Throwable) { false }
+    fun sessionHomeCacheKey(): Cs3ProviderMetadata.Key = metadataKey
 
     /** Limits only this fresh canary adapter's host-side result conversion. */
     fun limitSearchResultsForCanary(maxResults: Int) {

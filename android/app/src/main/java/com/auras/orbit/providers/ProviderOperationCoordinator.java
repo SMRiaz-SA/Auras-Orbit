@@ -29,6 +29,9 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     public static final int MAX_PROVIDERS_PER_BATCH = 256;
     private final DetailsRequestSingleFlight<MediaItem> detailsSingleFlight = new DetailsRequestSingleFlight<>();
     private final PlaybackLinkCache playbackLinks = new PlaybackLinkCache();
+    private final MetaSessionHomeCache metaHomeCache = new MetaSessionHomeCache();
+    private final boolean metaSessionEnabled;
+    public void clearMetaHomeSessionCache() { metaHomeCache.clear(); }
     public PlaybackLinkCache playbackLinkCache() { return playbackLinks; }
 
     public ProviderOutcome<ProviderLinkResult> cachedPlaybackOutcome(MediaProvider provider,
@@ -65,6 +68,11 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     private volatile boolean closed;
 
     public ProviderOperationCoordinator(int maxConcurrentProviders) {
+        this(maxConcurrentProviders, false);
+    }
+
+    public ProviderOperationCoordinator(int maxConcurrentProviders, boolean metaPriorityEnabled) {
+        this.metaSessionEnabled = metaPriorityEnabled;
         if (maxConcurrentProviders < 1 || maxConcurrentProviders > 64) {
             throw new IllegalArgumentException("maxConcurrentProviders must be between 1 and 64");
         }
@@ -72,7 +80,9 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
         // overflow promptly; the affected batch can be retried after capacity returns.
         int maxQueuedCalls = Math.min(512, Math.max(32, maxConcurrentProviders * 32));
         this.workers = new ThreadPoolExecutor(maxConcurrentProviders, maxConcurrentProviders,
-                0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<Runnable>(maxQueuedCalls),
+                0L, TimeUnit.MILLISECONDS, metaPriorityEnabled
+                        ? new MetaProviderQueue(maxQueuedCalls)
+                        : new LinkedBlockingQueue<Runnable>(maxQueuedCalls),
                 namedFactory("orbit-provider"), new ThreadPoolExecutor.AbortPolicy());
         java.util.concurrent.ScheduledThreadPoolExecutor scheduler =
                 new java.util.concurrent.ScheduledThreadPoolExecutor(1, namedFactory("orbit-provider-timeout"));
@@ -98,7 +108,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
                     return ProviderResultBudget.home(provider.descriptor(),
                             sourceOrderOf(providerOrder, provider), sections);
                 }, listener, this::removeBatch);
-        return registerAndStart(batch);
+        return registerAndStart(batch.withMetaPriority(request.isSectionRequest() ? 2 : 1));
     }
 
     /** Home page-aware path; the legacy loadHome() API remains available to existing callers. */
@@ -117,13 +127,36 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
                     try (OrbitStartupDiagnostics.Section ignored = OrbitStartupDiagnostics
                             .beginSection(OrbitStartupDiagnostics.SectionStage.HOME_PROVIDER_PAGE_CALL)) {
                         page = invokeProvider(provider.owningPluginId(),
-                                () -> provider.loadHomePage(request));
+                                () -> metaHomePage(provider, request));
                     }
                     if (page == null) throw new IllegalStateException("Provider returned no Home response");
                     return ProviderResultBudget.homePage(provider.descriptor(),
                             sourceOrderOf(providerOrder, provider), page);
                 }, listener, this::removeBatch);
-        return registerAndStart(batch);
+        return registerAndStart(batch.withMetaPriority(request.isProviderContinuationRequest() ? 2 : 1));
+    }
+
+    private HomePage metaHomePage(MediaProvider provider, HomeRequest request) throws Exception {
+        if (!metaSessionEnabled || !(provider instanceof Cs3MediaProviderAdapter)
+                || request.isSectionRequest() || request.isProviderContinuationRequest()
+                || request.page != 1 || !request.cursor.isEmpty() || !request.mediaKinds.isEmpty()) {
+            return provider.loadHomePage(request);
+        }
+        Cs3MediaProviderAdapter adapter = (Cs3MediaProviderAdapter) provider;
+        Object key = adapter.sessionHomeCacheKey();
+        if (!adapter.isRegistrationCurrent()) throw new CancellationException("Home registration expired");
+        long generation = metaHomeCache.generation();
+        HomePage cached = request.allowSessionHomeCache
+                ? metaHomeCache.read(key, android.os.SystemClock.elapsedRealtime()) : null;
+        if (cached != null && adapter.isRegistrationCurrent()) {
+            android.util.Log.d("MetaHomeCache", "session hit");
+            return cached;
+        }
+        HomePage page = provider.loadHomePage(request);
+        if (adapter.isRegistrationCurrent() && !Thread.currentThread().isInterrupted()) {
+            metaHomeCache.write(key, page, android.os.SystemClock.elapsedRealtime(), generation);
+        }
+        return page;
     }
 
     public ProviderBatch<List<AttributedSearchHit>> search(
@@ -170,6 +203,18 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     public ProviderBatch<MediaItem> loadDetails(
             MediaProvider provider, String providerItemId, long timeoutMs,
             ProviderBatch.Listener<MediaItem> listener) {
+        return loadDetailsInternal(provider, providerItemId, timeoutMs, listener, 0);
+    }
+
+    public ProviderBatch<MediaItem> loadBackgroundDetails(
+            MediaProvider provider, String providerItemId, long timeoutMs,
+            ProviderBatch.Listener<MediaItem> listener) {
+        return loadDetailsInternal(provider, providerItemId, timeoutMs, listener, 3);
+    }
+
+    private ProviderBatch<MediaItem> loadDetailsInternal(
+            MediaProvider provider, String providerItemId, long timeoutMs,
+            ProviderBatch.Listener<MediaItem> listener, int metaPriority) {
         if (provider == null || provider.descriptor() == null) {
             throw new IllegalArgumentException("provider and descriptor are required");
         }
@@ -195,7 +240,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
                     }
                     return details;
                 }, listener, this::removeBatch);
-        return registerAndStart(batch);
+        return registerAndStart(batch.withMetaPriority(metaPriority));
     }
 
     /** Resolves links for one provider item; callers decide separately whether to open playback. */
@@ -300,6 +345,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     /** Cancels every in-flight batch before a profile reconciliation changes the active source set. */
     public int cancelAll() {
         playbackLinks.clear();
+        metaHomeCache.clear();
         int cancelled = 0;
         for (ProviderBatch<?> batch : liveBatches()) {
             if (!batch.isComplete()) {
@@ -379,6 +425,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     public int cancelForPlugin(String pluginId) {
         if (pluginId == null) return 0;
         playbackLinks.clear();
+        metaHomeCache.clear();
         cancelProviderResources(pluginId, null);
         int cancelled = 0;
         for (ProviderBatch<?> batch : liveBatches()) {
@@ -394,6 +441,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     public int cancelForProfile(String profileId) {
         if (profileId == null) return 0;
         playbackLinks.clear();
+        metaHomeCache.clear();
         cancelProviderResources(null, profileId);
         int cancelled = 0;
         for (ProviderBatch<?> batch : liveBatches()) {
@@ -631,6 +679,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
             providerCallAdmissionOpen = false;
         }
         playbackLinks.clear();
+        metaHomeCache.clear();
         cancelProviderResources(null, null);
         for (ProviderBatch<?> batch : liveBatches()) batch.close();
         batches.clear();

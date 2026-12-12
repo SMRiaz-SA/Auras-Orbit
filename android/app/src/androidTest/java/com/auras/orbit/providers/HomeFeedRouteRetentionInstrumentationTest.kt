@@ -111,8 +111,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
     @Before
     fun launchIsolatedShell() {
         target = instrumentation.targetContext
-        assertEquals("the Home retention fixture must use the isolated queueRender app",
-            "com.auras.orbit.queuerender", target.packageName)
+        assertTrue("the Home retention fixture must use an isolated app",
+            target.packageName in setOf("com.auras.orbit.queuerender", "com.auras.orbit.meta"))
         assertFalse("the focused feed test must not enable the CS3 canary",
             BuildConfig.CS3_CANARY_BUILD)
         application = target.applicationContext as OrbitApplication
@@ -568,6 +568,121 @@ class HomeFeedRouteRetentionInstrumentationTest {
         }
     }
 
+    private fun installMetaCatalogFixture() {
+        val profileId = fixtureProfileId ?: throw AssertionError("fixture profile missing")
+        val pluginId = FIXTURE_PLUGIN_ID
+        assertFalse(extensionManager.getInstalledPlugin(pluginId) != null)
+        fixtureApi.firstHomePageHasNext = true
+        fixtureApi.failFirstSecondHomePage = false
+        val directory = File(target.cacheDir, FIXTURE_DIRECTORY_NAME)
+        assertTrue(directory.mkdirs() || directory.isDirectory)
+        fixtureMarker = File(directory, "registration.fixture-marker")
+        assertTrue(fixtureMarker!!.createNewFile())
+        fixtureExtensionWritten = true
+        addFixtureExtensionGrant(profileId, pluginId)
+        val plugin = object : BasePlugin() { }
+        fixtureTransaction = hostServices.beginPluginLoad(pluginId, fixtureMarker!!.absolutePath, plugin)
+        plugin.registerMainAPI(fixtureApi)
+        fixtureTransaction!!.commit()
+        seedLoadedPluginHandle(plugin, fixtureMarker!!, fixtureTransaction!!, pluginId)
+        assertEquals(Cs3ProviderRegistry.MetadataReadiness.READY,
+            registry.awaitProviderMetadata(profileId, pluginId, 0, 5_000L))
+        val providerId = "$PROVIDER_ID_PREFIX$pluginId:provider-0"
+        fixtureSelectionWritten = true
+        selectionStore.setOrderedProviderIds(profileId, listOf(providerId))
+        selectionStore.setSelectedProviderIds(profileId, listOf(providerId), listOf(providerId))
+        onMain { invokeRender(shell!!) }
+    }
+
+    private fun focusMetaRail(title: String, expectedCount: Int): RecyclerView {
+        await("fixture catalog row becomes available") {
+            val viewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+                ?: return@await false
+            val rows = readField(viewport.adapter ?: return@await false, "rows") as? List<*>
+                ?: return@await false
+            rows.any { it != null && readField(it, "title") == title }
+        }
+        scrollHomeShelfIntoView(shell!!, title)
+        var result: RecyclerView? = null
+        await("fixture rail becomes attached") {
+            onMainValue {
+                result = findHomeRailAttached(shell!!, title)
+                result?.adapter?.itemCount == expectedCount
+            }
+        }
+        val rail = result ?: throw AssertionError("fixture rail missing")
+        onMain {
+            rail.layoutDirection = View.LAYOUT_DIRECTION_LTR
+            (rail.layoutManager as LinearLayoutManager).scrollToPosition(0)
+        }
+        await("first fixture card is laid out") {
+            onMainValue { (rail.layoutManager as LinearLayoutManager).findViewByPosition(0)
+                ?.let { it.isLaidOut && it.width > 0 } == true }
+        }
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT)
+        val firstCard = onMainValue {
+            val first = (rail.layoutManager as LinearLayoutManager).findViewByPosition(0)
+                ?: throw AssertionError("first card missing")
+            findView(first) { it.isFocusable && it.isClickable }
+                ?: throw AssertionError("focusable card missing")
+        }
+        awaitHomeRailFocusReady(shell!!, rail, firstCard, 0, "Meta fixture card is focusable")
+        onMain { assertTrue(firstCard.requestFocus()) }
+        return rail
+    }
+
+    private fun metaFocusedPosition(rail: RecyclerView): Int = onMainValue {
+        val focused = shell!!.currentFocus ?: return@onMainValue RecyclerView.NO_POSITION
+        val item = rail.findContainingItemView(focused) ?: return@onMainValue RecyclerView.NO_POSITION
+        rail.getChildAdapterPosition(item)
+    }
+
+    @Test
+    fun metaCatalogEdgeBenchmark() {
+        fixtureApi.metaSecondPageDelayMs = 1800L
+        installMetaCatalogFixture()
+        val rail = focusMetaRail(LONG_SHELF_TITLE, HOME_ITEM_COUNT)
+        assertEquals(0, metaFocusedPosition(rail))
+        val start = SystemClock.elapsedRealtime()
+        for (position in 1 until HOME_ITEM_COUNT) {
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+            await("D-pad retains exact horizontal focus at $position") {
+                metaFocusedPosition(rail) == position
+            }
+            SystemClock.sleep(110L)
+        }
+        val edge = SystemClock.elapsedRealtime()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        await("catalog continuation appends the next page") {
+            rail.adapter?.itemCount == HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT
+        }
+        val ready = SystemClock.elapsedRealtime()
+        if (metaFocusedPosition(rail) == HOME_ITEM_COUNT - 1) {
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        }
+        await("first appended card receives focus") { metaFocusedPosition(rail) == HOME_ITEM_COUNT }
+        assertEquals("exactly one continuation", 2, fixtureApi.homeRequests.size)
+        Log.i("MetaBenchmark", "mode=${BuildConfig.META_LOOKAHEAD} edgeWaitMs=${ready-edge} " +
+                "browseMs=${ready-start} requestCount=${fixtureApi.homeRequests.size}")
+    }
+
+    @Test
+    fun metaDuplicateOnlyPageWithAdvancingCursorKeepsBrowsing() {
+        assumeTrue(BuildConfig.META_LOOKAHEAD != "baseline")
+        fixtureApi.metaDuplicateSecondPage = true
+        installMetaCatalogFixture()
+        val rail = focusMetaRail(SHELF_TITLE, 1)
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        await("duplicate-only page two advances to page three") {
+            rail.adapter?.itemCount == 2
+        }
+        assertEquals(listOf("1:$MAIN_PAGE_NAME", "2:$MAIN_PAGE_NAME", "3:$MAIN_PAGE_NAME"),
+            fixtureApi.homeRequests.toList())
+        assertEquals(0, metaFocusedPosition(rail))
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        await("new card receives focus") { metaFocusedPosition(rail) == 1 }
+    }
+
     @Test
     fun nonScrollableHomeRailLoadsNextPageOnDpadRightAndKeepsFocus() {
         Log.i("OrbitNonScrollableRail", "stage=start")
@@ -914,7 +1029,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
 
         awaitHomeRailFocusReady(shell!!, rail, targetCard, targetIndex,
             "the target card is ready for D-pad focus")
-        instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN)
+        // Leave touch mode without dispatching a vertical navigation event that moves the fixture away.
+        instrumentation.setInTouchMode(false)
         val focusDiagnostics = homeRailFocusDiagnostics(shell!!, rail, targetCard)
 
         onMain {
@@ -3528,6 +3644,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
         @Volatile var pauseSecondHomePage = false
         @Volatile var pauseSecondHomePageRetry = false
         @Volatile var pauseSelectedHeroDetails = false
+        @Volatile var metaSecondPageDelayMs = 0L
+        @Volatile var metaDuplicateSecondPage = false
 
         fun releaseFirstHomePage() {
             firstHomePageReleasedAtMs.compareAndSet(0L, SystemClock.elapsedRealtime())
@@ -3568,8 +3686,12 @@ class HomeFeedRouteRetentionInstrumentationTest {
             if (pageTwoAttempt == 1 && failFirstSecondHomePage) {
                 throw IllegalStateException("fixture page-two failure before retry")
             }
-            val shortPageSuffix = if (page == 1) "" else " Page $page"
-            val shortPageUrl = if (page == 1) "$FIXTURE_TITLE_URL/short"
+            if (page == 2 && metaSecondPageDelayMs > 0) {
+                SystemClock.sleep(metaSecondPageDelayMs)
+            }
+            val duplicate = page == 2 && metaDuplicateSecondPage
+            val shortPageSuffix = if (page == 1 || duplicate) "" else " Page $page"
+            val shortPageUrl = if (page == 1 || duplicate) "$FIXTURE_TITLE_URL/short"
                 else "$FIXTURE_TITLE_URL/short-$page"
             val shortItem = MovieSearchResponse(
                 "$TITLE Short$shortPageSuffix", shortPageUrl, PROVIDER_NAME, TvType.Movie,
@@ -3595,7 +3717,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 sections.add(HomePageList("$EXTRA_SHELF_PREFIX $index", listOf(extra), true))
             }
             lastReturnedHomeSectionCount = sections.size
-            return HomePageResponse(sections, page == 1 && firstHomePageHasNext)
+            return HomePageResponse(sections, (page == 1 && firstHomePageHasNext) || duplicate)
         }
 
         override suspend fun load(url: String): LoadResponse? {

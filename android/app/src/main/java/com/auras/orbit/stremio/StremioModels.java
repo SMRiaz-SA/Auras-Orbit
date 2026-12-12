@@ -194,10 +194,16 @@ public final class StremioModels {
     public static final class CatalogResponse {
         public final List<MetaPreview> metas;
         public final Integer cacheMaxAge;
+        final long metaPublicCacheExpiresAtMs;
 
         CatalogResponse(List<MetaPreview> metas, Integer cacheMaxAge) {
+            this(metas, cacheMaxAge, 0L);
+        }
+
+        CatalogResponse(List<MetaPreview> metas, Integer cacheMaxAge, long expiresAtMs) {
             this.metas = immutable(metas);
             this.cacheMaxAge = cacheMaxAge;
+            this.metaPublicCacheExpiresAtMs = expiresAtMs;
         }
     }
 

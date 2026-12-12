@@ -17,7 +17,7 @@ import static org.junit.Assert.*;
 public final class TvPerformanceBudgetInstrumentationTest {
     @Test public void immutableProfileSnapshotTracksOtherStoresAndArchiveRollback() {
         android.content.Context context=InstrumentationRegistry.getInstrumentation().getTargetContext();
-        assertEquals("com.auras.orbit.queuerender",context.getPackageName());
+        assertEquals("com.auras.orbit.meta",context.getPackageName());
         com.auras.orbit.profile.LocalProfileStore first=new com.auras.orbit.profile.LocalProfileStore(context);
         com.auras.orbit.profile.LocalProfileStore second=new com.auras.orbit.profile.LocalProfileStore(context);
         String prior=first.getActiveProfileId();
@@ -40,7 +40,7 @@ public final class TvPerformanceBudgetInstrumentationTest {
     }
     @Test public void actualTvCachesTrimAndRestoreWithoutChangingProfile() throws Exception {
         Instrumentation instrumentation=InstrumentationRegistry.getInstrumentation();
-        assertEquals("com.auras.orbit.queuerender",instrumentation.getTargetContext().getPackageName());
+        assertEquals("com.auras.orbit.meta",instrumentation.getTargetContext().getPackageName());
         OrbitShellActivity activity=(OrbitShellActivity)instrumentation.startActivitySync(
                 new Intent(instrumentation.getTargetContext(),OrbitShellActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
