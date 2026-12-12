@@ -158,9 +158,7 @@ public final class JellyfinUiPlayerInstrumentationTest {
                     if (fixture != null) fixture.close();
                 } finally {
                     try {
-                        if (shellActivity != null && !shellActivity.isFinishing()) {
-                            shellActivity.finish();
-                        }
+                        finishAndAwaitDestroyed(shellActivity);
                     } finally {
                         try {
                             cleanFixtureLibraryRows();
@@ -225,8 +223,7 @@ public final class JellyfinUiPlayerInstrumentationTest {
     @Test public void settingsMyMediaLibraryAndPlayerUseRealJellyfinPlayback() throws Exception {
         layoutObservations.clear();
         shellActivity = startNormalOrbitShell();
-        if (findExact("Continue") != null) clickExact("Continue");
-
+        confirmFixtureProfileAndAwaitShell();
         clickExact("Settings");
         clickExact("Connections");
         awaitExact("Connect server", UI_WAIT_MS);
@@ -392,7 +389,7 @@ public final class JellyfinUiPlayerInstrumentationTest {
         if (television) SystemClock.sleep(2_500L);
 
         // Check TV directional focus before the progress wait can outlast the controls timeout.
-        assertTvFocusedTransportMatchesMockup();
+        assertTvFocusedTransportMatchesMockup(playerActivity);
 
         long replayMinimumPositionTicks = Math.max(startedPositionTicks, 10_000_000L);
         CapturedRequest firstProgress = awaitProgressAdvancingBeyond(
@@ -404,6 +401,10 @@ public final class JellyfinUiPlayerInstrumentationTest {
         long firstProgressPositionTicks = firstProgress.jsonBody().getLong("PositionTicks");
         assertTrue("first playback progress follows the start position",
                 firstProgressPositionTicks > startedPositionTicks);
+        if (television && findExact("Pause playback") == null) {
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+            awaitExact("Pause playback", UI_WAIT_MS);
+        }
         awaitExact("≋  Sources · 1", UI_WAIT_MS);
         SystemClock.sleep(350L);
         capture("player-playing");
@@ -434,7 +435,18 @@ public final class JellyfinUiPlayerInstrumentationTest {
         awaitExact("Pause playback", UI_WAIT_MS);
         assertPlaybackAccessibilityState(true);
         assertPrimaryTransportVisualState(television, "playing");
-        clickExact(television ? "Options" : "Player settings");
+        if (television) {
+            // TV now has dedicated cycling controls rather than a settings dialog.
+            clickExact("Speed 1×");
+            awaitExact("Speed 1.25×", UI_WAIT_MS);
+            clickExact("Speed 1.25×");
+            awaitExact("Speed 1.5×", UI_WAIT_MS);
+            clickExact("Fit");
+            awaitExact("Fill", UI_WAIT_MS);
+            clickExact("Fill");
+            awaitExact("Zoom", UI_WAIT_MS);
+        } else {
+        clickExact("Player settings");
         awaitExact("Playback settings", UI_WAIT_MS);
         awaitExact("Playback speed", UI_WAIT_MS);
         awaitExact("Screen fit", UI_WAIT_MS);
@@ -450,6 +462,7 @@ public final class JellyfinUiPlayerInstrumentationTest {
         clickExact("Zoom");
         awaitExact("Zoom", UI_WAIT_MS);
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+        }
 
         CapturedRequest progress = awaitProgressAdvancingBeyond(
                 firstProgressPositionTicks, REQUEST_WAIT_MS);
@@ -585,6 +598,116 @@ public final class JellyfinUiPlayerInstrumentationTest {
         } finally {
             finishTestPlayer(playerActivity);
             OrbitPlayerActivity.unregisterPlaybackObserver(observerKey);
+        }
+    }
+
+    @Test public void linkDiscoveryWaitsForCompletionBeforeSelectingHighestQuality() throws Exception {
+        verifyDeferredLinkGate(false);
+    }
+
+    @Test public void skipLinkLoadingCancelsDiscoveryAndRejectsLateResults() throws Exception {
+        verifyDeferredLinkGate(true);
+    }
+
+    private void verifyDeferredLinkGate(boolean skip) throws Exception {
+        shellActivity = startNormalOrbitShell();
+        final CountDownLatch first = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final CountDownLatch cancelled = new CountDownLatch(1);
+        final CountDownLatch finished = new CountDownLatch(1);
+        final String id = "link-gate-" + UUID.randomUUID();
+        final String uri = fixture.directMp4Url();
+        final com.auras.orbit.providers.ProviderLinkCandidate low =
+                new com.auras.orbit.providers.ProviderLinkCandidate("low", "Low", "Fixture",
+                        uri, "", 360, "VIDEO", "", Collections.emptyMap());
+        final com.auras.orbit.providers.ProviderLinkCandidate high =
+                new com.auras.orbit.providers.ProviderLinkCandidate("high", "High", "Fixture",
+                        uri, "", 1080, "VIDEO", "", Collections.singletonMap("X-Fixture-Mirror", "high"));
+        final com.auras.orbit.providers.MediaProvider provider = new com.auras.orbit.providers.MediaProvider() {
+            @Override public com.auras.orbit.providers.ProviderDescriptor descriptor() {
+                return new com.auras.orbit.providers.ProviderDescriptor(id, "Link Gate Fixture",
+                        false, false, false, true, false);
+            }
+            @Override public String profileScopeId() { return fixtureProfileId; }
+            @Override public boolean isRegistrationCurrent() { return true; }
+            @Override public com.auras.orbit.providers.ProviderLinkResult resolveLinks(
+                    String payload, boolean casting, LinkProgressListener listener) throws Exception {
+                try {
+                    listener.onProgress(new com.auras.orbit.providers.ProviderLinkResult(false,
+                            Collections.singletonList(low), Collections.emptyList(), ""));
+                    first.countDown();
+                    try {
+                        if (!release.await(30, TimeUnit.SECONDS)) throw new AssertionError("fixture gate timed out");
+                    } catch (InterruptedException expected) {
+                        cancelled.countDown();
+                    }
+                    // Deliberately publish after cancellation to exercise late-callback rejection.
+                    com.auras.orbit.providers.ProviderLinkResult terminal =
+                            new com.auras.orbit.providers.ProviderLinkResult(true,
+                                    java.util.Arrays.asList(low, high), Collections.emptyList(), "");
+                    listener.onProgress(terminal);
+                    return terminal;
+                } finally { finished.countDown(); }
+            }
+        };
+        android.app.Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        android.app.Instrumentation.ActivityMonitor monitor = instrumentation.addMonitor(
+                OrbitPlayerActivity.class.getName(), null, false);
+        OrbitPlayerActivity activity = null;
+        try {
+            PlaybackRequest.MediaMetadata media = new PlaybackRequest.MediaMetadata(id, id,
+                    "Link Gate Fixture", "Movie", "2026", "", "");
+            target.startActivity(OrbitPlayerActivity.createDeferredProviderPlaybackIntent(
+                    target, fixtureProfileId, provider, "fixture-data", media, null, 0L,
+                    (profile, candidate) -> fixtureProfileId.equals(profile) && candidate == provider)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            activity = (OrbitPlayerActivity) instrumentation.waitForMonitorWithTimeout(monitor, UI_WAIT_MS);
+            assertNotNull(activity);
+            assertTrue("provider publishes first source", first.await(UI_WAIT_MS, TimeUnit.MILLISECONDS));
+            final OrbitPlayerActivity launched = activity;
+            java.lang.reflect.Field requestField = OrbitPlayerActivity.class.getDeclaredField("request");
+            java.lang.reflect.Field playerField = OrbitPlayerActivity.class.getDeclaredField("player");
+            requestField.setAccessible(true);
+            playerField.setAccessible(true);
+            awaitExact("Skip Loading (1)", UI_WAIT_MS);
+            instrumentation.runOnMainSync(() -> {
+                try {
+                    assertEquals("no playback request before handoff", null, requestField.get(launched));
+                    assertEquals("no decoder before handoff", null, playerField.get(launched));
+                } catch (IllegalAccessException e) { throw new AssertionError(e); }
+            });
+            if (skip) {
+                clickPlayerViewField(launched, "skipLinkLoadingButton");
+                assertTrue("worker receives cancellation", cancelled.await(UI_WAIT_MS, TimeUnit.MILLISECONDS));
+            } else {
+                release.countDown();
+            }
+            assertTrue("fixture finishes", finished.await(UI_WAIT_MS, TimeUnit.MILLISECONDS));
+            final AtomicReference<PlaybackRequest> actual = new AtomicReference<>();
+            final AtomicReference<Boolean> playing = new AtomicReference<>(false);
+            long deadline = SystemClock.elapsedRealtime() + UI_WAIT_MS;
+            do {
+                instrumentation.runOnMainSync(() -> {
+                    try {
+                        actual.set((PlaybackRequest) requestField.get(launched));
+                        ExoPlayer player = (ExoPlayer) playerField.get(launched);
+                        playing.set(player != null && player.isPlaying());
+                    } catch (IllegalAccessException e) { throw new AssertionError(e); }
+                });
+                if (Boolean.TRUE.equals(playing.get())) break;
+                SystemClock.sleep(50);
+            } while (SystemClock.elapsedRealtime() < deadline);
+            assertNotNull("playback request after handoff", actual.get());
+            assertTrue("real player starts fixture media", playing.get());
+            assertEquals("frozen source count", skip ? 1 : 2, actual.get().sources.size());
+            assertEquals("selected source quality", skip ? "provider-source-0" : "provider-source-1",
+                    actual.get().getDefaultSource().id);
+            if (!skip) assertEquals("natural completion does not cancel provider", 1L, cancelled.getCount());
+            System.out.println("LINK_GATE_ACCEPTED skip=" + skip + " sources=" + actual.get().sources.size());
+        } finally {
+            release.countDown();
+            finishTestPlayer(activity);
+            instrumentation.removeMonitor(monitor);
         }
     }
 
@@ -757,20 +880,32 @@ public final class JellyfinUiPlayerInstrumentationTest {
             PlaybackSnapshot paused = awaitSnapshotState(observer, false, UI_WAIT_MS);
             assertNotNull("the playback is paused before activating Skip intro", paused);
 
+            java.lang.reflect.Field playField = OrbitPlayerActivity.class.getDeclaredField("playPauseButton");
+            java.lang.reflect.Field promptField = OrbitPlayerActivity.class.getDeclaredField("promptButton");
+            playField.setAccessible(true);
+            promptField.setAccessible(true);
+            final View playView = (View) playField.get(playerActivity);
+            final View promptView = (View) promptField.get(playerActivity);
             AccessibilityNodeInfo skipButton = awaitExact("Skip intro", UI_WAIT_MS);
             assertTrue("the TV skip prompt accepts D-pad focus",
                     skipButton.performAction(AccessibilityNodeInfo.ACTION_FOCUS));
-            assertTrue("Skip intro is focused before remote activation",
-                    awaitExact("Skip intro", UI_WAIT_MS).isFocused());
+            awaitConfirmedInputFocus(promptView, "Skip intro",
+                    "Skip intro is focused before remote activation");
             InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(
                     KeyEvent.KEYCODE_DPAD_CENTER);
 
-            AccessibilityNodeInfo resume = awaitExact("Resume playback", UI_WAIT_MS);
-            assertTrue("focus returns to Play/Pause after Skip intro disappears", resume.isFocused());
             PlaybackSnapshot skippedPaused = awaitSnapshotPosition(observer, 7_900L, UI_WAIT_MS);
             assertNotNull("skipping while paused does not resume playback", skippedPaused);
             assertFalse("skipping while paused leaves playback paused", skippedPaused.isPlaying);
             assertTrue("the skip seeks to the segment end", skippedPaused.positionMs >= 7_900L);
+            // Button activation is posted by Android after key-up. Verify the
+            // completed action, not a pre-click accessibility cache snapshot.
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+                assertFalse("the skipped prompt disappears", promptView.isShown());
+                assertTrue("focus returns to Play/Pause after Skip intro disappears", playView.hasFocus());
+            });
+            awaitConfirmedInputFocus(playView, "Resume playback",
+                    "accessible Play/Pause reports restored focus");
 
             InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(
                     KeyEvent.KEYCODE_DPAD_CENTER);
@@ -855,6 +990,47 @@ public final class JellyfinUiPlayerInstrumentationTest {
             finishTestPlayer(playerActivity);
             OrbitPlayerActivity.unregisterPlaybackObserver(observerKey);
         }
+    }
+
+    private void confirmFixtureProfileAndAwaitShell() {
+        // A singleTask launch can return before its profile picker has rendered.
+        // Wait for the actual picker or navigation, then confirm the exact
+        // disposable profile rather than clicking a possibly stale Continue node.
+        android.app.Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        long deadline = SystemClock.elapsedRealtime() + UI_WAIT_MS;
+        AtomicReference<Boolean> pickerReady = new AtomicReference<>(false);
+        AtomicReference<Boolean> shellReady = new AtomicReference<>(false);
+        do {
+            instrumentation.runOnMainSync(() -> {
+                View picker = shellActivity.findViewById(android.R.id.content)
+                        .findViewWithTag("profile_select_" + fixtureProfileId);
+                View nav = shellActivity.findViewById(android.R.id.content)
+                        .findViewWithTag("nav_SETTINGS");
+                pickerReady.set(picker != null && picker.isShown() && picker.isEnabled());
+                shellReady.set(nav != null && nav.isShown() && nav.isEnabled());
+            });
+            if (pickerReady.get() || shellReady.get()) break;
+            SystemClock.sleep(80L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        assertTrue("fixture profile picker or shell navigation becomes available",
+                pickerReady.get() || shellReady.get());
+        if (pickerReady.get()) {
+            instrumentation.runOnMainSync(() -> {
+                View row = shellActivity.findViewById(android.R.id.content)
+                        .findViewWithTag("profile_select_" + fixtureProfileId);
+                assertNotNull("exact fixture profile is selectable", row);
+                assertTrue("select the fixture profile", row.performClick());
+            });
+            instrumentation.runOnMainSync(() -> {
+                View confirm = shellActivity.findViewById(android.R.id.content)
+                        .findViewWithTag("profile_continue");
+                assertNotNull("profile confirmation is available", confirm);
+                assertTrue("confirm fixture profile", confirm.performClick());
+            });
+        }
+        awaitExact("Settings", UI_WAIT_MS);
+        assertEquals("the selected profile is the fixture profile",
+                fixtureProfileId, new LocalProfileStore(target).getActiveProfileId());
     }
 
     private OrbitShellActivity startNormalOrbitShell() {
@@ -1099,10 +1275,21 @@ public final class JellyfinUiPlayerInstrumentationTest {
     }
 
     private void finishTestPlayer(OrbitPlayerActivity player) {
-        if (player == null || player.isFinishing()) return;
+        if (player == null) return;
+        finishAndAwaitDestroyed(player);
+    }
+
+    private void finishAndAwaitDestroyed(Activity activity) {
+        if (activity == null) return;
         InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
-            if (!player.isFinishing()) player.finish();
+            if (!activity.isFinishing() && !activity.isDestroyed()) activity.finish();
         });
+        long deadline = SystemClock.elapsedRealtime() + UI_WAIT_MS;
+        while (!activity.isDestroyed() && SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(40L);
+        }
+        assertTrue("fixture activity must finish destruction before another case",
+                activity.isDestroyed());
     }
 
     private void setPlayerControlsVisibleForAcceptance(OrbitPlayerActivity player, boolean visible)
@@ -1256,6 +1443,26 @@ public final class JellyfinUiPlayerInstrumentationTest {
     }
 
 
+    // ACTION_FOCUS may return before the accessibility cache observes the
+    // change. Read-only synchronization; never re-request focus to hide a bug.
+    private void awaitConfirmedInputFocus(View view, String label, String message) {
+        long deadline = SystemClock.elapsedRealtime() + UI_WAIT_MS;
+        AtomicReference<Boolean> actual = new AtomicReference<>(false);
+        boolean reported = false;
+        do {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() ->
+                    actual.set(view.isShown() && view.isEnabled() && view.hasFocus()));
+            AccessibilityNodeInfo node = findExact(label);
+            reported = node != null && node.refresh() && node.isFocused();
+            if (actual.get() && reported) return;
+            SystemClock.sleep(80L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        dumpAccessibilityFailureState(message + " actualViewFocus=" + actual.get()
+                + " accessibilityInputFocus=" + reported);
+        assertTrue(message + " (actual View input focus)", actual.get());
+        assertTrue(message + " (refreshed accessibility input focus)", reported);
+    }
+
     private AccessibilityNodeInfo awaitExact(String label, long timeoutMs) {
         long deadline = SystemClock.elapsedRealtime() + timeoutMs;
         AccessibilityNodeInfo node;
@@ -1405,7 +1612,7 @@ public final class JellyfinUiPlayerInstrumentationTest {
         Rect title = visibleBounds("Amber Sky");
         Rect sources = visibleBounds("≋  Sources · 1");
         Rect tracks = visibleBounds("♫  Tracks");
-        Rect options = visibleBounds(television ? "Options" : "Player settings");
+        Rect options = visibleBounds(television ? "Subs 0.00s" : "Player settings");
         int actionHeight = dpPixels(television ? 33 : 54);
         recordMockup("Source and Tracks action heights match the scaled mockup",
                 Math.abs(sources.height() - actionHeight) <= 1
@@ -1518,9 +1725,13 @@ public final class JellyfinUiPlayerInstrumentationTest {
     }
 
     private void assertPlaybackAccessibilityState(boolean isPlaying) throws Exception {
+        assertPlaybackAccessibilityState(isPlaying,
+                awaitExact(isPlaying ? "Pause playback" : "Resume playback", UI_WAIT_MS));
+    }
+
+    private void assertPlaybackAccessibilityState(boolean isPlaying, AccessibilityNodeInfo control) {
         String description = isPlaying ? "Pause playback" : "Resume playback";
         String visibleGlyph = isPlaying ? "Ⅱ" : "▶";
-        AccessibilityNodeInfo control = awaitExact(description, UI_WAIT_MS);
         assertTrue(description + " remains clickable", control.isClickable());
         assertTrue(description + " remains focusable", control.isFocusable());
         assertEquals(description + " exposes the current playing state", isPlaying, control.isSelected());
@@ -1559,65 +1770,65 @@ public final class JellyfinUiPlayerInstrumentationTest {
                 + " bounds=" + bounds.toShortString());
     }
 
-    private void assertTvFocusedTransportMatchesMockup() throws Exception {
+    private void assertTvFocusedTransportMatchesMockup(OrbitPlayerActivity playerActivity) throws Exception {
         if (!television) return;
-        AccessibilityNodeInfo mainControl = awaitExact("Pause playback", UI_WAIT_MS);
+        AccessibilityNodeInfo mainControl = awaitActualTvFocus(playerActivity, "Pause playback");
         System.out.println("JELLYFIN_TV_DPAD_INITIAL mainFocused=" + mainControl.isFocused()
-                + " focusable=" + mainControl.isFocusable() + " current=" + describeTransportFocus());
+                + " focusable=" + mainControl.isFocusable() + " current=" + mainControl.getContentDescription());
         assertTrue("TV player opens with the main transport focused", mainControl.isFocused());
         Rect mainBounds = new Rect();
         mainControl.getBoundsInScreen(mainBounds);
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
         SystemClock.sleep(150L);
-        AccessibilityNodeInfo timeline = awaitExact("Playback timeline", UI_WAIT_MS);
+        AccessibilityNodeInfo timeline = awaitActualTvFocus(playerActivity, "Playback timeline");
         assertTrue("TV D-pad right moves from Play/Pause to the timeline", timeline.isFocused());
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
         SystemClock.sleep(150L);
-        AccessibilityNodeInfo sources = awaitExact("≋  Sources · 1", UI_WAIT_MS);
+        AccessibilityNodeInfo sources = awaitActualTvFocus(playerActivity, "≋  Sources · 1");
         assertTrue("TV D-pad down moves from the timeline to the lower action row",
                 sources.isFocused());
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
         SystemClock.sleep(150L);
-        AccessibilityNodeInfo captions = awaitExact("Captions off", UI_WAIT_MS);
+        AccessibilityNodeInfo captions = awaitActualTvFocus(playerActivity, "Captions off");
         assertTrue("TV D-pad right moves from Sources to Captions", captions.isFocused());
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
         SystemClock.sleep(150L);
-        AccessibilityNodeInfo tracks = awaitExact("♫  Tracks", UI_WAIT_MS);
+        AccessibilityNodeInfo tracks = awaitActualTvFocus(playerActivity, "♫  Tracks");
         assertTrue("TV D-pad right moves from Captions to Tracks", tracks.isFocused());
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
         SystemClock.sleep(150L);
-        AccessibilityNodeInfo options = awaitExact("Options", UI_WAIT_MS);
-        assertTrue("TV D-pad right moves from Tracks to Options", options.isFocused());
+        AccessibilityNodeInfo options = awaitActualTvFocus(playerActivity, "Speed 1×");
+        assertTrue("TV D-pad right moves from Tracks to Speed", options.isFocused());
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
         SystemClock.sleep(150L);
-        tracks = awaitExact("♫  Tracks", UI_WAIT_MS);
-        assertTrue("TV D-pad left returns from Options to Tracks", tracks.isFocused());
+        tracks = awaitActualTvFocus(playerActivity, "♫  Tracks");
+        assertTrue("TV D-pad left returns from Speed to Tracks", tracks.isFocused());
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
         SystemClock.sleep(150L);
-        captions = awaitExact("Captions off", UI_WAIT_MS);
+        captions = awaitActualTvFocus(playerActivity, "Captions off");
         assertTrue("TV D-pad left returns from Tracks to Captions", captions.isFocused());
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
         SystemClock.sleep(150L);
-        sources = awaitExact("≋  Sources · 1", UI_WAIT_MS);
+        sources = awaitActualTvFocus(playerActivity, "≋  Sources · 1");
         assertTrue("TV D-pad left returns from Captions to Sources", sources.isFocused());
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
         SystemClock.sleep(150L);
-        timeline = awaitExact("Playback timeline", UI_WAIT_MS);
+        timeline = awaitActualTvFocus(playerActivity, "Playback timeline");
         assertTrue("TV D-pad up returns from lower actions to the timeline", timeline.isFocused());
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
         SystemClock.sleep(150L);
-        AccessibilityNodeInfo returnedMainControl = awaitExact("Pause playback", UI_WAIT_MS);
+        AccessibilityNodeInfo returnedMainControl = awaitActualTvFocus(playerActivity, "Pause playback");
         assertTrue("TV D-pad up returns from the timeline to Play/Pause",
                 returnedMainControl.isFocused());
-        assertPlaybackAccessibilityState(true);
+        assertPlaybackAccessibilityState(true, returnedMainControl);
 
         System.out.println("JELLYFIN_TV_TIMELINE_DPAD_ACCEPTED playPause="
                 + mainBounds.toShortString() + " timeline=" + bounds(timeline)
@@ -1628,6 +1839,46 @@ public final class JellyfinUiPlayerInstrumentationTest {
                 + " playbackRunning=true");
     }
 
+    // Read the focused View and its fresh accessibility snapshot together.
+    // UiAutomation window-root queries may wait for idle while playback is
+    // producing timeline events; that can exceed the real 5.5s auto-hide.
+    // No focus is requested and no keys are repeated by this assertion.
+    private AccessibilityNodeInfo awaitActualTvFocus(OrbitPlayerActivity activity, String label) {
+        android.app.Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        long deadline = SystemClock.elapsedRealtime() + 1_500L;
+        AtomicReference<AccessibilityNodeInfo> observed = new AtomicReference<>();
+        AtomicReference<String> detail = new AtomicReference<>("<none>");
+        do {
+            instrumentation.runOnMainSync(() -> {
+                View focus = activity.getWindow().getDecorView().findFocus();
+                if (focus == null) {
+                    detail.set("<no focused View>");
+                    return;
+                }
+                AccessibilityNodeInfo node = focus.createAccessibilityNodeInfo();
+                CharSequence text = node.getText();
+                CharSequence description = node.getContentDescription();
+                detail.set("text=" + text + " description=" + description
+                        + " shown=" + focus.isShown() + " actualFocus=" + focus.hasFocus()
+                        + " nodeFocus=" + node.isFocused());
+                boolean exact = matchesExactUiLabel(text, label)
+                        || matchesExactUiLabel(description, label);
+                Rect visible = new Rect();
+                if (exact && focus.hasFocus() && focus.isShown() && focus.isEnabled()
+                        && focus.isFocusable() && focus.getGlobalVisibleRect(visible)
+                        && !visible.isEmpty() && node.isFocused() && node.isVisibleToUser()) {
+                    observed.set(node);
+                } else {
+                    node.recycle();
+                }
+            });
+            if (observed.get() != null) return observed.get();
+            SystemClock.sleep(30L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        dumpAccessibilityFailureState("expected focused TV control " + label + "; " + detail.get());
+        throw new AssertionError("expected visible, enabled, actually focused TV control "
+                + label + "; " + detail.get());
+    }
     private float playerTextSizeSp(OrbitPlayerActivity playerActivity, String fieldName)
             throws Exception {
         java.lang.reflect.Field field = OrbitPlayerActivity.class.getDeclaredField(fieldName);
@@ -2108,6 +2359,16 @@ public final class JellyfinUiPlayerInstrumentationTest {
         return null;
     }
 
+    // Android accessibility collapses presentation whitespace in button text.
+    // Compare the complete label, including glyphs and words, not a substring.
+    private static boolean matchesExactUiLabel(CharSequence actual, String expected) {
+        return actual != null && normalizeUiLabel(actual).equals(normalizeUiLabel(expected));
+    }
+
+    private static String normalizeUiLabel(CharSequence text) {
+        return text.toString().replaceAll("[\\s\\p{Z}]+", " ").trim();
+    }
+
     private AccessibilityNodeInfo findExact(String label) {
         AccessibilityNodeInfo root = ui.getRootInActiveWindow();
         AccessibilityNodeInfo found = root == null ? null : findExact(root, label);
@@ -2125,9 +2386,8 @@ public final class JellyfinUiPlayerInstrumentationTest {
         if (node == null) return null;
         CharSequence text = node.getText();
         CharSequence description = node.getContentDescription();
-        boolean matchesText = text != null && label.contentEquals(text.toString().trim());
-        boolean matchesDescription = description != null
-                && label.contentEquals(description.toString().trim());
+        boolean matchesText = matchesExactUiLabel(text, label);
+        boolean matchesDescription = matchesExactUiLabel(description, label);
         if (node.isVisibleToUser() && (matchesText || matchesDescription)) {
             return node;
         }

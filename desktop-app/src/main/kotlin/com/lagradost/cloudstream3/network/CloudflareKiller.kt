@@ -48,9 +48,21 @@ class CloudflareKiller(private val cookieJar: CookieJar? = null) : Interceptor {
          * Resolves the active [HostClearance] for a target URL by checking exact host match
          * or parent domain suffixes if domain-scoped cookies match RFC 6265 criteria.
          */
+        private fun currentCookieValues(clearance: HostClearance, url: HttpUrl? = null): HostClearance {
+            val jar = globalCookieJar as? com.lagradost.cloudstream3.desktop.network.DesktopCookieJar
+            if (jar?.usesNativeStore != true) return clearance
+            val current = if (url != null) jar.loadForRequest(url) else jar.getAllStoredCookies().values.flatten()
+            val known = clearance.cookies
+            return clearance.copy(
+                cookies = current.filter { fresh ->
+                    known.any { old -> old.name == fresh.name && old.domain == fresh.domain && old.path == fresh.path }
+                },
+            )
+        }
+
         fun getClearance(url: HttpUrl): HostClearance? {
             val host = url.host.lowercase()
-            hostStates[host]?.let { if (!it.isFailed) return it }
+            hostStates[host]?.let { if (!it.isFailed) return currentCookieValues(it, url) }
 
             val parts = host.split(".")
             if (parts.size > 2) {
@@ -59,7 +71,7 @@ class CloudflareKiller(private val cookieJar: CookieJar? = null) : Interceptor {
                     val parentClearance = hostStates[parent]
                     if (parentClearance != null && !parentClearance.isFailed) {
                         if (parentClearance.cookies.any { it.matches(url) }) {
-                            return parentClearance
+                            return currentCookieValues(parentClearance, url)
                         }
                     }
                 }
@@ -69,10 +81,10 @@ class CloudflareKiller(private val cookieJar: CookieJar? = null) : Interceptor {
 
         fun getClearance(host: String): HostClearance? {
             val clean = host.lowercase().trim()
-            hostStates[clean]?.let { if (!it.isFailed) return it }
+            hostStates[clean]?.let { if (!it.isFailed) return currentCookieValues(it) }
             return hostStates.entries.firstOrNull { (k, v) ->
                 !v.isFailed && (clean.endsWith(".$k") || k.endsWith(".$clean"))
-            }?.value
+            }?.value?.let { currentCookieValues(it) }
         }
 
         fun getSavedCookies(host: String): Map<String, String> {
@@ -206,6 +218,7 @@ class CloudflareKiller(private val cookieJar: CookieJar? = null) : Interceptor {
                 ?: com.lagradost.cloudstream3.desktop.network.DesktopCookieJar.activeInstance
             val jarCookies = jar?.getAllStoredCookies()?.toMutableMap() ?: mutableMapOf()
 
+            if (jar?.usesNativeStore == true) return jarCookies
             for ((h, clearance) in hostStates) {
                 if (!jarCookies.containsKey(h) && clearance.cookies.isNotEmpty()) {
                     jarCookies[h] = clearance.cookies
@@ -224,8 +237,18 @@ class CloudflareKiller(private val cookieJar: CookieJar? = null) : Interceptor {
             jar?.removeCookiesForDomain(clean)
         }
 
-        fun clearAllClearance() {
+        fun clearSessionClearance() {
+            hostStates.replaceAll { _, clearance ->
+                clearance.copy(cookies = clearance.cookies.filter { it.persistent })
+            }
+        }
+
+        fun clearStoredClearanceCache() {
             hostStates.clear()
+        }
+
+        fun clearAllClearance() {
+            clearStoredClearanceCache()
             val jar = globalCookieJar as? com.lagradost.cloudstream3.desktop.network.DesktopCookieJar
                 ?: com.lagradost.cloudstream3.desktop.network.DesktopCookieJar.activeInstance
             jar?.removeAll()

@@ -15,10 +15,11 @@ subprojects {
     if (project.name != "library") {
         configurations.configureEach {
             resolutionStrategy.force(
-                "com.fasterxml.jackson.module:jackson-module-kotlin:2.18.3",
-                "com.fasterxml.jackson.core:jackson-databind:2.18.3",
-                "com.fasterxml.jackson.core:jackson-core:2.18.3",
-                "com.fasterxml.jackson.core:jackson-annotations:2.18.3",
+                "com.fasterxml.jackson.module:jackson-module-kotlin:2.21.9",
+                "com.fasterxml.jackson.core:jackson-databind:2.21.9",
+                "com.fasterxml.jackson.core:jackson-core:2.21.9",
+                "com.fasterxml.jackson.core:jackson-annotations:2.21",
+                "org.json:json:20260719",
             )
         }
         plugins.withType<JavaPlugin> {

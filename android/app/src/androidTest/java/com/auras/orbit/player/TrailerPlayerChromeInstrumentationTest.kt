@@ -1,7 +1,6 @@
 package com.auras.orbit.player
 
 import android.content.Intent
-import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -11,7 +10,6 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -36,48 +34,25 @@ class TrailerPlayerChromeInstrumentationTest {
     private val targetContext = instrumentation.targetContext
 
     @Test
-    fun trailerBackStaysOutsideTheVideoAndRemoteSelectReturnsToTitle() {
+    fun trailerUsesTheFullActivityAreaWithoutOrbitPlaybackChrome() {
         val activity = openTrailerFixture()
         try {
-            val back = findTagged(activity, "youtube_trailer_back")
-                ?: throw AssertionError("the trailer header exposes an Orbit Back button")
-            val viewport = findTagged(activity, "youtube_trailer_viewport")
-                ?: throw AssertionError("the embedded trailer has a separate viewport")
-            val title = findTagged(activity, "youtube_trailer_title") as? TextView
-                ?: throw AssertionError("the trailer header exposes its title")
-            await("the Orbit Back button and 16:9 viewport are laid out") {
+            val webView = getField(activity, "youtubeTrailerWebView") as? WebView
+                ?: throw AssertionError("the embedded trailer WebView is mounted")
+            await("the embedded trailer fills its activity area") {
                 onMainValue {
-                    back.isShown && back.width > 0 && back.height > 0
-                        && viewport.isShown && viewport.width > 0 && viewport.height > 0
+                    val parent = webView.parent as? View
+                    webView.isShown && webView.width > 0 && webView.height > 0
+                        && parent != null && parent.width == webView.width
+                        && parent.height == webView.height
                 }
             }
-
-            val geometry = onMainValue {
-                val backBounds = Rect()
-                val videoBounds = Rect()
-                val hasBackBounds = back.getGlobalVisibleRect(backBounds)
-                val hasVideoBounds = viewport.getGlobalVisibleRect(videoBounds)
-                Triple(hasBackBounds && hasVideoBounds && !Rect.intersects(backBounds, videoBounds),
-                    viewport.width.toFloat() / viewport.height.toFloat(),
-                    title.text.toString())
-            }
-            assertTrue("Back does not cover any part of the embedded YouTube player", geometry.first)
-            assertEquals("the embedded trailer remains 16:9", 16f / 9f, geometry.second, 0.03f)
-            assertEquals("the Orbit header shows the requested title", "Trailer layout fixture",
-                geometry.third)
-
-            val television = getField(activity, "television") as Boolean
-            if (television) {
-                await("TV gives initial focus to its visible Back button") {
-                    onMainValue { back.hasFocus() }
-                }
-                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
-            } else {
-                onMain { assertTrue("the phone Back button is clickable", back.performClick()) }
-            }
-            await("Back returns to the title by finishing the trailer activity") {
-                activity.isFinishing
-            }
+            assertTrue("the Orbit header is absent",
+                findTagged(activity, "youtube_trailer_title") == null)
+            assertTrue("the Orbit Back button is absent",
+                findTagged(activity, "youtube_trailer_back") == null)
+            assertTrue("the constrained 16:9 viewport is absent",
+                findTagged(activity, "youtube_trailer_viewport") == null)
         } finally {
             finishIfNeeded(activity)
         }
@@ -87,8 +62,8 @@ class TrailerPlayerChromeInstrumentationTest {
     fun systemBackAlsoReturnsFromTheEmbeddedTrailerToTheTitle() {
         val activity = openTrailerFixture()
         try {
-            assertNotNull("the embedded trailer viewport is mounted",
-                findTagged(activity, "youtube_trailer_viewport"))
+            assertNotNull("the embedded trailer WebView is mounted",
+                getField(activity, "youtubeTrailerWebView"))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val callback = getField(activity, "api33BackCallback") as? OnBackInvokedCallback
                     ?: throw AssertionError("the activity registers its Android system Back callback")
@@ -134,7 +109,6 @@ class TrailerPlayerChromeInstrumentationTest {
                 ?: throw AssertionError("the trailer activity opens from the existing shell")
             player = trailerActivity
             onMain {
-                setField(trailerActivity, "youtubeTrailerTitle", "Trailer return fixture")
                 val method = trailerActivity.javaClass.getDeclaredMethod(
                     "showYouTubeTrailerPlayer", List::class.java)
                 method.isAccessible = true
@@ -195,7 +169,6 @@ class TrailerPlayerChromeInstrumentationTest {
         val activity = openPlayerHost()
         try {
             onMain {
-                setField(activity, "youtubeTrailerTitle", "Trailer layout fixture")
                 val method = activity.javaClass.getDeclaredMethod(
                     "showYouTubeTrailerPlayer", List::class.java)
                 method.isAccessible = true
@@ -315,10 +288,6 @@ class TrailerPlayerChromeInstrumentationTest {
             return null
         }
         find(activity.window.decorView)
-    }
-
-    private fun setField(target: Any, name: String, value: Any?) {
-        field(target, name).set(target, value)
     }
 
     private fun getField(target: Any, name: String): Any? = field(target, name).get(target)

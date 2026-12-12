@@ -2,7 +2,7 @@
 
 Auras Orbit for Windows brings your chosen extensions into a desktop app for discovering titles, playing streams, and keeping a local library and watch progress.
 
-**Current public release:** [1.0.0.17](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.17)<br>
+**Latest release:** [Windows downloads on GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases)<br>
 **Supported system:** Windows 10 or 11, 64-bit<br>
 **Downloads:** [Windows installer and portable ZIP](https://github.com/SMRiaz-SA/Auras-Orbit/releases)
 
@@ -24,7 +24,9 @@ Orbit supports many extensions made for CloudStream, but some Android-only featu
 
 Profiles, settings, bookmarks, history, extension data, and playback progress stay in local app data. Standard installs store data under `%APPDATA%\AurasOrbit`; portable copies use an `AurasOrbitData` folder beside the app. Orbit has no Auras watch-tracking account or cross-device sync.
 
-Orbit does not host or verify provider catalogs, links, or availability. Search and stream requests go to the selected extensions and add-ons. Install only repositories you trust.
+Windows diagnostic logs are stored with app data and can include search terms or title names. Review them before sharing a support report.
+
+Orbit does not host or verify provider catalogs, links, or availability. Provider search and stream requests go to the selected extensions and add-ons. Windows Torrent Search sends the title query to the Magnetz service. Optional peer-to-peer torrent streaming is off by default; when enabled, other peers in the swarm can see your public IP address. Install only repositories you trust, and only access content you are authorized to watch.
 
 ## Links
 

@@ -31,6 +31,8 @@ import com.auras.orbit.providers.DetailsRequestSingleFlight;
 import com.auras.orbit.providers.Cs3ProviderRegistry;
 import com.auras.orbit.providers.MediaProvider;
 import com.auras.orbit.providers.ProviderOperationCoordinator;
+import com.auras.orbit.performance.OrbitStartupDiagnostics;
+import com.auras.orbit.performance.TvPerformancePolicy;
 import com.lagradost.cloudstream3.LoadResponse;
 
 import java.util.concurrent.ArrayBlockingQueue;
@@ -52,6 +54,37 @@ import java.util.Set;
 
 public final class OrbitApplication extends Application {
     private static final long PROFILE_PROVIDER_QUIESCE_TIMEOUT_MS = 15_000L;
+    private static final int PROVIDER_CARD_READ_CHUNK_SIZE = 4;
+    private TvPerformancePolicy tvPerformancePolicy;
+    private volatile java.util.function.IntConsumer tvArtworkTrimmer;
+
+    public TvPerformancePolicy getTvPerformancePolicy() {
+        if (tvPerformancePolicy == null) tvPerformancePolicy = TvPerformancePolicy.detect(this);
+        return tvPerformancePolicy;
+    }
+
+    /** Release nonessential browsing cache headroom while a TV player owns the screen. */
+    public void trimTvBrowsingArtworkForPlayback() {
+        java.util.function.IntConsumer trimmer = tvArtworkTrimmer;
+        if (trimmer != null && getTvPerformancePolicy().isTelevision()) trimmer.accept(50);
+    }
+
+    public void setTvArtworkTrimmer(java.util.function.IntConsumer trimmer) {
+        tvArtworkTrimmer = trimmer;
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        java.util.function.IntConsumer trimmer = tvArtworkTrimmer;
+        if (trimmer != null) trimmer.accept(getTvPerformancePolicy().trimPercent(level));
+    }
+
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        java.util.function.IntConsumer trimmer = tvArtworkTrimmer;
+        if (trimmer != null) trimmer.accept(25);
+    }
+
     private LocalProfileStore localProfileStore;
     private ProviderSelectionStore providerSelectionStore;
     private CloudStreamExtensionManager cloudStreamExtensionManager;
@@ -144,35 +177,38 @@ public final class OrbitApplication extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
-        TmdbApiKeyStore.initialize(this);
-        LoadResponse.initializeSyncIdPrefixes();
-        localProfileStore = new LocalProfileStore(this);
-        localLibraryStore = new LocalLibraryStore(this);
-        // Separate databases and failure domains: corrupt metadata must never affect Library.
-        metadataCacheDatabase = new OrbitMetadataCacheDatabase(this);
-        metadataUserDecisions = new OrbitMetadataUserDecisions(this);
-        libraryArchiveService = new OrbitLibraryArchiveService(localProfileStore, localLibraryStore);
+        OrbitStartupDiagnostics.Section startupSection = OrbitStartupDiagnostics.beginSection(
+                OrbitStartupDiagnostics.SectionStage.APPLICATION_INITIALIZATION);
         try {
-            libraryArchiveService.recoverInterruptedImport();
-        } catch (com.auras.orbit.backup.OrbitLibraryArchiveCodec.ArchiveException error) {
-            archiveRecoveryFailure = error.getMessage();
-            LocalProfileStore.setArchiveRecoveryBlocked(true);
-            return;
-        }
-        providerSelectionStore = new ProviderSelectionStore(this);
-        cloudStreamExtensionManager = new CloudStreamExtensionManager(this);
-        OrbitCs3HostServices hostServices = OrbitCs3HostServices.install(this, cloudStreamExtensionManager);
-        registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
-            @Override public void onActivityCreated(android.app.Activity activity, android.os.Bundle state) { }
-            @Override public void onActivityStarted(android.app.Activity activity) { hostServices.onActivityStarted(activity); }
-            @Override public void onActivityResumed(android.app.Activity activity) { hostServices.onActivityResumed(activity); }
-            @Override public void onActivityPaused(android.app.Activity activity) { hostServices.onActivityPaused(activity); }
-            @Override public void onActivityStopped(android.app.Activity activity) { hostServices.onActivityStopped(activity); }
-            @Override public void onActivitySaveInstanceState(android.app.Activity activity, android.os.Bundle state) { }
-            @Override public void onActivityDestroyed(android.app.Activity activity) { hostServices.onActivityStopped(activity); }
-        });
-        cs3PluginRuntime = new CS3PluginRuntime(this);
-        extensionOperationController = new ExtensionOperationController(extensionExecutor,
+            TmdbApiKeyStore.initialize(this);
+            LoadResponse.initializeSyncIdPrefixes();
+            localProfileStore = new LocalProfileStore(this);
+            localLibraryStore = new LocalLibraryStore(this);
+            // Separate databases and failure domains: corrupt metadata must never affect Library.
+            metadataCacheDatabase = new OrbitMetadataCacheDatabase(this);
+            metadataUserDecisions = new OrbitMetadataUserDecisions(this);
+            libraryArchiveService = new OrbitLibraryArchiveService(localProfileStore, localLibraryStore);
+            try {
+                libraryArchiveService.recoverInterruptedImport();
+            } catch (com.auras.orbit.backup.OrbitLibraryArchiveCodec.ArchiveException error) {
+                archiveRecoveryFailure = error.getMessage();
+                LocalProfileStore.setArchiveRecoveryBlocked(true);
+                return;
+            }
+            providerSelectionStore = new ProviderSelectionStore(this);
+            cloudStreamExtensionManager = new CloudStreamExtensionManager(this);
+            OrbitCs3HostServices hostServices = OrbitCs3HostServices.install(this, cloudStreamExtensionManager);
+            registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
+                @Override public void onActivityCreated(android.app.Activity activity, android.os.Bundle state) { }
+                @Override public void onActivityStarted(android.app.Activity activity) { hostServices.onActivityStarted(activity); }
+                @Override public void onActivityResumed(android.app.Activity activity) { hostServices.onActivityResumed(activity); }
+                @Override public void onActivityPaused(android.app.Activity activity) { hostServices.onActivityPaused(activity); }
+                @Override public void onActivityStopped(android.app.Activity activity) { hostServices.onActivityStopped(activity); }
+                @Override public void onActivitySaveInstanceState(android.app.Activity activity, android.os.Bundle state) { }
+                @Override public void onActivityDestroyed(android.app.Activity activity) { hostServices.onActivityStopped(activity); }
+            });
+            cs3PluginRuntime = new CS3PluginRuntime(this);
+            extensionOperationController = new ExtensionOperationController(extensionExecutor,
                 cloudStreamExtensionManager, cs3PluginRuntime, localProfileStore,
                 profileId -> mainHandler.post(() -> {
                     LocalProfileStore.Profile active = localProfileStore.getActiveProfile();
@@ -180,37 +216,40 @@ public final class OrbitApplication extends Application {
                         reconcilePluginsForProfile(profileId);
                     }
                 }));
-        providerOperationCoordinator = new ProviderOperationCoordinator(4);
-        cs3ProviderRegistry = new Cs3ProviderRegistry(hostServices, cloudStreamExtensionManager,
+            providerOperationCoordinator = new ProviderOperationCoordinator(getTvPerformancePolicy().providerWorkers);
+            cs3ProviderRegistry = new Cs3ProviderRegistry(hostServices, cloudStreamExtensionManager,
                 providerSelectionStore, providerOperationCoordinator, cs3PluginRuntime);
-        cs3PluginRuntime.setPluginCleanupBarrier(new CS3PluginRuntime.PluginCleanupBarrier() {
-            @Override public void blockPluginCalls(String pluginId) {
-                cs3ProviderRegistry.blockPluginCalls(pluginId);
-            }
-
-            @Override public boolean scheduleCleanupRetry(String pluginId, Runnable cleanup) {
-                try {
-                    extensionExecutor.execute(cleanup);
-                    return true;
-                } catch (RuntimeException rejected) {
-                    return false;
+            cs3PluginRuntime.setPluginCleanupBarrier(new CS3PluginRuntime.PluginCleanupBarrier() {
+                @Override public void blockPluginCalls(String pluginId) {
+                    cs3ProviderRegistry.blockPluginCalls(pluginId);
                 }
-            }
 
-            @Override public boolean pauseAndAwaitPluginCalls(String pluginId, long timeoutMs)
-                    throws InterruptedException {
-                return cs3ProviderRegistry.pauseAndAwaitPluginCalls(pluginId, timeoutMs);
-            }
+                @Override public boolean scheduleCleanupRetry(String pluginId, Runnable cleanup) {
+                    try {
+                        extensionExecutor.execute(cleanup);
+                        return true;
+                    } catch (RuntimeException rejected) {
+                        return false;
+                    }
+                }
 
-            @Override public void pluginCleanupSucceeded(String pluginId) {
-                cs3ProviderRegistry.onPluginCleanupFinished(pluginId);
-            }
-        });
-        hostServices.setProviderLifecycleListener(cs3ProviderRegistry::onPluginProviderChange);
-        jellyfinClient = new JellyfinClient();
-        jellyfinCredentialStore = new JellyfinCredentialStore(this);
-        downloadQueueManager = new DownloadQueueManager(this);
-        downloadQueueManager.setProviderHookRestorer(cs3ProviderRegistry::restoreVerifierOnlyHooks);
+                @Override public boolean pauseAndAwaitPluginCalls(String pluginId, long timeoutMs)
+                        throws InterruptedException {
+                    return cs3ProviderRegistry.pauseAndAwaitPluginCalls(pluginId, timeoutMs);
+                }
+
+                @Override public void pluginCleanupSucceeded(String pluginId) {
+                    cs3ProviderRegistry.onPluginCleanupFinished(pluginId);
+                }
+            });
+            hostServices.setProviderLifecycleListener(cs3ProviderRegistry::onPluginProviderChange);
+            jellyfinClient = new JellyfinClient();
+            jellyfinCredentialStore = new JellyfinCredentialStore(this);
+            downloadQueueManager = new DownloadQueueManager(this);
+            downloadQueueManager.setProviderHookRestorer(cs3ProviderRegistry::restoreVerifierOnlyHooks);
+        } finally {
+            startupSection.close();
+        }
     }
 
     @Override
@@ -300,6 +339,53 @@ public final class OrbitApplication extends Application {
         }
     }
 
+    /** Completed cache-only card reads, delivered in bounded updates on the main thread. */
+    public static final class ProviderCatalogCardReadUpdate {
+        public final Map<String, ProviderCatalogCardDisplay> records;
+        public final List<String> completedKeys;
+        public final boolean complete;
+
+        ProviderCatalogCardReadUpdate(Map<String, ProviderCatalogCardDisplay> records,
+                List<String> completedKeys, boolean complete) {
+            this.records = Collections.unmodifiableMap(new HashMap<>(records));
+            this.completedKeys = Collections.unmodifiableList(new ArrayList<>(completedKeys));
+            this.complete = complete;
+        }
+    }
+
+    /** Collects a small group of finished reads before publishing them to the UI. */
+    static final class ProviderCatalogCardReadBatch {
+        private final int chunkSize;
+        private final Consumer<ProviderCatalogCardReadUpdate> callback;
+        private final HashMap<String, ProviderCatalogCardDisplay> records = new HashMap<>();
+        private final ArrayList<String> completedKeys = new ArrayList<>();
+
+        ProviderCatalogCardReadBatch(int chunkSize,
+                Consumer<ProviderCatalogCardReadUpdate> callback) {
+            if (chunkSize < 1) throw new IllegalArgumentException("chunkSize must be positive");
+            if (callback == null) throw new IllegalArgumentException("callback is required");
+            this.chunkSize = chunkSize;
+            this.callback = callback;
+        }
+
+        void complete(String key, ProviderCatalogCardDisplay display) {
+            if (key == null || key.isEmpty()) return;
+            completedKeys.add(key);
+            if (display != null) records.put(key, display);
+            if (completedKeys.size() >= chunkSize) publish(false);
+        }
+
+        void finish() {
+            publish(true);
+        }
+
+        private void publish(boolean complete) {
+            callback.accept(new ProviderCatalogCardReadUpdate(records, completedKeys, complete));
+            records.clear();
+            completedKeys.clear();
+        }
+    }
+
     /** Attach exact catalog data without dropping an already-loaded card projection. */
     public static ProviderCatalogCardDisplay withProviderCatalogCard(
             ProviderCatalogCardDisplay existing, MetadataDisplaySnapshot snapshot,
@@ -314,6 +400,20 @@ public final class OrbitApplication extends Application {
                 ? snapshot.userSynopsis : existing == null ? null : existing.userSynopsis;
         return new ProviderCatalogCardDisplay(providerCache, userTitle, userSynopsis,
                 catalog, true);
+    }
+
+    static ProviderCatalogCardDisplay providerCatalogDisplayWithCatalogFallback(
+            OrbitMetadataCacheDatabase.Display providerCache, String userTitle,
+            String userSynopsis, int catalogId, boolean identityVerified,
+            TitleCatalogRecord catalog, String kind) {
+        boolean verifiedCatalog = identityVerified && catalogId > 0 && catalog != null
+                && catalog.catalogId == catalogId && kind != null && kind.equals(catalog.kind);
+        if (providerCache == null && (userTitle == null || userTitle.isEmpty())
+                && (userSynopsis == null || userSynopsis.isEmpty()) && !verifiedCatalog) {
+            return null;
+        }
+        return new ProviderCatalogCardDisplay(providerCache, userTitle, userSynopsis,
+                verifiedCatalog ? catalog : null, verifiedCatalog);
     }
 
     /** Separates a completed exact identity lookup from optional display-data availability. */
@@ -389,30 +489,48 @@ public final class OrbitApplication extends Application {
      */
     public void readCachedProviderCardDisplays(String profileId,
             List<ProviderCatalogCardSeed> seeds,
-            Consumer<Map<String, ProviderCatalogCardDisplay>> callback) {
+            Consumer<ProviderCatalogCardReadUpdate> callback) {
         if (callback == null) return;
+        ProviderCatalogCardReadBatch results = new ProviderCatalogCardReadBatch(
+                PROVIDER_CARD_READ_CHUNK_SIZE,
+                update -> mainHandler.post(() -> callback.accept(update)));
         if (profileId == null || profileId.trim().isEmpty() || seeds == null || seeds.isEmpty()
                 || metadataCacheDatabase == null || metadataUserDecisions == null) {
-            mainHandler.post(() -> callback.accept(Collections.emptyMap()));
+            results.finish();
             return;
         }
         final ArrayList<ProviderCatalogCardSeed> request = new ArrayList<>(seeds);
+        OrbitStartupDiagnostics.AsyncToken queueWait = OrbitStartupDiagnostics.beginAsync(
+                OrbitStartupDiagnostics.AsyncStage.CACHED_CARD_QUEUE_WAIT);
         try {
             metadataWorker.execute(() -> {
-                HashMap<String, ProviderCatalogCardDisplay> records = new HashMap<>();
-                try {
+                queueWait.finish();
+                try (OrbitStartupDiagnostics.Section traceSection = OrbitStartupDiagnostics.beginSection(
+                        OrbitStartupDiagnostics.SectionStage.CACHED_CARD_READ)) {
                     long now = System.currentTimeMillis();
                     for (ProviderCatalogCardSeed seed : request) {
                         if (seed == null || seed.item == null || seed.providerId.trim().isEmpty()
-                                || seed.item.stableId == null || seed.item.stableId.trim().isEmpty()
-                                || (seed.item.kind != com.auras.orbit.providers.MediaKind.MOVIE
-                                        && seed.item.kind != com.auras.orbit.providers.MediaKind.SERIES)) {
+                            || seed.item.stableId == null || seed.item.stableId.trim().isEmpty()
+                            || (seed.item.kind != com.auras.orbit.providers.MediaKind.MOVIE
+                                    && seed.item.kind != com.auras.orbit.providers.MediaKind.SERIES)) {
                             continue;
                         }
+                        String key = providerCatalogDisplayKey(profileId, seed.providerId,
+                                seed.item.stableId);
                         String kind = seed.item.kind.name();
-                        OrbitMetadataCacheDatabase.Display providerCache =
-                                metadataCacheDatabase.readProviderDisplay(profileId,
-                                        seed.providerId, seed.item, now);
+                        OrbitMetadataCacheDatabase.Display providerCache = null;
+                        try {
+                            providerCache = metadataCacheDatabase.readProviderDisplay(profileId,
+                                    seed.providerId, seed.item, now);
+                        } catch (android.database.sqlite.SQLiteDatabaseCorruptException corrupt) {
+                            try {
+                                metadataCacheDatabase.recoverCorruptCache(this);
+                            } catch (RuntimeException ignored) {
+                                // A damaged optional cache cannot suppress provider card fields.
+                            }
+                        } catch (RuntimeException unavailable) {
+                            // A single provider cache failure must not delay later cards.
+                        }
                         String userTitle = null;
                         String userSynopsis = null;
                         try {
@@ -425,54 +543,50 @@ public final class OrbitApplication extends Application {
                         } catch (RuntimeException unavailable) {
                             // A missed user correction cannot grant any catalog identity.
                         }
-                        OrbitMetadataUserDecisions.TmdbLink link = null;
-                        boolean decisionReadSucceeded = false;
-                        try {
-                            link = metadataUserDecisions.readTmdbLink(profileId, seed.providerId,
-                                    seed.item.stableId, seed.item.detailUrl, kind);
-                            decisionReadSucceeded = true;
-                        } catch (RuntimeException unavailable) {
-                            // Fail closed for external metadata, while retaining provider text.
-                        }
+
                         int catalogId = 0;
                         boolean identityVerified = false;
-                        if (decisionReadSucceeded && link != null && !link.rejected
-                                && link.id > 0 && kind.equals(link.kind)) {
-                            catalogId = link.id;
-                            identityVerified = true;
-                        } else if (decisionReadSucceeded && link == null) {
-                            OrbitMetadataCacheDatabase.ProviderCatalogIdentity identity =
-                                    metadataCacheDatabase.readProviderCatalogIdentity(profileId,
-                                            seed.providerId, seed.item.stableId, kind, now);
-                            if (identity != null && identity.matched()) {
-                                catalogId = identity.catalogId;
+                        TitleCatalogRecord catalog = null;
+                        try {
+                            OrbitMetadataUserDecisions.TmdbLink link =
+                                    metadataUserDecisions.readTmdbLink(profileId, seed.providerId,
+                                            seed.item.stableId, seed.item.detailUrl, kind);
+                            if (link != null && !link.rejected && link.id > 0
+                                    && kind.equals(link.kind)) {
+                                catalogId = link.id;
                                 identityVerified = true;
+                            } else if (link == null) {
+                                OrbitMetadataCacheDatabase.ProviderCatalogIdentity identity =
+                                        metadataCacheDatabase.readProviderCatalogIdentity(profileId,
+                                                seed.providerId, seed.item.stableId, kind, now);
+                                if (identity != null && identity.matched()) {
+                                    catalogId = identity.catalogId;
+                                    identityVerified = true;
+                                }
                             }
+                            if (catalogId > 0) {
+                                catalog = metadataCacheDatabase.readCatalogTitle(catalogId, kind, now);
+                            }
+                        } catch (android.database.sqlite.SQLiteDatabaseCorruptException corrupt) {
+                            try {
+                                metadataCacheDatabase.recoverCorruptCache(this);
+                            } catch (RuntimeException ignored) {
+                                // Catalog failure stays isolated from provider cache and corrections.
+                            }
+                        } catch (RuntimeException ignored) {
+                            // Fail closed for catalog identity while retaining provider display data.
                         }
-                        TitleCatalogRecord catalog = catalogId > 0
-                                ? metadataCacheDatabase.readCatalogTitle(catalogId, kind, now) : null;
-                        boolean verifiedCatalog = identityVerified && catalog != null
-                                && catalog.catalogId == catalogId && kind.equals(catalog.kind);
-                        if (providerCache != null || !TextUtils.isEmpty(userTitle)
-                                || !TextUtils.isEmpty(userSynopsis) || verifiedCatalog) {
-                            records.put(providerCatalogDisplayKey(profileId, seed.providerId,
-                                    seed.item.stableId), new ProviderCatalogCardDisplay(providerCache,
-                                            userTitle, userSynopsis,
-                                            verifiedCatalog ? catalog : null, verifiedCatalog));
-                        }
+                        ProviderCatalogCardDisplay display = providerCatalogDisplayWithCatalogFallback(
+                                providerCache, userTitle, userSynopsis, catalogId, identityVerified,
+                                catalog, kind);
+                        results.complete(key, display);
                     }
-                } catch (android.database.sqlite.SQLiteDatabaseCorruptException corrupt) {
-                    metadataCacheDatabase.recoverCorruptCache(this);
-                    records.clear();
-                } catch (RuntimeException ignored) {
-                    // Card metadata is optional; provider content remains available.
+                    results.finish();
                 }
-                Map<String, ProviderCatalogCardDisplay> result =
-                        Collections.unmodifiableMap(records);
-                mainHandler.post(() -> callback.accept(result));
             });
         } catch (RuntimeException rejected) {
-            mainHandler.post(() -> callback.accept(Collections.emptyMap()));
+            queueWait.finish();
+            results.finish();
         }
     }
 
@@ -558,6 +672,12 @@ public final class OrbitApplication extends Application {
             mainHandler.post(() -> callback.accept(null));
             return;
         }
+        OrbitStartupDiagnostics.AsyncToken enrichment = OrbitStartupDiagnostics.beginAsync(
+                OrbitStartupDiagnostics.AsyncStage.TMDB_TITLE_ENRICHMENT);
+        Consumer<TitleCatalogRecord> tracedCallback = record -> {
+            enrichment.finish();
+            callback.accept(record);
+        };
         final String imdbId = details.imdbId;
         final String mediaKind = details.kind.name();
         final long now = System.currentTimeMillis();
@@ -572,11 +692,11 @@ public final class OrbitApplication extends Application {
                     decisionReadSucceeded = true;
                 } catch (RuntimeException ignored) { /* Fail closed when user intent is unknown. */ }
                 if (!decisionReadSucceeded) {
-                    mainHandler.post(() -> callback.accept(null));
+                    mainHandler.post(() -> tracedCallback.accept(null));
                     return;
                 }
                 if (currentDecision != null) {
-                    mainHandler.post(() -> callback.accept(null));
+                    mainHandler.post(() -> tracedCallback.accept(null));
                     return;
                 }
                 try {
@@ -587,9 +707,9 @@ public final class OrbitApplication extends Application {
                 } catch (RuntimeException ignored) { /* Cache is disposable. */ }
                 if (cachedIdentity != null) {
                     if (!cachedIdentity.matched()) {
-                        mainHandler.post(() -> callback.accept(null));
+                        mainHandler.post(() -> tracedCallback.accept(null));
                     } else {
-                        loadCatalogTitle(cachedIdentity.catalogId, mediaKind, callback);
+                        loadCatalogTitle(cachedIdentity.catalogId, mediaKind, tracedCallback);
                     }
                     return;
                 }
@@ -657,13 +777,14 @@ public final class OrbitApplication extends Application {
                         }
                         TitleCatalogRecord delivered = currentUnlinked && resolvedResult != null
                                 ? resolvedResult.catalog : null;
-                        mainHandler.post(() -> callback.accept(delivered));
+                        mainHandler.post(() -> tracedCallback.accept(delivered));
                     });
                 } catch (RuntimeException rejected) {
-                    mainHandler.post(() -> callback.accept(null));
+                    mainHandler.post(() -> tracedCallback.accept(null));
                 }
             });
         } catch (RuntimeException rejected) {
+            enrichment.finish();
             mainHandler.post(() -> callback.accept(null));
         }
     }

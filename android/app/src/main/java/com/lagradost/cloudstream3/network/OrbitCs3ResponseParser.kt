@@ -21,6 +21,7 @@ internal object OrbitCs3ResponseParser : ResponseParser {
 
     @OptIn(InternalSerializationApi::class, ExperimentalSerializationApi::class)
     override fun <T : Any> parse(text: String, kClass: KClass<T>): T {
+        OrbitJsonInputLimits.check(text)
         val serializer = kClass.serializerOrNull() ?: json.serializersModule.getContextual(kClass)
         if (serializer != null) {
             try {

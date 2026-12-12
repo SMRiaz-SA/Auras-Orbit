@@ -43,7 +43,6 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newDrmExtractorLink
 import com.lagradost.common.logging.AppLogger
 import com.lagradost.common.platform.PlatformPaths
-import com.lagradost.common.storage.DesktopDataStore
 import com.lagradost.common.storage.PluginSettingSchema
 import com.lagradost.common.storage.PluginSettingsSchemaRegistry
 import com.lagradost.runtime.executor.RestartablePluginWorker
@@ -205,7 +204,7 @@ object PluginProviderWorkerRegistry {
                         }
                     }
                 }
-                worker.close()
+                worker.closeGracefully()
                 true
             } else {
                 false
@@ -403,6 +402,49 @@ object PluginProviderWorkerRegistry {
         }
     }
 
+    internal suspend fun validateCandidate(pluginFile: File, isolatedProfile: File) {
+        require(isolatedProfile.isDirectory)
+        val worker = RestartablePluginWorker(
+            command = { workerCommand(pluginFile, -1, isolatedProfile) },
+            workingDirectory = pluginFile.parentFile,
+            maxResponseBytes = MAX_PROVIDER_RPC_FRAME_BYTES,
+            workerKey = pluginFile.canonicalPath,
+        )
+        val ignoreSettings: (ByteArray) -> Boolean = { frame ->
+            val node = ProviderRpcJson.mapper.readTree(frame)
+            if (node.path("event").asText() == "pluginSettingSchema") {
+                ProviderRpcJson.decodePluginSettingSchema(node)
+                true
+            } else {
+                false
+            }
+        }
+        try {
+            val descriptors = readSuccess(
+                worker.request(
+                    controlRequest("describeProviders"),
+                    PROVIDER_WORKER_STARTUP_TIMEOUT_MS,
+                    onIntermediateFrame = ignoreSettings,
+                ),
+            )
+            require(descriptors.path("providers").isArray && descriptors.path("extractors").isArray) {
+                "Invalid candidate registration response"
+            }
+            descriptors.path("providers").forEach(ProviderRpcJson::decodeProviderDescriptor)
+            descriptors.path("extractors").forEach(ProviderRpcJson::decodeExtractorDescriptor)
+            val shutdown = readSuccess(
+                worker.request(
+                    controlRequest("shutdown"),
+                    30_000L,
+                    onIntermediateFrame = ignoreSettings,
+                ),
+            )
+            check(shutdown.path("shutdown").asBoolean()) { "Candidate worker did not acknowledge shutdown" }
+        } finally {
+            worker.closeGracefully()
+        }
+    }
+
     private fun requestPluginDescriptors(worker: RestartablePluginWorker, pluginPath: String): JsonNode = runBlocking {
         readSuccess(
             worker.request(
@@ -488,14 +530,16 @@ object PluginProviderWorkerRegistry {
         classPathJar.absolutePath
     }
 
-    private fun workerCommand(pluginFile: File, providerIndex: Int, appDataDirectory: File): List<String> {
+    internal fun workerCommand(pluginFile: File, providerIndex: Int, appDataDirectory: File): List<String> {
         val currentCommand = ProcessHandle.current().info().command().orElse(null)
         val packagedExecutable = currentCommand?.let(::File)?.takeIf { file ->
             file.isFile && file.name.equals("Auras-Orbit.exe", ignoreCase = true)
         }
         val appDataPath = appDataDirectory.canonicalPath
+        val nativeHost = PluginBrowserResources.discover()
+        val browserDirectory = nativeHost?.let { listOf(it.absolutePath) }.orEmpty()
         if (packagedExecutable != null) {
-            return listOf(packagedExecutable.absolutePath, "--auras-plugin-worker", pluginFile.canonicalPath, providerIndex.toString(), appDataPath)
+            return WorkerLaunchCommand.wrap(listOf(packagedExecutable.absolutePath, "--auras-plugin-worker", pluginFile.canonicalPath, providerIndex.toString(), appDataPath) + browserDirectory, nativeHost)
         }
 
         val javaExecutable = File(System.getProperty("java.home"), "bin/java${if (PlatformPaths.currentOS == PlatformPaths.OS.WINDOWS) ".exe" else ""}")
@@ -506,15 +550,18 @@ object PluginProviderWorkerRegistry {
         } else {
             classPath
         }
-        return listOf(
-            javaExecutable.absolutePath,
-            "-cp",
-            workerClassPath,
-            "com.lagradost.cloudstream3.desktop.MainKt",
-            "--auras-plugin-worker",
-            pluginFile.canonicalPath,
-            providerIndex.toString(),
-            appDataPath,
+        return WorkerLaunchCommand.wrap(
+            listOf(
+                javaExecutable.absolutePath,
+                "-cp",
+                workerClassPath,
+                "com.lagradost.cloudstream3.desktop.MainKt",
+                "--auras-plugin-worker",
+                pluginFile.canonicalPath,
+                providerIndex.toString(),
+                appDataPath,
+            ) + browserDirectory,
+            nativeHost,
         )
     }
 }
@@ -1487,8 +1534,24 @@ private fun ObjectNode.putNullableLong(field: String, value: Long?): ObjectNode 
 
 /** Child-process entry point invoked by the packaged app executable. Stdout is reserved for framed RPC. */
 object PluginProviderWorkerMain {
-    @Suppress("DEPRECATION") // ThreadDeath is rethrown because plugin worker bootstrap must preserve JVM fatal errors.
+
     fun run(args: Array<String>) {
+        require(args.size == 3 || args.size == 4) { "Expected plugin archive, provider index, app data path, optional host browser directory" }
+        if (args.size == 3) {
+            runWithContext(args, null)
+        } else {
+            System.setProperty("auras.data.dir", args[2])
+            com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerRuntime.run(
+                File(args[3]).toPath(),
+                File(args[2]).toPath(),
+                File(args[0]).toPath(),
+            ) { context -> runWithContext(args.copyOfRange(0, 3), context) }
+        }
+    }
+
+    // Browser-provisioned and legacy workers share this normal entry point.
+    @Suppress("DEPRECATION") // Preserve fatal JVM errors during worker bootstrap.
+    internal fun runWithContext(args: Array<String>, context: android.content.Context?) {
         require(args.size == 3) { "Expected plugin archive, provider index, and app data path" }
         System.setProperty("auras.data.dir", args[2])
         val pluginFile = File(args[0]).canonicalFile
@@ -1500,16 +1563,20 @@ object PluginProviderWorkerMain {
         var activeHostRequest: ((ObjectNode) -> JsonNode)? = null
         System.setOut(PrintStream(System.err, true, StandardCharsets.UTF_8))
         System.setProperty("auras.logs.dir", PlatformPaths.logsDir.absolutePath.replace('\\', '/'))
-        runCatching { DesktopDataStore.init() }
-        runCatching { com.lagradost.cloudstream3.desktop.init.initWindowsEnvironment() }
-        runCatching { com.lagradost.cloudstream3.desktop.init.initSecurity() }
-        runCatching { com.lagradost.cloudstream3.desktop.init.initNetwork() }
-
         try {
-            ExtensionLoader.loadAndInit(pluginFile)
+            com.lagradost.cloudstream3.desktop.init.initWindowsEnvironment()
+            // initSecurity initializes the data store. Do not initialize it twice.
+            com.lagradost.cloudstream3.desktop.init.initSecurity(worker = true)
+            com.lagradost.cloudstream3.desktop.init.initNetwork()
+            if (context == null) {
+                ExtensionLoader.loadAndInit(pluginFile)
+            } else {
+                ExtensionLoader.loadAndInitWithContext(pluginFile, context)
+            }
             APIHolder.initAll()
         } catch (failure: Throwable) {
             if (failure is VirtualMachineError || failure is ThreadDeath) throw failure
+            AppLogger.e("PluginCompatibility", "Worker initialization failed: " + com.lagradost.runtime.loader.PluginFailureDiagnostics.classify(failure).name, failure)
             AppLogger.e("Plugin worker bootstrap failed for ${pluginFile.name}", failure)
             reportBootstrapFailure(rawInput, rawOutput, failure)
             return

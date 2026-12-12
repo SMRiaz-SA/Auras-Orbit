@@ -4,6 +4,19 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
+## [1.0.0.18] — 2026-12-12
+
+- TV navigation keeps the focused card’s horizontal position between shelves and ignores focus restores from older screen updates.
+- Android TV playback controls regain remote focus after skip prompts without changing paused playback; shelves load more provider catalogs and restore visible cards when you return.
+- Android TV Home and Continue Watching keep artwork and focus available during scrolling, and Favorites update more reliably during rapid browsing and memory pressure.
+- Android Home and Search keep provider results visible while details refresh, avoid unnecessary refreshes when Stremio settings are unchanged, and show clear loading and catalog-limit states.
+- Continue Watching restores missing artwork from verified episode or title images without mixing profiles.
+- Fullscreen trailers use YouTube controls, and Back returns to the title on TV and phones.
+- Android saves preferred source server and video quality per profile, reuses eligible links from a bounded in-memory cache, removes duplicate source results, and prepares the next episode when playback is stable.
+- Playback waits for provider links to finish loading, or starts with discovered sources when you select Skip Loading and cancels remaining link discovery.
+- Episodes count as watched at the 90% threshold or with valid end-credit data; near-complete history is reconciled when provider details confirm episode order, and Continue Watching advances to an available following episode.
+- Encrypted library recovery survives process restarts, and oversized or deeply nested provider responses are bounded for stability.
+
 ## [1.0.0.17](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.17) — 2026-12-07
 
 - TV Home quick search now refreshes provider status and title results as the search completes or is retried.

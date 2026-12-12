@@ -19,6 +19,9 @@ object ProfileManager {
 
     private const val PREF_PROFILES = "cs_desktop_profiles_v1"
     private const val PREF_ACTIVE_ID = "cs_desktop_active_profile_id_v1"
+    internal fun persistedActiveProfileId(): Int =
+        DesktopDataStore.getKey<Int>(PREF_ACTIVE_ID) ?: activeProfileId
+
     private const val PREF_SHOW_PICKER_STARTUP = "cs_desktop_show_profile_picker_on_startup"
 
     private val defaultProfile = Profile(
@@ -57,7 +60,7 @@ object ProfileManager {
         _welcomeToast.value = null
     }
 
-    fun init() {
+    fun init(readOnly: Boolean = false) {
         try {
             val savedProfilesJson = DesktopDataStore.getKey<String>(PREF_PROFILES)
             val loadedProfiles: List<Profile>? = if (!savedProfilesJson.isNullOrBlank()) {
@@ -93,7 +96,7 @@ object ProfileManager {
             _isPickerOnStartup.value = !resolvedAutoSignIn
 
             try {
-                saveProfilesInternal()
+                if (!readOnly) saveProfilesInternal()
             } catch (failure: Exception) {
                 // A migration write failure must not replace the loaded profile list with Main.
                 AppLogger.e("Profile migration could not be saved; retaining the loaded profiles", failure)
@@ -147,7 +150,7 @@ object ProfileManager {
         do {
             nextId = java.security.SecureRandom().nextInt(Int.MAX_VALUE - 1) + 1
         } while (_profiles.value.any { it.id == nextId } || DesktopDataStore.isProfileDeleted(nextId) ||
-            DesktopDataStore.rawKeyCache.keys.any { it.startsWith("$nextId/") || it.endsWith("_profile_$nextId") }
+            DesktopDataStore.getAllKeysWithPrefix("").any { it.startsWith("$nextId/") || it.endsWith("_profile_$nextId") }
         )
         val newProfile = Profile(
             id = nextId,

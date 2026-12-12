@@ -19,7 +19,12 @@ object PluginArchiveFilter {
     private fun isInsideTransientWorkDirectory(file: File): Boolean {
         var directory = file.canonicalFile.parentFile
         while (directory != null) {
-            if (File(directory, TRANSIENT_WORK_MARKER).isFile) {
+            if (directory.name.startsWith(".orbit-conversion-") ||
+                directory.name.startsWith(".orbit-preparing-") ||
+                directory.name.startsWith(".orbit-retired-") ||
+                directory.name.startsWith(".plugin-rollback-") ||
+                File(directory, TRANSIENT_WORK_MARKER).isFile
+            ) {
                 return true
             }
             directory = directory.parentFile

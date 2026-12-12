@@ -86,6 +86,8 @@ class PluginWorkerSession private constructor(
         drainStderr(process.errorStream)
     }, PluginWorkerProcess.blockingIoExecutor)
 
+    fun resourceSnapshot(): PluginWorkerResourceSnapshot? = if (isAlive) PluginWorkerResourceObserver.sample(process) else null
+
     val processId: Long get() = process.pid()
 
     val isAlive: Boolean get() = !closed.get() && process.isAlive
@@ -151,10 +153,19 @@ class PluginWorkerSession private constructor(
         }
     }
 
-    override fun close() {
+    override fun close() = dispose(false)
+
+    /** Only use after the worker acknowledges its shutdown RPC. */
+    fun closeGracefully() = dispose(true)
+
+    private fun dispose(graceful: Boolean) {
         if (!closed.compareAndSet(false, true)) return
         residentSessions.remove(this)
-        process.let(PluginWorkerProcess::destroyTree)
+        if (graceful) {
+            runCatching { output.close() }
+            runCatching { process.waitFor(15, TimeUnit.SECONDS) }
+        }
+        if (process.isAlive || !graceful) PluginWorkerProcess.destroyTree(process)
         runCatching { output.close() }
         runCatching { input.close() }
         runCatching { process.errorStream.close() }

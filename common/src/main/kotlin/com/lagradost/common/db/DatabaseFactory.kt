@@ -12,8 +12,22 @@ object DatabaseFactory {
     }
 
     /** Version 5 replaces collision-prone watch-history hashes with stable SHA-256 keys. */
+    @Synchronized
     internal fun open(dbFile: File): DesktopDatabase {
-        dbFile.parentFile?.mkdirs()
+        val canonical = dbFile.canonicalFile
+        canonical.parentFile?.mkdirs()
+        val lockPath = File(canonical.parentFile, canonical.name + ".schema.lock").toPath()
+        return java.nio.channels.FileChannel.open(
+            lockPath,
+            java.nio.file.StandardOpenOption.CREATE,
+            java.nio.file.StandardOpenOption.WRITE,
+            java.nio.file.LinkOption.NOFOLLOW_LINKS,
+        ).use { channel ->
+            channel.lock().use { openLocked(canonical) }
+        }
+    }
+
+    private fun openLocked(dbFile: File): DesktopDatabase {
         val driver = JdbcSqliteDriver("jdbc:sqlite:${dbFile.absolutePath}")
         try {
             var version = 0

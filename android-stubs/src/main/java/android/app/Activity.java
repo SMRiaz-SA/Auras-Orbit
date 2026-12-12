@@ -5,6 +5,8 @@ import android.content.Intent;
 
 @android.annotation.Stub
 public class Activity extends Context {
+    public Activity() { super(); }
+    protected Activity(java.io.File directory) { super(directory); }
     @Override
     public void startActivity(Intent intent) {
         super.startActivity(intent);

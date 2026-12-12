@@ -360,12 +360,20 @@ public final class ProviderBatch<T> implements AutoCloseable {
     }
 
     @Override public void close() {
+        closeAndSnapshot();
+    }
+
+    /** Freeze admission and capture the latest accepted snapshot before interrupting workers. */
+    public List<ProviderOutcome<T>> closeAndSnapshot() {
+        List<ProviderOutcome<T>> frozen;
         synchronized (this) {
-            if (closed) return;
+            frozen = snapshot();
+            if (closed) return frozen;
             closed = true;
         }
         cancelAllAfterClose();
         if (closeCallback != null) closeCallback.onClosed(this);
+        return frozen;
     }
 
     private void cancelAllAfterClose() {

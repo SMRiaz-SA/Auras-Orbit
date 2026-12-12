@@ -143,7 +143,7 @@ object DexToJvmTranslator {
     private fun translateSingleDex(dexFile: File, outputJar: File) {
         try {
             val dexFileNode = DexFileNode()
-            DexFileReader(Files.readAllBytes(dexFile.toPath())).accept(dexFileNode)
+            DexFileReader(Files.readAllBytes(dexFile.toPath())).accept(dexFileNode, DexFileReader.SKIP_DEBUG)
             val usedMethodNames = dexFileNode.clzs.orEmpty().associate { dexClass ->
                 val internalName = dexClass.className.removePrefix("L").removeSuffix(";")
                 internalName to dexClass.methods.orEmpty().mapTo(mutableSetOf()) { it.method.name }

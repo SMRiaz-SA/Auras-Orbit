@@ -37,6 +37,21 @@ public final class BoundedTaskExecutor implements AutoCloseable {
         }
     }
 
+    /** Adjust worker count without discarding queued jobs or changing the hard queue bound. */
+    public synchronized void setConcurrency(int concurrency) {
+        if (concurrency < 1 || concurrency > 16) throw new IllegalArgumentException("Invalid worker count");
+        if (concurrency < pool.getCorePoolSize()) {
+            pool.setCorePoolSize(concurrency);
+            pool.setMaximumPoolSize(concurrency);
+        } else {
+            pool.setMaximumPoolSize(concurrency);
+            pool.setCorePoolSize(concurrency);
+        }
+    }
+
+    /** Free a pending slot when the owning UI binding has been recycled. */
+    public boolean removeQueued(Runnable task) { return pool.remove(task); }
+
     public int queuedCount() { return pool.getQueue().size(); }
 
     @Override public void close() { pool.shutdownNow(); }

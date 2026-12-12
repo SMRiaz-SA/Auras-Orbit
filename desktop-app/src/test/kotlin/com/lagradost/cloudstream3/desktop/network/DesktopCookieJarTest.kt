@@ -26,6 +26,40 @@ class DesktopCookieJarTest {
     }
 
     @Test
+    fun testNetworkReconfigurationResetsDnsAndReusesCookieJar() {
+        val pref = NetworkConfig.PREF_DOH_PROVIDER
+        val old = com.lagradost.common.storage.DesktopDataStore.getKey<Int>(pref)
+        try {
+            com.lagradost.common.storage.DesktopDataStore.setKey(pref, DohProvider.NONE.ordinal)
+            NetworkConfig.updateGlobalNetworkClients()
+            val first = com.lagradost.cloudstream3.app.baseClient.cookieJar
+            val firstDns = com.lagradost.cloudstream3.app.baseClient.dns as Ipv4PreferredDns
+            assertTrue(firstDns.upstream === okhttp3.Dns.SYSTEM)
+            for (provider in listOf(DohProvider.GOOGLE, DohProvider.NONE, DohProvider.CLOUDFLARE, DohProvider.NONE)) {
+                com.lagradost.common.storage.DesktopDataStore.setKey(pref, provider.ordinal)
+                NetworkConfig.updateGlobalNetworkClients()
+                val client = com.lagradost.cloudstream3.app.baseClient
+                assertTrue(client.cookieJar === first)
+                assertTrue(com.lagradost.cloudstream3.network.CloudflareKiller.globalCookieJar === first)
+                assertEquals(1, client.interceptors.count { it is com.lagradost.cloudstream3.network.CloudflareKiller })
+                val dns = client.dns as Ipv4PreferredDns
+                if (provider == DohProvider.NONE) {
+                    assertTrue(dns.upstream === okhttp3.Dns.SYSTEM)
+                } else {
+                    assertTrue(dns.upstream is okhttp3.dnsoverhttps.DnsOverHttps)
+                }
+            }
+        } finally {
+            if (old == null) {
+                com.lagradost.common.storage.DesktopDataStore.removeKey(pref)
+            } else {
+                com.lagradost.common.storage.DesktopDataStore.setKey(pref, old)
+            }
+            NetworkConfig.updateGlobalNetworkClients()
+        }
+    }
+
+    @Test
     fun testSubdomainInheritance() {
         val url = "https://example.com".toHttpUrl()
         val cookie = Cookie.Builder()

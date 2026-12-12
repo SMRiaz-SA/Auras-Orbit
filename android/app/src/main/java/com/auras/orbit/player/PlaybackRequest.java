@@ -278,11 +278,20 @@ public final class PlaybackRequest {
     private static ArrayList<Source> providerSources(ProviderLinkResult result,
             String providerName, List<Subtitle> providerSubtitles) {
         ArrayList<Source> sources = new ArrayList<>();
+        HashSet<List<Object>> admitted = new HashSet<>();
         for (Integer callbackIndex : result.orderedLinkIndexesByQuality()) {
             ProviderLinkCandidate candidate = result.links.get(callbackIndex);
             Source source = providerSource(candidate, callbackIndex,
                     providerSubtitles, providerName);
-            if (source != null) sources.add(source);
+            if (source == null) continue;
+            ArrayList<Object> audio = new ArrayList<>();
+            for (AudioTrack track : source.audioTracks) {
+                audio.add(java.util.Arrays.asList(track.uri, track.headers));
+            }
+            List<Object> identity = java.util.Arrays.asList(source.uri, source.mimeType,
+                    source.headers, audio, candidate.extractorData, candidate.unavailableReason);
+            // Interceptor/verifier callbacks may have different per-link execution semantics.
+            if (source.cs3PlaybackHooks != null || admitted.add(identity)) sources.add(source);
         }
         int unsupportedSubtitleCount = countRejectedProviderSubtitles(result.subtitles,
                 result.rejectedSubtitleCount);
@@ -397,12 +406,15 @@ public final class PlaybackRequest {
             List<ProviderSubtitleCandidate> candidates) {
         if (candidates == null || candidates.isEmpty()) return Collections.emptyList();
         ArrayList<Subtitle> subtitles = new ArrayList<>();
+        HashSet<List<Object>> admitted = new HashSet<>();
         int candidateIndex = 0;
         for (ProviderSubtitleCandidate candidate : candidates) {
             candidateIndex++;
             ProviderSubtitleAssessment assessment = assessProviderSubtitle(candidate);
             if (!assessment.accepted || subtitles.size() >= MAX_SUBTITLES) continue;
             String language = safeSubtitleLanguage(candidate.language);
+            if (!admitted.add(java.util.Arrays.asList(assessment.uri.toASCIIString(),
+                    assessment.mimeType, assessment.headers, language.toLowerCase(Locale.ROOT)))) continue;
             String label = language.isEmpty() ? "Subtitle " + candidateIndex : language;
             try {
                 Subtitle subtitle = new Subtitle("provider-subtitle-" + candidateIndex, label,

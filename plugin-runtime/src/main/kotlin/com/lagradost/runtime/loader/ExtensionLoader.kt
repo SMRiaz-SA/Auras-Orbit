@@ -14,8 +14,7 @@ import java.util.zip.ZipFile
 
 object ExtensionLoader {
 
-    private const val TRANSFORM_POLICY_ID = "transform-policy-v4"
-    private val DEX_ENTRY_PATTERN = Regex("^classes(?:([2-9][0-9]*))?\\.dex$")
+    private const val TRANSFORM_POLICY_ID = "transform-policy-v5"
 
     private val mapper = ObjectMapper().registerModule(kotlinModule())
         .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
@@ -117,6 +116,28 @@ object ExtensionLoader {
         File(precompiledJvmJar.path + ".identity").writeText(transformedCacheIdentity(sourcePluginJar, precompiledJvmJar))
     }
 
+    /**
+     * Prepare a DEX-only candidate while its source and output are still staged.
+     * Returns false for native JVM archives or archives without DEX. Failure
+     * throws before the caller replaces the currently installed source.
+     */
+    fun prepareDexJvmJarIfNeeded(sourcePluginJar: File, stagedJvmJar: File): Boolean {
+        com.lagradost.runtime.security.PluginArchiveLimits.verify(sourcePluginJar)
+        val pluginClass = ZipFile(sourcePluginJar).use { zip ->
+            if (zip.entries().asSequence().any { it.name.endsWith(".class") }) return false
+            if (zip.entries().asSequence().none { DexToJvmTranslator.isDexEntry(it.name) }) return false
+            zip.getEntry("manifest.json")?.let { entry ->
+                zip.getInputStream(entry).use { mapper.readValue(it, Map::class.java)["pluginClassName"] as? String }
+            }
+        }
+        DexConversionWorker.convert(sourcePluginJar, stagedJvmJar)
+        require(pluginClass == null || checkJarHasClass(stagedJvmJar, pluginClass)) {
+            "Converted plugin entry point is missing"
+        }
+        File(stagedJvmJar.path + ".identity").writeText(transformedCacheIdentity(sourcePluginJar, stagedJvmJar))
+        return true
+    }
+
     private fun transformedCacheIdentity(sourcePluginJar: File, transformedJar: File): String =
         "$TRANSFORM_POLICY_ID:${sha256(sourcePluginJar)}:${sha256(transformedJar)}"
 
@@ -181,7 +202,7 @@ object ExtensionLoader {
             // Check if archive already contains compiled JVM .class bytecode
             val hasJvmClasses = zip.entries().asSequence().any { it.name.endsWith(".class") }
 
-            val hasDexFiles = zip.entries().asSequence().any { DEX_ENTRY_PATTERN.matches(it.name) }
+            val hasDexFiles = zip.entries().asSequence().any { DexToJvmTranslator.isDexEntry(it.name) }
             if (hasJvmClasses) {
                 val secureJar = if (jarFile.name.endsWith("-secure.jar")) {
                     jarFile
@@ -210,8 +231,7 @@ object ExtensionLoader {
                 if (!isCacheValid) {
                     AppLogger.i("[PluginLoader] Transpiling Dalvik DEX -> JVM JAR for ${jarFile.name}...")
                     try {
-                        DexToJvmTranslator.translateArchive(jarFile, convertedJar)
-                        PluginBytecodeTransformer.transform(convertedJar)
+                        DexConversionWorker.convert(jarFile, convertedJar)
                         markCache(convertedJar)
                     } catch (failure: Throwable) {
                         convertedJar.delete()
@@ -240,6 +260,19 @@ object ExtensionLoader {
 
         AppLogger.i("Validating plugin archive ${jarToLoad.name}...")
         com.lagradost.runtime.security.PluginSecurityVerifier.verifyJar(jarToLoad, finalInternalName)
+
+        // Host-side advisory scan before the plugin is registered or executed.
+        // The worker repeats neither this scan nor its log. Optional dependencies
+        // are not a reason to reject a package that otherwise passes validation.
+        if (isolatedPluginFactory != null) {
+            try {
+                val report = PluginCompatibilityPreflight.inspect(jarToLoad)
+                AppLogger.i("PluginCompatibility", report.diagnostic())
+            } catch (failure: Exception) {
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
+                AppLogger.w("PluginCompatibility", "Advisory scan unavailable: " + PluginFailureDiagnostics.classify(failure).name)
+            }
+        }
 
         val nativeIntercept = nativePluginInterceptor?.invoke(pluginClassName)
         val isolatedIntercept = if (nativeIntercept == null) isolatedPluginFactory?.invoke(jarFile, pluginClassName) else null
@@ -505,10 +538,23 @@ object ExtensionLoader {
         return pluginInstance
     }
 
+    /** Explicit host-owned worker context, without changing the ordinary loader path. */
+    @Synchronized
+    fun loadAndInitWithContext(jarFile: File, context: android.content.Context): BasePlugin {
+        val pluginInstance = loadJar(jarFile, null)
+        initializePluginWithContext(pluginInstance, context)
+        onPluginLoaded?.invoke(jarFile)
+        return pluginInstance
+    }
+
     fun initializePlugin(pluginInstance: BasePlugin) {
+        initializePluginWithContext(pluginInstance, null)
+    }
+
+    private fun initializePluginWithContext(pluginInstance: BasePlugin, context: android.content.Context?) {
         if (pluginInstance is IsolatedPluginHandle) return
         if (pluginInstance is Plugin) {
-            pluginInstance.load(DesktopContextProvider.context)
+            pluginInstance.load(context ?: DesktopContextProvider.context)
         } else {
             pluginInstance.load()
         }
@@ -719,9 +765,7 @@ object ExtensionLoader {
 
                         if (xmlString.isNullOrEmpty()) continue
 
-                        val factory = javax.xml.parsers.DocumentBuilderFactory.newInstance()
-                        val builder = factory.newDocumentBuilder()
-                        val document = builder.parse(org.xml.sax.InputSource(java.io.StringReader(xmlString)))
+                        val document = com.lagradost.runtime.security.PluginPreferenceXml.parse(xmlString)
 
                         val nodeList = document.getElementsByTagName("*")
                         for (i in 0 until nodeList.length) {

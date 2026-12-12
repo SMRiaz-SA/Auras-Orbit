@@ -44,6 +44,9 @@ class PluginRepositoryImpl : PluginRepository {
         DesktopRepositoryManager.downloadPlugin(repoName, plugin)
     }
 
+    override suspend fun installCandidate(repoName: String, plugin: SitePlugin, currentJar: File?): File? =
+        DesktopRepositoryManager.installCandidate(repoName, plugin, currentJar)
+
     override fun getPluginIcon(providerName: String?): String? {
         return DesktopRepositoryManager.getPluginIcon(providerName)
     }

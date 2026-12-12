@@ -31,6 +31,7 @@ import com.lagradost.cloudstream3.ui.result.LinkLoadingResult
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.auras.orbit.downloads.DownloadProviderHookToken
+import com.auras.orbit.performance.OrbitStartupDiagnostics
 import com.auras.orbit.player.SubtitleFormat
 import java.net.URI
 import java.net.URISyntaxException
@@ -122,12 +123,88 @@ internal class Cs3MediaProviderAdapter(
         if (request.cursor.isNotBlank() && request.cursor != request.page.toString()) {
             unsupported("CS3 Home pagination cursor")
         }
+        val pages = homePageDescriptors()
+        val results = ArrayList<HomeSection>()
+        appendHomeSections(request, pages, pages.indices, results)
+        checkCurrent()
+        return Collections.unmodifiableList(results)
+    }
+
+    override fun loadHomePage(request: HomeRequest): HomePage {
+        checkCurrent()
+        if (!descriptor.homeFeed) unsupported("Home feed")
+        if (request.isSectionRequest()) {
+            if (request.isProviderContinuationRequest()) {
+                throw IllegalArgumentException("CS3 Home section requests cannot use a provider cursor")
+            }
+            return HomePage(loadHome(request), "")
+        }
+        if (request.page != 1 || request.cursor.isNotBlank()) {
+            unsupported("CS3 Home provider catalog request")
+        }
+
+        val pages = homePageDescriptors()
+        val cursor = if (request.isProviderContinuationRequest()) {
+            parseCs3HomeCatalogCursor(request.providerCursor, pages.size)
+        } else {
+            null
+        }
+        var pageIndex = cursor?.pageIndex ?: 0
+        val cumulativeSectionCount = cursor?.sectionCount ?: 0
+        val results = ArrayList<HomeSection>()
+        while (pageIndex < pages.size) {
+            checkCurrent()
+            val previousSectionCount = results.size
+            try {
+                appendHomeSections(request, pages, listOf(pageIndex), results,
+                    isolatePageRequestFailures = true,
+                    cumulativeSectionCount = cumulativeSectionCount)
+            } catch (error: HomePageRequestFailure) {
+                checkCurrent()
+                // The retry cursor pins this descriptor; later catalogs stay in order.
+                return HomePage(results,
+                    encodeCs3HomeCatalogCursor(pageIndex, retry = true,
+                        sectionCount = cumulativeSectionCount + results.size),
+                    "Some Home catalogs could not be loaded.", false, true)
+            } catch (error: HomeSectionLimitReached) {
+                checkCurrent()
+                return HomePage(results, "",
+                    "Home catalog reached the maximum section limit. Remaining catalogs were not loaded.",
+                    false, false)
+            }
+            checkCurrent()
+            val pageHasContent = results.subList(previousSectionCount, results.size)
+                .any { section -> section.items.isNotEmpty() }
+            pageIndex++
+            if (pageHasContent) break
+        }
+
+        checkCurrent()
+        // A batch stops at its first usable content; the UI owns later descriptors.
+        val hasMore = pageIndex < pages.size
+        val nextCursor = if (hasMore) encodeCs3HomeCatalogCursor(pageIndex,
+            sectionCount = cumulativeSectionCount + results.size) else ""
+        return HomePage(results, nextCursor, "", hasMore, false)
+    }
+
+    private fun homePageDescriptors(): List<MainPageData> {
         @Suppress("UNCHECKED_CAST")
         val pages = api.mainPage as? List<MainPageData>
             ?: throw UnsupportedOperationException("CS3 provider returned an unsupported MainPageData collection")
         if (pages.size > MAX_HOME_PAGES) {
             throw IllegalStateException("CS3 Home page descriptions exceed emergency ceiling; no partial catalogue returned")
         }
+        return pages
+    }
+
+    private fun appendHomeSections(
+        request: HomeRequest,
+        pages: List<MainPageData>,
+        pageIndices: Iterable<Int>,
+        results: ArrayList<HomeSection>,
+        isolatePageRequestFailures: Boolean = false,
+        cumulativeSectionCount: Int = 0,
+    ) {
         val selectedPageAndShelf = if (request.isSectionRequest()) {
             parseCs3HomeSectionId(providerId, request.sectionId)
                 ?: unsupported("CS3 Home section identity")
@@ -135,22 +212,42 @@ internal class Cs3MediaProviderAdapter(
         if (selectedPageAndShelf != null && selectedPageAndShelf.first !in pages.indices) {
             throw IllegalArgumentException("CS3 Home section is no longer available")
         }
-        val results = ArrayList<HomeSection>()
-        val pageIndices = selectedPageAndShelf?.let { listOf(it.first) } ?: pages.indices
-        for (index in pageIndices) {
+        val pagesToLoad = selectedPageAndShelf?.let { listOf(it.first) } ?: pageIndices
+        for (index in pagesToLoad) {
             val page = pages[index]
             checkCurrent()
             if (page.name.isBlank()) continue
-            val response: HomePageResponse? = awaitSuspend {
-                api.getMainPage(
-                    request.page,
-                    MainPageRequest(page.name, page.data, page.horizontalImages),
-                )
+            val pageRequestTrace = OrbitStartupDiagnostics.beginSection(
+                OrbitStartupDiagnostics.SectionStage.HOME_ADAPTER_PAGE_REQUEST,
+            )
+            val response: HomePageResponse? = try {
+                awaitSuspend {
+                    api.getMainPage(
+                        request.page,
+                        MainPageRequest(page.name, page.data, page.horizontalImages),
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (isolatePageRequestFailures) throw HomePageRequestFailure(error)
+                throw error
+            } finally {
+                pageRequestTrace.close()
             }
             if (response == null) continue
             checkCurrent()
             if (response.items.size > MAX_HOME_SHELVES) {
+                if (isolatePageRequestFailures && selectedPageAndShelf == null) {
+                    throw HomeSectionLimitReached()
+                }
                 throw IllegalStateException("CS3 Home shelves exceed emergency ceiling; no partial catalogue returned")
+            }
+            if (selectedPageAndShelf == null
+                && response.items.size > MAX_HOME_SHELVES - cumulativeSectionCount - results.size) {
+                if (isolatePageRequestFailures) throw HomeSectionLimitReached()
+                throw IllegalStateException(
+                    "CS3 Home shelves exceed emergency ceiling; no partial catalogue returned")
             }
             if (selectedPageAndShelf != null) {
                 val shelfIndex = selectedPageAndShelf.second
@@ -189,8 +286,6 @@ internal class Cs3MediaProviderAdapter(
                 )
             }
         }
-        checkCurrent()
-        return Collections.unmodifiableList(results)
     }
 
     override fun search(request: SearchRequest): List<MediaItem> {
@@ -427,6 +522,7 @@ internal class Cs3MediaProviderAdapter(
         val retainedLinkMetadata = ProviderLinkMetadataBudget(
             MAX_PROVIDER_LINK_RETAINED_METADATA_CHARS)
         val linkMetadataBudgetExceeded = AtomicBoolean(false)
+        val admittedRawLinks = HashSet<List<Any?>>()
         val rejectedSubtitleCallbacks = AtomicInteger()
         val progressChanges = AtomicInteger()
         val lastProgressPublicationMs = AtomicLong(0L)
@@ -491,7 +587,11 @@ internal class Cs3MediaProviderAdapter(
                                 ProviderSubtitleCandidate(
                                     "$providerId:subtitle:${subtitles.size}", subtitle.lang,
                                     subtitleUrl, subtitle.headers, subtitle.mimeType,
-                                ).also { subtitles.add(it) }
+                                ).let { candidate ->
+                                    if (subtitles.any { it.uri == candidate.uri && it.language == candidate.language
+                                            && it.headers == candidate.headers && it.mimeType == candidate.mimeType }) null
+                                    else candidate.also { subtitles.add(it) }
+                                }
                             } catch (_: RuntimeException) {
                                 // Bad optional subtitles must not poison a valid video link.
                                 shouldPublishRejectedCount = countRejectedSubtitleCallback()
@@ -511,13 +611,25 @@ internal class Cs3MediaProviderAdapter(
                 },
                 linkCallback@{ link: ExtractorLink ->
                     checkCurrent()
-                    if (!reserveProviderLinkMetadata(link, retainedLinkMetadata)) {
+                    // Retain hook-bearing and DRM callbacks separately. Deduplicate only exact
+                    // bounded ordinary requests, including quality and request metadata.
+                    val rawAdmitted = synchronized(rawLinks) {
+                        if (link !is DrmExtractorLink && !videoInterceptorMethod
+                            && !(extractorVerifierJobMethod && link.extractorData != null)
+                            && link.headers.size <= 64 && link.audioTracks.size <= 128) {
+                            val key = listOf(link.url,link.referer,link.type,link.quality,link.name,
+                                link.source,link.extractorData,HashMap(link.headers),
+                                link.audioTracks.map { listOf(it.url,HashMap(it.headers.orEmpty())) })
+                            if (admittedRawLinks.contains(key)) return@linkCallback
+                            if (!reserveProviderLinkMetadata(link, retainedLinkMetadata)) false
+                            else { admittedRawLinks.add(key); rawLinks.add(link); true }
+                        } else if (!reserveProviderLinkMetadata(link, retainedLinkMetadata)) false
+                        else { rawLinks.add(link); true }
+                    }
+                    if (!rawAdmitted) {
                         linkMetadataBudgetExceeded.set(true)
                         publishProgress()
                         return@linkCallback
-                    }
-                    synchronized(rawLinks) {
-                        rawLinks.add(link)
                     }
                     val index = linkIds.getAndIncrement()
                     val audioTracks = link.audioTracks
@@ -1074,6 +1186,46 @@ internal class Cs3MediaProviderAdapter(
         )
     }
 }
+
+internal data class Cs3HomeCatalogCursor(
+    val pageIndex: Int,
+    val retry: Boolean,
+    val sectionCount: Int,
+)
+
+internal fun encodeCs3HomeCatalogCursor(
+    pageIndex: Int,
+    retry: Boolean = false,
+    sectionCount: Int = 0,
+): String {
+    require(pageIndex >= 0) { "CS3 Home catalog page index must not be negative" }
+    require(sectionCount in 0..ProviderResultBudget.MAX_HOME_SECTIONS) {
+        "CS3 Home catalog section count exceeds the safety limit"
+    }
+    val mode = if (retry) "retry" else "next"
+    return "cs3-home-v1:$mode:$pageIndex:$sectionCount"
+}
+
+internal fun parseCs3HomeCatalogCursor(cursor: String, pageCount: Int): Cs3HomeCatalogCursor {
+    require(pageCount >= 0) { "CS3 Home catalog page count must not be negative" }
+    val match = Regex("cs3-home-v1:(next|retry):(0|[1-9][0-9]*):(0|[1-9][0-9]*)")
+        .matchEntire(cursor)
+        ?: throw IllegalArgumentException("Invalid CS3 Home catalog cursor")
+    val pageIndex = match.groupValues[2].toIntOrNull()
+        ?: throw IllegalArgumentException("Invalid CS3 Home catalog cursor")
+    val sectionCount = match.groupValues[3].toIntOrNull()
+        ?: throw IllegalArgumentException("Invalid CS3 Home catalog cursor")
+    if (pageIndex !in 0 until pageCount) {
+        throw IllegalArgumentException("CS3 Home catalog cursor is outside the available pages")
+    }
+    if (sectionCount !in 0..ProviderResultBudget.MAX_HOME_SECTIONS) {
+        throw IllegalArgumentException("CS3 Home catalog cursor exceeds the section limit")
+    }
+    return Cs3HomeCatalogCursor(pageIndex, match.groupValues[1] == "retry", sectionCount)
+}
+
+private class HomePageRequestFailure(cause: Exception) : Exception(cause)
+private class HomeSectionLimitReached : Exception()
 
 internal fun parseCs3HomeSectionId(providerId: String, sectionId: String): Pair<Int, Int>? {
     if (providerId.isBlank() || sectionId.isBlank()) return null

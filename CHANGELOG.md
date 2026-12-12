@@ -4,6 +4,24 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
+## [1.0.0.18] — 2026-12-12
+
+- Android TV keeps the focused card’s horizontal position while moving between shelves and ignores focus restores from older screen updates.
+- Android TV remote navigation keeps selection available: playback controls regain focus after skip prompts, provider shelves load more catalogs, and returning to a shelf restores visible cards.
+- Android TV Home, Continue Watching, and Favorites browse more reliably, with artwork and focus preserved through scrolling and memory pressure.
+- Android Home and Search keep available provider results visible while details or catalog refreshes finish, and report when a catalog reaches its display limit.
+- Android restores missing Continue Watching artwork from verified episode or title images without crossing profile boundaries.
+- Android trailers open fullscreen with YouTube controls; TV remote Back and phone Back return to the title.
+- Android saves preferred source server and video quality per profile, reuses eligible links from a bounded in-memory cache, removes duplicate source results, and prepares the next episode when playback is stable.
+- Android playback waits for provider links to finish loading, or starts with discovered sources when you select Skip Loading and cancels remaining link discovery.
+- Android marks episodes watched at the 90% threshold or with valid end-credit data, reconciles nearly complete history when provider details confirm episode order, and advances Continue Watching to an available following episode.
+- Android library recovery survives process restarts, and provider responses are bounded for stability.
+- Windows plugin browsing handles navigation overrides, redirects, stop and reload, and inline-page history more consistently; plugin views receive native title and navigation progress.
+- Windows plugin browser settings and data isolation are more reliable, with scoped cookies and cache, safer file and popup handling, and controlled request interception.
+- Windows improves extension compatibility and recovery through Android WebView callbacks and Java interface handling, safer imports, and preserving working extensions when an update fails.
+- Desktop profile, repository, and cookie changes stay consistent across the app and plugin workers; deleting a profile also removes its preferences.
+- Desktop and Windows harden browser and plugin data handling against stale cookies, unsafe XML, malformed archive paths, and interrupted updates.
+
 ## [1.0.0.17](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.17) — 2026-12-07
 
 - Android TV Home quick search now refreshes provider status and title results as the search completes or is retried.

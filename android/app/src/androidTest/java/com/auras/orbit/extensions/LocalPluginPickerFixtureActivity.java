@@ -10,8 +10,9 @@ import android.provider.OpenableColumns;
 /** Test-only stand-in for TV images that ship a DocumentsStub without a selectable picker UI. */
 public final class LocalPluginPickerFixtureActivity extends Activity {
     static final String MIME_TYPE = "application/octet-stream";
-    static final Uri DOCUMENT_URI = Uri.parse(
-            "content://com.auras.orbit.test.localpluginpicker/fixture.cs3");
+    static Uri documentUri(android.content.Context context) {
+        return Uri.parse("content://" + context.getPackageName() + ".localpluginpicker/fixture.cs3");
+    }
 
     private static volatile boolean returnDocument;
     private static volatile String observedAction;
@@ -45,11 +46,12 @@ public final class LocalPluginPickerFixtureActivity extends Activity {
                 && request.hasCategory(Intent.CATEGORY_OPENABLE);
 
         if (returnDocument) {
+            Uri documentUri = documentUri(this);
             Intent result = new Intent()
-                    .setDataAndType(DOCUMENT_URI, MIME_TYPE)
+                    .setDataAndType(documentUri, MIME_TYPE)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             result.setClipData(ClipData.newRawUri(
-                    "Orbit fixture document", DOCUMENT_URI));
+                    "Orbit fixture document", documentUri));
             setResult(RESULT_OK, result);
         } else {
             setResult(RESULT_CANCELED);

@@ -13,7 +13,12 @@ object PluginArchiveLimits {
             val buffer = ByteArray(8192)
             zip.entries().asSequence().forEach { entry ->
                 require(++count <= 20_000 && names.add(entry.name)) { "Too many or duplicate archive entries" }
-                require(!entry.name.startsWith("/") && entry.name.split('/', '\\').none { it == ".." }) { "Invalid archive path" }
+                require(
+                    !entry.name.startsWith("/") &&
+                        !entry.name.startsWith("\\") &&
+                        !Regex("^[A-Za-z]:").containsMatchIn(entry.name) &&
+                        entry.name.split('/', '\\').none { it == ".." },
+                ) { "Invalid archive path" }
                 var entryBytes = 0L
                 zip.getInputStream(entry).use { input ->
                     while (true) {

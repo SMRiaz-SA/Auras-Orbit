@@ -25,6 +25,10 @@ public final class LocalProfileStore {
     private static final String ARCHIVE_IMPORT_JOURNAL_KEY = "archive_import_recovery_journal_v1";
 
     private final SharedPreferences preferences;
+    // Only accessed under ARCHIVE_IMPORT_LOCK. Check the exact persisted source
+    // on every read, so another store instance or archive rollback cannot stale it.
+    private String cachedProfilesJson;
+    private List<Profile> cachedProfiles = Collections.emptyList();
 
     private static volatile boolean archiveRecoveryBlocked;
 
@@ -56,6 +60,7 @@ public final class LocalProfileStore {
             requireArchiveRecoveryAvailable();
             String encoded = preferences.getString(PROFILES_KEY, "[]");
             if (encoded == null) return Collections.emptyList();
+            if (encoded.equals(cachedProfilesJson)) return cachedProfiles;
 
             ArrayList<Profile> profiles = new ArrayList<>();
             try {
@@ -70,7 +75,9 @@ public final class LocalProfileStore {
             } catch (JSONException ignored) {
                 // Keep this prototype store self-contained; malformed shell state starts empty.
             }
-            return Collections.unmodifiableList(profiles);
+            cachedProfilesJson = encoded;
+            cachedProfiles = Collections.unmodifiableList(profiles);
+            return cachedProfiles;
         }
     }
 

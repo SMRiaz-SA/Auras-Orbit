@@ -39,12 +39,26 @@ fun initProviders() {
 /**
  * Load installed plugins and cloned sites.
  */
-fun initPlugins() {
+suspend fun initPlugins() {
     ExtensionLoader.isolatedPluginFactory = { _, _ -> IsolatedDesktopPluginHandle() }
     ExtensionLoader.onPluginLoaded = { pluginFile -> PluginProviderWorkerRegistry.movePluginProvidersToWorkers(pluginFile) }
     ExtensionLoader.onPluginUnloaded = PluginProviderWorkerRegistry::closeForPlugin
-    loadInstalledPlugins()
-    loadClonedSites()
+    val root = PlatformPaths.extensionsDir
+    try {
+        com.lagradost.cloudstream3.desktop.repo.PluginMutationLock.own(root) {
+            val recovered = com.lagradost.cloudstream3.desktop.repo.PluginRecoveryJournal.recoverStartup(root)
+            if (recovered) AppLogger.i("Recovered interrupted plugin activation")
+            loadInstalledPlugins()
+        }
+        loadClonedSites()
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        AppLogger.e("Plugin startup deferred: unresolved activation recovery", failure)
+        com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showError(
+            "Plugin recovery requires attention; existing files have been preserved.",
+        )
+    }
 }
 
 /**

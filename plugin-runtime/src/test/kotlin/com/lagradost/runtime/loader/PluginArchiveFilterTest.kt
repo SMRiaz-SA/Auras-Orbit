@@ -29,6 +29,11 @@ class PluginArchiveFilterTest {
             assertFalse(PluginArchiveFilter.isLoadablePluginArchive(otherFile))
             assertTrue(PluginArchiveFilter.isLoadablePluginArchive(repositoryPlugin))
             assertFalse(PluginArchiveFilter.isLoadablePluginArchive(translatingJar))
+            for (name in listOf(".orbit-preparing-incomplete", ".plugin-rollback-owned", ".orbit-retired-terminal")) {
+                val recovery = directory.resolve(name).apply { mkdir() }
+                val artifact = recovery.resolve("fixture.jar").apply { writeText("recovery data") }
+                assertFalse(PluginArchiveFilter.isLoadablePluginArchive(artifact))
+            }
         } finally {
             directory.deleteRecursively()
         }

@@ -34,6 +34,8 @@ class RestartablePluginWorker(
         }
     }
 
+    fun resourceSnapshot(): PluginWorkerResourceSnapshot? = currentSession.get()?.resourceSnapshot()
+
     val workerStarts: Long get() = starts.get()
 
     val processId: Long? get() = currentSession.get()?.processId
@@ -75,6 +77,10 @@ class RestartablePluginWorker(
 
     override fun close() {
         currentSession.getAndSet(null)?.close()
+    }
+
+    fun closeGracefully() {
+        currentSession.getAndSet(null)?.closeGracefully()
     }
 
     private suspend fun launchReplacement(): PluginWorkerSession {

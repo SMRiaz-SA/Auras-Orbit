@@ -2,7 +2,7 @@
 
 Auras Orbit for Android brings your selected extensions to phones and Android TV. Browse provider shelves and catalogs, search for titles and people, play streams, and keep your own library and progress on the device.
 
-**Current public release:** [1.0.0.17](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.17)<br>
+**Latest release:** [Android APKs on GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases)<br>
 **Downloads:** [Android APKs on GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases)
 
 ## Install and get started
@@ -10,7 +10,7 @@ Auras Orbit for Android brings your selected extensions to phones and Android TV
 1. Download an Android APK from the [Releases page](https://github.com/SMRiaz-SA/Auras-Orbit/releases) to your phone or TV and install it. Android may ask you to allow installs from the app used to open the APK.
 2. Open Orbit and choose or create a local profile.
 3. Open **Extensions**, add a repository you trust, and install the providers you want to use.
-4. Browse **Home**, search, or use **Explore** for catalogs, genres, providers, and Torrent Search.
+4. Browse **Home**, search, or use **Explore** for catalogs, genres, and providers.
 5. Save titles to your **Library** to find them again and keep playback progress in your profile.
 
 Providers and add-ons control which titles, streams, and details are available. Some require their own settings or accounts. Orbit does not host media or verify a provider's catalogs and links.
@@ -23,7 +23,7 @@ Optional peer-to-peer torrent streaming is off by default. When enabled, other p
 
 ## Profiles and privacy
 
-Profiles, saved titles, playback progress, history, settings, and extension data are stored in local app data. Orbit has no Auras watch-tracking account or cross-device sync. Catalog browsing and stream lookup send the necessary search text or title IDs to the extensions and add-ons you select. Torrent Search sends title queries to the Magnetz service.
+Profiles, saved titles, playback progress, history, settings, and extension data are stored in local app data. Orbit has no Auras watch-tracking account or cross-device sync. Catalog browsing and stream lookup send the necessary search text or title IDs to the extensions and add-ons you select.
 
 The `.orbitlib` library export contains saved titles, provider URLs, statuses, and playback progress. Keep exported files private. The export does not contain account credentials or extension settings.
 

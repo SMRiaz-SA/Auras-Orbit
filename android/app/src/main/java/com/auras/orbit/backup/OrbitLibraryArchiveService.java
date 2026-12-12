@@ -343,6 +343,14 @@ public final class OrbitLibraryArchiveService {
                 String episodeStableId = requiredExactString(row, "episodeStableId", 1, 4_096);
                 requiredBoolean(row, "watched");
                 requiredLong(row, "updatedAt", 0L, Long.MAX_VALUE);
+                if (row.has("progressUpdatedAt") || row.has("progressMs") || row.has("durationMs")
+                        || row.has("progressSourceId")) {
+                    long position = requiredLong(row,"progressMs",0L,Long.MAX_VALUE);
+                    long duration = requiredLong(row,"durationMs",0L,Long.MAX_VALUE);
+                    requiredLong(row,"progressUpdatedAt",0L,Long.MAX_VALUE);
+                    requiredString(row,"progressSourceId",0,4096);
+                    if (duration > 0 && position > duration) throw invalid("Invalid episode progress.");
+                }
                 String key = compositeKey(profileId, titleStableId) + '\u0000' + episodeStableId;
                 if (!episodeWatchKeys.add(key)) {
                     throw invalid("The Orbit backup contains duplicate episode watch states.");
@@ -413,7 +421,17 @@ public final class OrbitLibraryArchiveService {
         long progress = requiredLong(row, "progressMs", 0L, Long.MAX_VALUE);
         long duration = requiredLong(row, "durationMs", 0L, Long.MAX_VALUE);
         if (duration > 0L && progress > duration) throw invalid("The Orbit backup contains invalid playback progress.");
-        requiredString(row, "resumeEpisodeId", 0, 4_096);
+        String episodeId = requiredString(row, "resumeEpisodeId", 0, 4_096);
+        String continuation = optionalExactStringIfPresent(row, "continuationState", 32);
+        if (!continuation.isEmpty() && !"IN_PROGRESS".equals(continuation)
+                && !"NEXT_EPISODE".equals(continuation) && !"CAUGHT_UP".equals(continuation)) {
+            throw invalid("The Orbit backup contains an unknown continuation state.");
+        }
+        if ("NEXT_EPISODE".equals(continuation) && (progress != 0L
+                || episodeId.trim().isEmpty()
+                || !"SERIES".equalsIgnoreCase(row.getString("mediaType")))) {
+            throw invalid("The Orbit backup contains an invalid next episode.");
+        }
         requiredString(row, "resumeEpisodeTitle", 0, 512);
         requiredIntRange(row, "resumeSeason", -1, 10_000);
         requiredIntRange(row, "resumeEpisodeNumber", -1, 100_000);

@@ -13,6 +13,14 @@ import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.*
 
+internal class Ipv4PreferredDns(val upstream: okhttp3.Dns) : okhttp3.Dns {
+    override fun lookup(hostname: String): List<java.net.InetAddress> {
+        val addresses = upstream.lookup(hostname)
+        val ipv4Only = addresses.filter { it is java.net.Inet4Address }
+        return ipv4Only.ifEmpty { addresses }
+    }
+}
+
 enum class DohProvider(val title: String, val url: String? = null) {
     NONE("Off (System Default)", null),
     GOOGLE("Google", "https://dns.google/dns-query"),
@@ -210,18 +218,25 @@ object NetworkConfig {
      * Rebuilds and assigns the global NiceHttp clients (`app.baseClient` and `insecureApp.baseClient`)
      * using the current DNS over HTTPS configuration from the DesktopDataStore.
      */
+    @Synchronized
     fun updateGlobalNetworkClients() {
         val providerIndex = DesktopDataStore.getKey<Int>(PREF_DOH_PROVIDER) ?: 0
         val provider = DohProvider.values().getOrNull(providerIndex) ?: DohProvider.NONE
 
-        val cookieJar = DesktopCookieJar()
+        val cookieJar = (app.baseClient.cookieJar as? DesktopCookieJar) ?: DesktopCookieJar()
         val baseBuilder = app.baseClient.newBuilder()
+            .dns(okhttp3.Dns.SYSTEM)
             .followRedirects(true)
             .followSslRedirects(true)
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
             .cookieJar(cookieJar)
+
+        // Capture raw response cookie metadata before OkHttp reduces it to Cookie.
+        // Reconfiguration must not stack the capture interceptor.
+        baseBuilder.networkInterceptors().removeAll { it is ScopedCookieCapture }
+        if (cookieJar.usesNativeStore) baseBuilder.addNetworkInterceptor(ScopedCookieCapture(cookieJar))
 
         // Apply DoH Provider
         when (provider) {
@@ -235,10 +250,14 @@ object NetworkConfig {
             DohProvider.NONE -> { /* Use System DNS */ }
         }
 
-        // Apply CloudflareKiller interceptor only if not already present
-        val hasCloudflareKiller = baseBuilder.interceptors().any { it is CloudflareKiller }
-        if (!hasCloudflareKiller) {
-            baseBuilder.addInterceptor(CloudflareKiller(cookieJar))
+        // Rebind the interceptor to the same authoritative cookie store.
+        val cfIndex = baseBuilder.interceptors().indexOfFirst { it is CloudflareKiller }
+        baseBuilder.interceptors().removeAll { it is CloudflareKiller }
+        val cfInterceptor = CloudflareKiller(cookieJar)
+        if (cfIndex < 0) {
+            baseBuilder.addInterceptor(cfInterceptor)
+        } else {
+            baseBuilder.interceptors().add(cfIndex.coerceAtMost(baseBuilder.interceptors().size), cfInterceptor)
         }
 
         // CRITICAL: Strip all IPv6 addresses from DNS responses.
@@ -247,13 +266,7 @@ object NetworkConfig {
         // on many hosts before falling back to IPv4.
         try {
             val upstreamDns = baseBuilder.build().dns
-            baseBuilder.dns(object : okhttp3.Dns {
-                override fun lookup(hostname: String): List<java.net.InetAddress> {
-                    val addresses = upstreamDns.lookup(hostname)
-                    val ipv4Only = addresses.filter { it is java.net.Inet4Address }
-                    return ipv4Only.ifEmpty { addresses }
-                }
-            })
+            baseBuilder.dns(Ipv4PreferredDns(upstreamDns))
         } catch (e: Exception) {
             AppLogger.e("Failed to configure IPv4-only DNS: ${e.message}", e)
         }

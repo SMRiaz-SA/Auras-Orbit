@@ -19,7 +19,7 @@
         </activity>
         <provider
             android:name="com.auras.orbit.extensions.LocalPluginPickerFixtureProvider"
-            android:authorities="com.auras.orbit.test.localpluginpicker"
+            android:authorities="${applicationId}.localpluginpicker"
             android:enabled="false"
             android:exported="true"
             android:grantUriPermissions="true"

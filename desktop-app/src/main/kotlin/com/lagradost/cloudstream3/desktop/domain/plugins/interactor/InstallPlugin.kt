@@ -7,8 +7,8 @@ import java.io.File
 class InstallPlugin(
     private val repository: PluginRepository,
 ) {
-    suspend fun await(repoName: String, plugin: SitePlugin): File? {
-        val jar = repository.downloadPlugin(repoName, plugin)
+    suspend fun await(repoName: String, plugin: SitePlugin, currentJar: File? = null): File? {
+        val jar = repository.installCandidate(repoName, plugin, currentJar)
         if (jar != null) {
             repository.incrementSyncGeneration()
         }

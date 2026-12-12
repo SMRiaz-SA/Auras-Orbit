@@ -10,7 +10,7 @@ import com.lagradost.common.storage.DesktopDataStore
  * - BouncyCastle security provider (Android AES-GCM compat)
  * - DataStore and profile pre-initialization before plugins load
  */
-fun initSecurity() {
+fun initSecurity(worker: Boolean = false) {
     // Uncaught exception handler
     Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
         DesktopErrorReporter.report("Unhandled exception in ${thread.name}", throwable)
@@ -33,8 +33,14 @@ fun initSecurity() {
 
     // Pre-initialize DataStore & ProfileManager
     DesktopDataStore.init()
-    com.lagradost.cloudstream3.desktop.profile.ProfileManager.init()
-    DesktopDataStore.activeProfileProvider = { com.lagradost.cloudstream3.desktop.profile.ProfileManager.activeProfileId }
+    com.lagradost.cloudstream3.desktop.profile.ProfileManager.init(readOnly = worker)
+    DesktopDataStore.activeProfileProvider = {
+        if (worker) {
+            com.lagradost.cloudstream3.desktop.profile.ProfileManager.persistedActiveProfileId()
+        } else {
+            com.lagradost.cloudstream3.desktop.profile.ProfileManager.activeProfileId
+        }
+    }
     RetiredTrackerDataCleanup.run()
     com.lagradost.cloudstream3.desktop.ui.theme.AppearanceConfig.reloadFromDataStore()
     com.lagradost.cloudstream3.desktop.metadata.MetadataConfig.reloadFromDataStore()

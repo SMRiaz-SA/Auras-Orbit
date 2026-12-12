@@ -29,7 +29,7 @@ public final class LocalPluginPickerFixtureProvider extends ContentProvider {
 
     @Override public Cursor query(Uri uri, String[] projection, String selection,
             String[] selectionArgs, String sortOrder) {
-        if (!LocalPluginPickerFixtureActivity.DOCUMENT_URI.equals(uri)) return null;
+        if (!(getContext() != null && LocalPluginPickerFixtureActivity.documentUri(getContext()).equals(uri))) return null;
         if (getContext() == null || getContext().checkUriPermission(uri, Binder.getCallingPid(),
                 Binder.getCallingUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 != PackageManager.PERMISSION_GRANTED) {
@@ -51,7 +51,7 @@ public final class LocalPluginPickerFixtureProvider extends ContentProvider {
     }
 
     @Override public String getType(Uri uri) {
-        return LocalPluginPickerFixtureActivity.DOCUMENT_URI.equals(uri)
+        return (getContext() != null && LocalPluginPickerFixtureActivity.documentUri(getContext()).equals(uri))
                 ? LocalPluginPickerFixtureActivity.MIME_TYPE : null;
     }
 

@@ -136,10 +136,45 @@ public final class OrbitApplicationRecoveryInstrumentationTest {
         }
     }
 
+    /** Host launches the dedicated fixture normally after staging, then stops it and invokes this check. */
+    @Test public void verifyPreCommitNormalApplicationStartup() {
+        verifyNormalStartup(false);
+    }
+
+    @Test public void verifyPostCommitNormalApplicationStartup() {
+        verifyNormalStartup(true);
+    }
+
+    private static void verifyNormalStartup(boolean committed) {
+        Context target = requireTargetContext();
+        assertEquals("startup inspection is confined to the dedicated fixture",
+                "com.auras.orbit.archivefixture", target.getPackageName());
+        assertPlainRunnerApplication(target);
+        LocalProfileStore profiles = new LocalProfileStore(target);
+        LocalLibraryStore library = new LocalLibraryStore(target);
+        try {
+            assertCleanRecoveryBoundary(profiles, library);
+            requireLocalFixture(profiles, library);
+            assertFalse("uncommitted profile must be rolled back",
+                    hasProfile(profiles, PRECOMMIT_PROFILE_ID));
+            if (committed) {
+                assertProfilePresent(profiles, POSTCOMMIT_PROFILE_ID, "Recovery Imported After Commit");
+                assertImportedFixture(library);
+            } else {
+                assertFalse("post-commit fixture has not been staged yet",
+                        hasProfile(profiles, POSTCOMMIT_PROFILE_ID));
+                assertNull(library.getSavedTitle(POSTCOMMIT_PROFILE_ID, POSTCOMMIT_TITLE_ID));
+            }
+        } finally {
+            library.close();
+        }
+    }
+
     private static Context requireTargetContext() {
         Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        assertEquals("fixtures must use Orbit's normal credential-protected stores",
-                "com.auras.orbit", target.getPackageName());
+        assertTrue("fixtures must use the approved credential-protected acceptance stores",
+                "com.auras.orbit".equals(target.getPackageName())
+                || "com.auras.orbit.archivefixture".equals(target.getPackageName()));
         return target;
     }
 

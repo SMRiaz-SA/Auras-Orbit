@@ -18,6 +18,7 @@ interface PluginRepository {
     fun getAllPlugins(): List<Pair<String, SitePlugin>>
     suspend fun syncAll(onProgress: (suspend (completed: Int, total: Int) -> Unit)? = null): DesktopRepositoryManager.SyncReport
     suspend fun downloadPlugin(repoName: String, plugin: SitePlugin): File?
+    suspend fun installCandidate(repoName: String, plugin: SitePlugin, currentJar: File?): File?
     fun getPluginIcon(providerName: String?): String?
     fun incrementSyncGeneration()
     fun getExtensionsDir(): File

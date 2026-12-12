@@ -206,8 +206,8 @@ $excludedLocalEvidence = '(^|/)(Independence|artifacts)(/|$)'
 # These two top-level paths are local decompiler residue, not source inputs.
 $excludedTopLevelResidue = '^(?:app-debug|-)(?:/|$)'
 $excludedSecret = '(^|/)(\.env(?:\..*)?|local\.properties|keystore\.properties|settings\.json|auth_tokens(?:\..*)?|tracker_credentials(?:\..*)?|[^/]*\.(?:db|sqlite|sqlite3)(?:-shm|-wal)?|[^/]*\.(?:jks|keystore|p12|pfx|pem|key))$'
-$excludedLocalOnlyMarkdown = '(^|/)(?:(?:[^/]*(?:PLAN|DESIGN|EXECUTION|DIRECTION|INTEGRATIONS)[^/]*)|RESEARCH_CHECKLIST|[^/]*LOCAL_NOTE[^/]*)\.md$'
-$excludedStatusReport = '(^|/)PROJECT_STATUS_REPORT_\d{4}-\d{2}-\d{2}\.md$'
+$excludedLocalOnlyMarkdown = '(^|/)(?:(?:[^/]*(?:PLAN|DESIGN|EXECUTION|DIRECTION|INTEGRATIONS)[^/]*)|RESEARCH_CHECKLIST|PLUGIN_INLINE_BROWSER|[^/]*LOCAL_NOTE[^/]*)\.md$'
+$excludedStatusReport = '(^|/)(?:PROJECT_STATUS_REPORT_\d{4}-\d{2}-\d{2}|[^/]*-LOCAL-STATUS)\.md$'
 
 function Add-SourceFile([string] $BaseDirectory, [string] $RelativePath, [string] $ArchivePrefix) {
     $normalizedRelativePath = $RelativePath.Replace('\', '/')

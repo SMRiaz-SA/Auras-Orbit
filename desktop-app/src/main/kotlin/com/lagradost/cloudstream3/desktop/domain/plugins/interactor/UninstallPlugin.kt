@@ -10,22 +10,20 @@ class UninstallPlugin(
 ) {
     suspend fun await(file: File, internalName: String, name: String): Boolean {
         try {
-            ExtensionLoader.unloadPlugin(file.absolutePath)
-            @Suppress("ExplicitGarbageCollectionCall")
-            System.gc()
-            Thread.sleep(100)
-            @Suppress("deprecation")
-            System.runFinalization()
-
-            for (f in PluginFileUtils.pluginArtifactFiles(file)) {
-                if (f.exists()) {
-                    val ok = f.delete()
-                    if (!ok) f.deleteOnExit()
-                }
+            return com.lagradost.cloudstream3.desktop.repo.PluginMutationLock.own(repository.getExtensionsDir()) {
+                com.lagradost.cloudstream3.desktop.repo.PluginRecoveryJournal.requireNoPendingRecovery(repository.getExtensionsDir())
+                PluginFileUtils.removeOwnedArtifacts(
+                    root = repository.getExtensionsDir(),
+                    files = PluginFileUtils.pluginArtifactFiles(file),
+                    before = { ExtensionLoader.unloadPlugin(file.absolutePath) },
+                    afterRestore = { if (file.isFile) ExtensionLoader.loadAndInit(file) },
+                )
+                ExtensionLoader.removeTrusted(file, internalName, manifestName = name)
+                repository.incrementSyncGeneration()
+                true
             }
-            ExtensionLoader.removeTrusted(file, internalName, manifestName = name)
-            repository.incrementSyncGeneration()
-            return true
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Throwable) {
             return false
         }

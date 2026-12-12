@@ -62,11 +62,11 @@ requests are part of this source review.
 The Orbit extractor dispatcher is compared with CloudStream's pinned
 [`ExtractorApi.kt`](https://github.com/recloudstream/cloudstream/blob/5024ace2922a148d38df2a816b483b529789cf58/library/src/commonMain/kotlin/com/lagradost/cloudstream3/utils/ExtractorApi.kt)
 matcher. Its bounded raw-string score follows the FuzzyKot `partialRatio` implementation
-listed above. Orbit validates HTTP(S) authorities and applies work caps, but its mirror
-fallback has no host or mirror-port eligibility filter, matching the pinned cross-host
-selection policy. The upstream fuzzy matcher can select unrelated lookalike hosts; this
-inherited risk requires explicit acceptance before activation and is documented in
-[an explicit activation gate].
+listed above. The direct matcher requires a normalized host match and enforces an
+explicit provider port when one is configured. The fuzzy mirror fallback rejects IP
+hosts and scores only identical canonical DNS hosts or hosts with the same registrable
+domain in OkHttp's pinned Public Suffix List. It scores raw URLs without a separate
+port-eligibility rule. See the current [Orbit matcher implementation](app/src/main/java/com/lagradost/cloudstream3/utils/ExtractorApiKt.java).
 
 ## P.A.C.K.E.R. radix compatibility
 

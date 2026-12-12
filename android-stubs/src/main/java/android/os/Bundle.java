@@ -8,6 +8,7 @@ public class Bundle {
     private final Map<String, Object> map = new HashMap<>();
 
     public Bundle() {}
+    public Bundle(Bundle source) { map.putAll(source.map); }
 
     public void putString(String key, String value) {
         map.put(key, value);

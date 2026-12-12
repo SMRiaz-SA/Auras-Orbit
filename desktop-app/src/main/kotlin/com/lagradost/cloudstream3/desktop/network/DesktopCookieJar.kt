@@ -2,7 +2,6 @@ package com.lagradost.cloudstream3.desktop.network
 
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.mapper
-import com.lagradost.common.logging.AppLogger
 import com.lagradost.common.platform.PlatformPaths
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -13,8 +12,14 @@ import java.io.File
  * A persistent CookieJar that saves Cloudflare clearance tokens and session
  * cookies across application restarts using a local JSON file.
  */
+internal class ScopedCookieCapture(private val jar: DesktopCookieJar) : okhttp3.Interceptor {
+    override fun intercept(chain: okhttp3.Interceptor.Chain): okhttp3.Response = jar.captureResponse(chain)
+}
+
 class DesktopCookieJar : CookieJar {
     companion object {
+        private val diskLock = Any()
+
         @Volatile
         var activeInstance: DesktopCookieJar? = null
             internal set
@@ -22,18 +27,35 @@ class DesktopCookieJar : CookieJar {
 
     private val cookieCache = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentHashMap<String, Cookie>>()
     private val cacheFile: File
+    internal val usesNativeStore = com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerRuntime.hasCookieProfile()
+    internal fun captureResponse(chain: okhttp3.Interceptor.Chain): okhttp3.Response {
+        val response = chain.proceed(chain.request())
+        // Process each actual network response once, including redirects.
+        // Cache hits must not replay old Set-Cookie values into the native store.
+        if (usesNativeStore) {
+            try {
+                response.headers("Set-Cookie").forEach { NativeCookieInterop.writeRaw(response.request.url, it) }
+            } catch (failure: Exception) {
+                response.close()
+                throw java.io.IOException("Native cookie response update failed", failure)
+            }
+        }
+        return response
+    }
 
     init {
         val cacheDir = File(PlatformPaths.appDataDir, "network")
-        if (!cacheDir.exists()) cacheDir.mkdirs()
+        if (!usesNativeStore && !cacheDir.exists()) cacheDir.mkdirs()
         cacheFile = File(cacheDir, "cookies.json")
-        loadFromDisk()
         activeInstance = this
     }
 
     @Synchronized
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
         if (cookies.isEmpty()) return
+        // Native workers import only raw headers from the actual network
+        // exchange, never the lossy CookieJar callback (including cached replies).
+        if (usesNativeStore) return
         saveCookiesInternal(cookies)
     }
 
@@ -43,10 +65,30 @@ class DesktopCookieJar : CookieJar {
     @Synchronized
     fun saveCookies(cookies: List<Cookie>) {
         if (cookies.isEmpty()) return
-        saveCookiesInternal(cookies)
+        if (usesNativeStore) {
+            cookies.forEach { NativeCookieInterop.write(it) }
+        } else {
+            saveCookiesInternal(cookies)
+        }
     }
 
-    private fun saveCookiesInternal(cookies: List<Cookie>) {
+    private fun <T> withStore(operation: () -> T): T = synchronized(diskLock) {
+        val lockFile = File(cacheFile.parentFile, "cookies.lock").toPath()
+        java.nio.channels.FileChannel.open(
+            lockFile,
+            java.nio.file.StandardOpenOption.CREATE,
+            java.nio.file.StandardOpenOption.WRITE,
+            java.nio.file.LinkOption.NOFOLLOW_LINKS,
+        ).use { channel ->
+            channel.lock().use {
+                cookieCache.clear()
+                loadFromDisk()
+                operation()
+            }
+        }
+    }
+
+    private fun saveCookiesInternal(cookies: List<Cookie>) = withStore {
         var changed = false
         val now = System.currentTimeMillis()
         for (cookie in cookies) {
@@ -69,6 +111,15 @@ class DesktopCookieJar : CookieJar {
 
     @Synchronized
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        if (usesNativeStore) {
+            return NativeCookieInterop.read(url.toString()).map(NativeCookieInterop::toHttp)
+                .filter { it.matches(url) && it.expiresAt > System.currentTimeMillis() }
+                .sortedByDescending { it.path.length }
+        }
+        return loadLegacyForRequest(url)
+    }
+
+    private fun loadLegacyForRequest(url: HttpUrl): List<Cookie> = withStore {
         val validCookies = mutableListOf<Cookie>()
         val now = System.currentTimeMillis()
 
@@ -104,11 +155,19 @@ class DesktopCookieJar : CookieJar {
             saveToDisk()
         }
 
-        return validCookies
+        validCookies.sortedByDescending { it.path.length }
     }
 
     @Synchronized
     fun getAllStoredCookies(): Map<String, List<Cookie>> {
+        if (usesNativeStore) {
+            return NativeCookieInterop.read("").map(NativeCookieInterop::toHttp)
+                .filter { it.expiresAt > System.currentTimeMillis() }.groupBy { it.domain }
+        }
+        return getLegacyStoredCookies()
+    }
+
+    private fun getLegacyStoredCookies(): Map<String, List<Cookie>> = withStore {
         val now = System.currentTimeMillis()
         val result = mutableMapOf<String, List<Cookie>>()
         for ((domain, map) in cookieCache) {
@@ -117,20 +176,49 @@ class DesktopCookieJar : CookieJar {
                 result[domain] = valid
             }
         }
-        return result
+        result
     }
 
     @Synchronized
     fun removeCookiesForDomain(domain: String) {
         val canonical = domain.lowercase().trimStart('.')
-        cookieCache.remove(canonical)
-        saveToDisk()
+        if (usesNativeStore) {
+            NativeCookieInterop.read("").filter { it.domain().trimStart('.').equals(canonical, ignoreCase = true) }
+                .forEach { com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerRuntime.setCookie(it, true) }
+        } else {
+            withStore {
+                cookieCache.remove(canonical)
+                saveToDisk()
+            }
+        }
     }
 
     @Synchronized
     fun removeAll() {
+        removeAllCookies()
+    }
+
+    fun removeAllCookies(): Boolean {
+        if (usesNativeStore) return com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerRuntime.clearCookies(false)
+        return removeLegacyAllCookies()
+    }
+
+    private fun removeLegacyAllCookies(): Boolean = withStore {
+        val removed = cookieCache.values.any { map -> map.values.any { it.expiresAt > System.currentTimeMillis() } }
         cookieCache.clear()
         saveToDisk()
+        removed
+    }
+
+    fun removeSessionCookies(): Boolean {
+        if (usesNativeStore) return com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerRuntime.clearCookies(true)
+        return removeLegacySessionCookies()
+    }
+
+    private fun removeLegacySessionCookies(): Boolean = withStore {
+        val changed = cookieCache.values.map { map -> map.entries.removeIf { !it.value.persistent } }.any { it }
+        if (changed) saveToDisk()
+        changed
     }
 
     private fun loadFromDisk() {
@@ -148,7 +236,7 @@ class DesktopCookieJar : CookieJar {
                         .value(sc.value)
                         .domain(sc.domain)
                         .path(sc.path)
-                        .expiresAt(sc.expiresAt)
+                    if (sc.persistent) builder.expiresAt(sc.expiresAt)
                     if (sc.secure) builder.secure()
                     if (sc.httpOnly) builder.httpOnly()
                     if (sc.hostOnly) builder.hostOnlyDomain(sc.domain)
@@ -157,7 +245,7 @@ class DesktopCookieJar : CookieJar {
                 }
             }
         } catch (e: Exception) {
-            AppLogger.e("Failed to load cookies from disk", e)
+            throw IllegalStateException("Cookie store could not be read; existing file preserved", e)
         }
     }
 
@@ -174,38 +262,29 @@ class DesktopCookieJar : CookieJar {
                         secure = it.secure,
                         httpOnly = it.httpOnly,
                         hostOnly = it.hostOnly,
+                        persistent = it.persistent,
                     )
                 }
             }
-            val tmpFile = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
-            tmpFile.writeText(mapper.writeValueAsString(serialized))
-            java.nio.file.Files.move(
-                tmpFile.toPath(),
-                cacheFile.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (e: Exception) {
-            // Fallback non-atomic write if atomic move is unsupported on the underlying filesystem
+            val tmp = java.nio.file.Files.createTempFile(cacheFile.parentFile.toPath(), "cookies-", ".tmp")
             try {
-                val serialized = cookieCache.mapValues { (_, cookies) ->
-                    cookies.values.map {
-                        SerializedCookie(
-                            name = it.name,
-                            value = it.value,
-                            domain = it.domain,
-                            path = it.path,
-                            expiresAt = it.expiresAt,
-                            secure = it.secure,
-                            httpOnly = it.httpOnly,
-                            hostOnly = it.hostOnly,
-                        )
-                    }
+                val bytes = mapper.writeValueAsBytes(serialized)
+                java.nio.channels.FileChannel.open(tmp, java.nio.file.StandardOpenOption.WRITE).use {
+                    val buffer = java.nio.ByteBuffer.wrap(bytes)
+                    while (buffer.hasRemaining()) it.write(buffer)
+                    it.force(true)
                 }
-                cacheFile.writeText(mapper.writeValueAsString(serialized))
-            } catch (fallbackError: Exception) {
-                AppLogger.e("Failed to save cookies to disk", fallbackError)
+                java.nio.file.Files.move(
+                    tmp,
+                    cacheFile.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                )
+            } finally {
+                java.nio.file.Files.deleteIfExists(tmp)
             }
+        } catch (e: Exception) {
+            throw IllegalStateException("Cookie store update failed; existing file preserved", e)
         }
     }
 
@@ -218,5 +297,6 @@ class DesktopCookieJar : CookieJar {
         val secure: Boolean,
         val httpOnly: Boolean,
         val hostOnly: Boolean,
+        val persistent: Boolean = expiresAt < 253402300799999L,
     )
 }

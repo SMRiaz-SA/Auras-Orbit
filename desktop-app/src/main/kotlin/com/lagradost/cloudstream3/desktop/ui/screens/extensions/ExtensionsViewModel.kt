@@ -365,49 +365,12 @@ class ExtensionsViewModel(
             val installedPlugin = installedPluginForIdentity(plugin.internalName)
             val activeFile = installedPlugin?.file
             val targetRepoName = installedPlugin?.repoName ?: repoName
-            val jarFile = com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.pluginFile(targetRepoName, plugin.internalName, ".jar")
-            val activeFileAtDifferentPath = activeFile?.takeIf {
-                archiveCanonicalPath(it) != archiveCanonicalPath(jarFile)
-            }
-            val targetArtifacts = com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.pluginArtifactFiles(jarFile)
-            val targetArtifactPaths = targetArtifacts.map(::archiveCanonicalPath).toSet()
-            val rollbackFiles = buildList {
-                addAll(targetArtifacts)
-                activeFileAtDifferentPath?.let {
-                    addAll(com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.pluginArtifactFiles(it))
-                }
-            }
             var downloadFailed = false
-
             try {
-                val downloadedFile = withContext(Dispatchers.IO) {
-                    com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.withFileRollback(
-                        files = rollbackFiles,
-                        onBeforeRestore = {
-                            activeFile?.let { ExtensionLoader.unloadPlugin(it.absolutePath) }
-                            ExtensionLoader.unloadPlugin(jarFile.absolutePath)
-                        },
-                        onAfterRestore = {
-                            val restoreFile = activeFile?.takeIf { it.isFile } ?: jarFile.takeIf { it.isFile }
-                            restoreFile?.let { ExtensionLoader.loadAndInit(it) }
-                        },
-                    ) {
-                        // Unload before replacing files so Windows can release the active class loader.
-                        activeFile?.let { ExtensionLoader.unloadPlugin(it.absolutePath) }
-                        ExtensionLoader.unloadPlugin(jarFile.absolutePath)
-                        val downloaded = installPluginUseCase.await(targetRepoName, plugin)
-                            ?: run {
-                                downloadFailed = true
-                                throw java.io.IOException("Plugin download failed")
-                            }
-                        ExtensionLoader.unloadPlugin(downloaded.absolutePath)
-                        ExtensionLoader.loadAndInit(downloaded)
-                        if (activeFileAtDifferentPath != null) {
-                            com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.pluginArtifactFiles(activeFileAtDifferentPath)
-                                .filterNot { archiveCanonicalPath(it) in targetArtifactPaths }
-                                .forEach { java.nio.file.Files.deleteIfExists(it.toPath()) }
-                        }
-                        downloaded
+                withContext(Dispatchers.IO) {
+                    installPluginUseCase.await(targetRepoName, plugin, activeFile) ?: run {
+                        downloadFailed = true
+                        throw java.io.IOException("Plugin download failed")
                     }
                 }
                 refreshInstalled()
@@ -438,95 +401,92 @@ class ExtensionsViewModel(
     private fun uninstallPlugins(plugins: List<LocalPlugin>) {
         viewModelScope.launch(Dispatchers.IO) {
             updateState { copy(isUninstalling = true) }
-            val targetPlugins = plugins.distinctBy {
-                com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.installedPluginIdentity(it.internalName)
-            }
-            val extensionsDir = pluginRepo.getExtensionsDir()
-            val archiveIdentities = if (extensionsDir.exists()) {
-                extensionsDir.walkTopDown()
-                    .filter(PluginArchiveFilter::isLoadablePluginArchive)
-                    .mapNotNull { file ->
-                        val manifest = pluginRepo.readPluginManifest(file)
-                        val name = manifest?.get("name") as? String ?: file.nameWithoutExtension
-                        val internalName = manifest?.get("internalName") as? String ?: name
-                        InstalledPluginArchiveIdentity(file, internalName)
+            try {
+                com.lagradost.cloudstream3.desktop.repo.PluginMutationLock.own(pluginRepo.getExtensionsDir()) {
+                    com.lagradost.cloudstream3.desktop.repo.PluginRecoveryJournal.requireNoPendingRecovery(pluginRepo.getExtensionsDir())
+                    val targetPlugins = plugins.distinctBy {
+                        com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.installedPluginIdentity(it.internalName)
                     }
-                    .toMutableList()
-            } else {
-                mutableListOf()
-            }
-            targetPlugins.forEach { plugin ->
-                val identity = com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.installedPluginIdentity(plugin.internalName)
-                val relevantFiles = listOfNotNull(plugin.file, ExtensionLoader.getLoadedPluginPath(identity))
-                relevantFiles.forEach { file ->
-                    if (archiveIdentities.none { archiveCanonicalPath(it.file) == archiveCanonicalPath(file) }) {
-                        archiveIdentities += InstalledPluginArchiveIdentity(file, identity)
-                    }
-                }
-            }
-            val identitiesToRemove = targetPlugins.map {
-                com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.installedPluginIdentity(it.internalName)
-            }.toSet()
-            val artifactsToRemove = pluginArtifactsToRemoveByIdentity(archiveIdentities, identitiesToRemove)
-
-            for (plugin in targetPlugins) {
-                try {
-                    val identity = com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.installedPluginIdentity(plugin.internalName)
-                    val matchingArchives = archiveIdentities.filter {
-                        com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.installedPluginIdentity(it.internalName) == identity
-                    }
-                    val activeFile = ExtensionLoader.getLoadedPluginPath(identity) ?: plugin.file
-                    val pluginSourcePaths = (matchingArchives.map { it.file } + activeFile + plugin.file)
-                        .map { it.absolutePath }
-                        .toSet()
-                    // Capture names while the active copy still has its provider registrations.
-                    val providerIdentities = com.lagradost.cloudstream3.APIHolder.allProviders.map {
-                        ProviderPreferenceIdentity(it.name, it.sourcePlugin)
-                    }
-
-                    // Unload the active identity copy before removing every on-disk source copy.
-                    ExtensionLoader.unloadPlugin(activeFile.absolutePath)
-
-                    // Step 2: Unload releases URLClassLoader handles immediately via ExtensionLoader.
-                    @Suppress("ExplicitGarbageCollectionCall")
-                    System.gc()
-
-                    // Step 3: Remove active provider keys captured before unload cleared registrations.
-                    val activeKeys = com.lagradost.cloudstream3.desktop.repo.ActiveProviderRepository.activeProviderKeys.value
-                    val updatedKeys = activeProviderKeysAfterPluginUninstall(
-                        activeKeys = activeKeys,
-                        targetSourcePaths = pluginSourcePaths,
-                        providers = providerIdentities,
-                    )
-                    if (updatedKeys.size != activeKeys.size) {
-                        com.lagradost.cloudstream3.desktop.repo.ActiveProviderRepository.setActiveProviders(updatedKeys)
-                    }
-
-                    // Step 4: Delete all source copies and their artifacts, preserving paths shared with another identity.
-                    for (f in artifactsToRemove[identity].orEmpty()) {
-                        if (f.exists()) {
-                            val ok = try {
-                                java.nio.file.Files.deleteIfExists(f.toPath())
-                                true
-                            } catch (_: Throwable) {
-                                f.delete()
+                    val extensionsDir = pluginRepo.getExtensionsDir()
+                    val archiveIdentities = if (extensionsDir.exists()) {
+                        extensionsDir.walkTopDown()
+                            .filter(PluginArchiveFilter::isLoadablePluginArchive)
+                            .mapNotNull { file ->
+                                val manifest = pluginRepo.readPluginManifest(file)
+                                val name = manifest?.get("name") as? String ?: file.nameWithoutExtension
+                                val internalName = manifest?.get("internalName") as? String ?: name
+                                InstalledPluginArchiveIdentity(file, internalName)
                             }
-                            if (!ok) f.deleteOnExit()
-                            com.lagradost.common.logging.AppLogger.i("Delete '${f.name}': ok=$ok")
+                            .toMutableList()
+                    } else {
+                        mutableListOf()
+                    }
+                    targetPlugins.forEach { plugin ->
+                        val identity = com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.installedPluginIdentity(plugin.internalName)
+                        val relevantFiles = listOfNotNull(plugin.file, ExtensionLoader.getLoadedPluginPath(identity))
+                        relevantFiles.forEach { file ->
+                            if (archiveIdentities.none { archiveCanonicalPath(it.file) == archiveCanonicalPath(file) }) {
+                                archiveIdentities += InstalledPluginArchiveIdentity(file, identity)
+                            }
                         }
                     }
+                    val identitiesToRemove = targetPlugins.map {
+                        com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.installedPluginIdentity(it.internalName)
+                    }.toSet()
+                    val artifactsToRemove = pluginArtifactsToRemoveByIdentity(archiveIdentities, identitiesToRemove)
 
-                    // Step 5: Revoke persistent trust so future fresh re-installs require re-verification
-                    ExtensionLoader.removeTrusted(activeFile, plugin.internalName, manifestName = plugin.name)
+                    for (plugin in targetPlugins) {
+                        try {
+                            val identity = com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.installedPluginIdentity(plugin.internalName)
+                            val matchingArchives = archiveIdentities.filter {
+                                com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.installedPluginIdentity(it.internalName) == identity
+                            }
+                            val activeFile = ExtensionLoader.getLoadedPluginPath(identity) ?: plugin.file
+                            val pluginSourcePaths = (matchingArchives.map { it.file } + activeFile + plugin.file)
+                                .map { it.absolutePath }
+                                .toSet()
+                            // Capture names while the active copy still has its provider registrations.
+                            val providerIdentities = com.lagradost.cloudstream3.APIHolder.allProviders.map {
+                                ProviderPreferenceIdentity(it.name, it.sourcePlugin)
+                            }
 
-                    com.lagradost.common.logging.AppLogger.i("Uninstalled plugin '${plugin.name}' successfully.")
-                } catch (e: Throwable) {
-                    com.lagradost.common.logging.AppLogger.e("Error uninstalling plugin '${plugin.name}'", e)
+                            com.lagradost.cloudstream3.desktop.repo.PluginFileUtils.removeOwnedArtifacts(
+                                root = extensionsDir,
+                                files = artifactsToRemove[identity].orEmpty(),
+                                before = { ExtensionLoader.unloadPlugin(activeFile.absolutePath) },
+                                afterRestore = { if (activeFile.isFile) ExtensionLoader.loadAndInit(activeFile) },
+                            )
+                            val activeKeys = com.lagradost.cloudstream3.desktop.repo.ActiveProviderRepository.activeProviderKeys.value
+                            val updatedKeys = activeProviderKeysAfterPluginUninstall(
+                                activeKeys = activeKeys,
+                                targetSourcePaths = pluginSourcePaths,
+                                providers = providerIdentities,
+                            )
+                            if (updatedKeys.size != activeKeys.size) {
+                                com.lagradost.cloudstream3.desktop.repo.ActiveProviderRepository.setActiveProviders(updatedKeys)
+                            }
+
+                            // Step 5: Revoke persistent trust so future fresh re-installs require re-verification
+                            ExtensionLoader.removeTrusted(activeFile, plugin.internalName, manifestName = plugin.name)
+
+                            com.lagradost.common.logging.AppLogger.i("Uninstalled plugin '${plugin.name}' successfully.")
+                        } catch (e: Throwable) {
+                            com.lagradost.common.logging.AppLogger.e("Error uninstalling plugin '${plugin.name}'", e)
+                        }
+                    }
                 }
+                refreshInstalled()
+                pluginRepo.incrementSyncGeneration()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                com.lagradost.common.logging.AppLogger.e("Plugin uninstall failed", failure)
+                com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showError(
+                    "Plugin uninstall failed: " + (failure.message ?: failure.javaClass.simpleName),
+                )
+            } finally {
+                updateState { copy(isUninstalling = false) }
             }
-            refreshInstalled()
-            pluginRepo.incrementSyncGeneration()
-            updateState { copy(isUninstalling = false) }
         }
     }
 
@@ -542,13 +502,26 @@ class ExtensionsViewModel(
     private fun loadLocalPlugin(file: File) {
         viewModelScope.launch(Dispatchers.IO) {
             val targetDir = File(pluginRepo.getExtensionsDir(), "Local_Sandbox")
-            targetDir.mkdirs()
-            val targetFile = File(targetDir, file.name)
-            file.copyTo(targetFile, overwrite = true)
+            val targetFile = File(targetDir, file.name).canonicalFile
             try {
-                ExtensionLoader.loadAndInit(targetFile)
+                require(file.extension.lowercase() in setOf("jar", "cs3")) { "Unsupported local plugin archive" }
+                com.lagradost.cloudstream3.desktop.repo.PluginCandidateTransaction.install(
+                    destination = targetFile,
+                    current = { targetFile.takeIf(File::isFile) },
+                    stagingRoot = com.lagradost.common.platform.PlatformPaths.appDataDir.resolve("plugin-candidates"),
+                    rollbackRoot = pluginRepo.getExtensionsDir(),
+                    download = { candidate, _ -> file.copyTo(candidate) },
+                    validate = com.lagradost.cloudstream3.desktop.pluginworker.PluginProviderWorkerRegistry::validateCandidate,
+                    unload = { ExtensionLoader.unloadPlugin(it.absolutePath) },
+                    activate = { ExtensionLoader.loadAndInit(it) },
+                )
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 com.lagradost.common.logging.AppLogger.e("Error loading local plugin", e)
+                com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showError(
+                    "Local plugin validation failed: " + (e.message ?: e.javaClass.simpleName),
+                )
             }
             refreshInstalled()
             pluginRepo.incrementSyncGeneration()
@@ -558,8 +531,11 @@ class ExtensionsViewModel(
     private fun reloadPluginAfterSettings(file: File, pluginName: String) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                ExtensionLoader.unloadPlugin(file.absolutePath)
-                ExtensionLoader.loadAndInit(file)
+                com.lagradost.cloudstream3.desktop.repo.PluginMutationLock.own(pluginRepo.getExtensionsDir()) {
+                    com.lagradost.cloudstream3.desktop.repo.PluginRecoveryJournal.requireNoPendingRecovery(pluginRepo.getExtensionsDir())
+                    ExtensionLoader.unloadPlugin(file.absolutePath)
+                    ExtensionLoader.loadAndInit(file)
+                }
                 pluginRepo.incrementSyncGeneration()
                 com.lagradost.common.logging.AppLogger.i("Reloaded plugin $pluginName after settings update")
                 com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showSuccess("Reloaded '$pluginName'")

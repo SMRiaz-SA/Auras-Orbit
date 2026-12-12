@@ -94,8 +94,11 @@ import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.HttpDataSource.HttpDataSourceException;
 import androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.SeekParameters;
+import androidx.media3.exoplayer.source.LoadEventInfo;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.source.MediaLoadData;
 import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.source.MergingMediaSource;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
@@ -107,12 +110,12 @@ import androidx.media3.ui.CaptionStyleCompat;
 import androidx.media3.ui.PlayerView;
 
 import com.auras.orbit.OrbitApplication;
+import com.auras.orbit.performance.OrbitStartupDiagnostics;
 import com.auras.orbit.R;
 import com.auras.orbit.artwork.ArtworkRepository;
 import com.auras.orbit.library.LocalLibraryStore;
 import com.auras.orbit.library.LocalLibraryStore.SavedTitle;
 import com.auras.orbit.metadata.TmdbTrailerRepositoryKt;
-import com.auras.orbit.metadata.YouTubeTrailerCommand;
 import com.auras.orbit.providers.Cs3PlaybackHooks;
 import com.auras.orbit.providers.MediaProvider;
 import com.auras.orbit.providers.ProviderBatch;
@@ -259,6 +262,7 @@ public final class OrbitPlayerActivity extends Activity {
                     saveProgress();
                     sendObserverProgress();
                 }
+                maybePreloadNextLinks();
                 if (!request.ephemeral) main.postDelayed(this, PROGRESS_INTERVAL_MS);
             }
         }
@@ -277,6 +281,32 @@ public final class OrbitPlayerActivity extends Activity {
     private int trailerResolutionGeneration;
     private ProviderOperationCoordinator providerOperationCoordinator;
     private ProviderBatch<ProviderLinkResult> providerLinksBatch;
+    private Button skipLinkLoadingButton;
+    private Button queuedSkipLinkLoadingButton;
+    private boolean initialLinkHandoffStarted;
+    private String activeLinkPayload;
+    private MediaProvider activeLinkProvider;
+    private boolean activeLinksFromCache;
+    private boolean refreshedExhaustedLinks;
+    private boolean refreshingExhaustedLinks;
+    private long freshExtractionPosition;
+    private ProviderBatch<ProviderLinkResult> recoveryLinksBatch;
+    private int recoveryGeneration;
+    private String preloadAttemptedEpisode = "";
+    private NextLinkPreload nextLinkPreload;
+
+    private static final class NextLinkPreload {
+        final MediaProvider provider;
+        final String profile, payload;
+        ProviderBatch<ProviderLinkResult> batch;
+        int joinedGeneration;
+        NextLinkPreload(MediaProvider provider, String profile, String payload) {
+            this.provider = provider; this.profile = profile; this.payload = payload;
+        }
+        boolean matches(MediaProvider candidate, String profile, String payload) {
+            return provider == candidate && this.profile.equals(profile) && this.payload.equals(payload);
+        }
+    }
     private int providerResolutionGeneration;
     private boolean providerResolutionTerminal = true;
     private ProviderBatch<ProviderLinkResult> queuedEpisodeLinksBatch;
@@ -305,14 +335,20 @@ public final class OrbitPlayerActivity extends Activity {
     private Cs3PlaybackHooks activeVerifierHooks;
     private ExoPlayer player;
     private DefaultTrackSelector trackSelector;
+    private OrbitStartupDiagnostics.AsyncToken deferredProviderResolutionTrace;
+    private OrbitStartupDiagnostics.AsyncToken firstRenderedFrameTrace;
+    private OrbitStartupDiagnostics.AsyncToken firstStreamLoadTrace;
+    private boolean firstDeferredProviderLinkMarked;
+    private boolean firstStreamLoadCompleted;
+    private boolean firstVideoDecoderInitializedMarked;
+    private boolean firstMediaReadyMarked;
     private LocalLibraryStore libraryStore;
 
     private FrameLayout root;
     private WebView youtubeTrailerWebView;
-    private boolean youtubeTrailerPageLoaded;
-    private final List<YouTubeTrailerCommand> youtubeTrailerQueuedCommands = new ArrayList<>();
-    private Button youtubeTrailerBackButton;
-    private String youtubeTrailerTitle = "Trailer";
+    private FrameLayout youtubeTrailerRoot;
+    private View youtubeTrailerCustomView;
+    private WebChromeClient.CustomViewCallback youtubeTrailerCustomViewCallback;
     private PlayerView playerView;
     private View controlsScrim;
     private LinearLayout topBar;
@@ -412,6 +448,7 @@ public final class OrbitPlayerActivity extends Activity {
     private boolean lastSourceFailed;
     private boolean itemEndHandled;
     private boolean currentEpisodeCompletionRecorded;
+    private boolean continuationCompletionPersisted;
     private boolean queuedEpisodeNaturalEndPending;
     private boolean restoreNextEpisodeFocus;
     private boolean restoreRestartFocus;
@@ -890,6 +927,7 @@ public final class OrbitPlayerActivity extends Activity {
         final boolean saveAtDuration;
         final boolean playWhenReadyOnSuccess;
         boolean playbackStarted;
+        boolean fromCache;
 
         QueuedEpisodeResolution(int generation, PlaybackRequest.QueueItem item, String profileId,
                 MediaProvider provider, boolean fromEpisodeCatalogue,
@@ -914,58 +952,66 @@ public final class OrbitPlayerActivity extends Activity {
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        registerApi33BackCallback();
-        String requestKey = getIntent() == null ? null
-                : getIntent().getStringExtra(PlaybackRequest.EXTRA_REQUEST_KEY);
-        PendingPlayback pending = consumePendingPlayback(requestKey);
-        request = pending == null ? null : pending.request;
-        deferredProviderPlayback = pending == null ? null : pending.deferredProviderPlayback;
-        deferredTrailerPlayback = pending == null ? null : pending.deferredTrailerPlayback;
-        playbackProviderRegistration = pending == null ? null
-                : pending.playbackProviderRegistration != null
-                        ? pending.playbackProviderRegistration
-                        : pending.deferredProviderPlayback == null
-                                ? null : pending.deferredProviderPlayback.provider;
-        releaseUnreferencedSubtitleDocumentGrants();
-        television = isTelevisionDevice();
-        if (!television) {
-            int initialOrientation = getResources().getConfiguration().orientation;
-            returnOrientation = initialOrientation == Configuration.ORIENTATION_LANDSCAPE
-                    ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    : ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT;
-            rememberShellReturnOrientation(returnOrientation);
-            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
-        }
-        hideSystemChrome();
-        if (request == null && deferredProviderPlayback == null && deferredTrailerPlayback == null) {
-            showInvalidRequest();
-            return;
-        }
-        if (!television && isPictureInPictureAvailable(this)) {
-            synchronized (PIP_ACTIVITY_LOCK) {
-                activePipActivity = new WeakReference<>(this);
+        try (OrbitStartupDiagnostics.Section playerInitialization =
+                     OrbitStartupDiagnostics.beginSection(
+                             OrbitStartupDiagnostics.SectionStage.PLAYER_ACTIVITY_INITIALIZATION)) {
+            registerApi33BackCallback();
+            String requestKey = getIntent() == null ? null
+                    : getIntent().getStringExtra(PlaybackRequest.EXTRA_REQUEST_KEY);
+            PendingPlayback pending = consumePendingPlayback(requestKey);
+            request = pending == null ? null : pending.request;
+            deferredProviderPlayback = pending == null ? null : pending.deferredProviderPlayback;
+            deferredTrailerPlayback = pending == null ? null : pending.deferredTrailerPlayback;
+            playbackProviderRegistration = pending == null ? null
+                    : pending.playbackProviderRegistration != null
+                            ? pending.playbackProviderRegistration
+                            : pending.deferredProviderPlayback == null
+                                    ? null : pending.deferredProviderPlayback.provider;
+            releaseUnreferencedSubtitleDocumentGrants();
+            television = isTelevisionDevice();
+            if (!television) {
+                int initialOrientation = getResources().getConfiguration().orientation;
+                returnOrientation = initialOrientation == Configuration.ORIENTATION_LANDSCAPE
+                        ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        : ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT;
+                rememberShellReturnOrientation(returnOrientation);
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
             }
+            hideSystemChrome();
+            if (request == null && deferredProviderPlayback == null && deferredTrailerPlayback == null) {
+                showInvalidRequest();
+                OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage.PLAYER_ACTIVITY_READY);
+                return;
+            }
+            if (!television && isPictureInPictureAvailable(this)) {
+                synchronized (PIP_ACTIVITY_LOCK) {
+                    activePipActivity = new WeakReference<>(this);
+                }
+            }
+            android.app.Application application = getApplication();
+            libraryStore = application instanceof OrbitApplication
+                    ? ((OrbitApplication) application).getLocalLibraryStore()
+                    : new LocalLibraryStore(this);
+            if (deferredProviderPlayback != null) {
+                showProviderResolutionState("Finding links…", true);
+                OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage.PLAYER_ACTIVITY_READY);
+                startDeferredProviderResolution();
+                return;
+            }
+            if (deferredTrailerPlayback != null) {
+                showProviderResolutionState("Finding trailer…", true);
+                OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage.PLAYER_ACTIVITY_READY);
+                startDeferredTrailerResolution();
+                return;
+            }
+            currentSource = request.getDefaultSource();
+            buildPlayerSurface();
+            OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage.PLAYER_ACTIVITY_READY);
+            buildPlayer();
+            loadSource(currentSource, request.initialPositionMs, true);
+            requestDiscoveredSkipSegments();
+            if (!request.ephemeral) main.postDelayed(progressTask, PROGRESS_INTERVAL_MS);
         }
-        android.app.Application application = getApplication();
-        libraryStore = application instanceof OrbitApplication
-                ? ((OrbitApplication) application).getLocalLibraryStore()
-                : new LocalLibraryStore(this);
-        if (deferredProviderPlayback != null) {
-            showProviderResolutionState("Finding links…", true);
-            startDeferredProviderResolution();
-            return;
-        }
-        if (deferredTrailerPlayback != null) {
-            showProviderResolutionState("Finding trailer…", true);
-            startDeferredTrailerResolution();
-            return;
-        }
-        currentSource = request.getDefaultSource();
-        buildPlayerSurface();
-        buildPlayer();
-        loadSource(currentSource, request.initialPositionMs, true);
-        requestDiscoveredSkipSegments();
-        if (!request.ephemeral) main.postDelayed(progressTask, PROGRESS_INTERVAL_MS);
     }
 
     private void hideSystemChrome() {
@@ -1110,6 +1156,22 @@ public final class OrbitPlayerActivity extends Activity {
         TextView detail = text(status, 15, MUTED, false);
         detail.setGravity(Gravity.CENTER);
         message.addView(detail, marginParams(-2, -2, 0, loading ? 0 : 18, 0, 0));
+        skipLinkLoadingButton = null;
+        if (pending != null) {
+            if (loading) {
+                skipLinkLoadingButton = button("Skip Loading (0)", v -> skipInitialLinkDiscovery());
+                skipLinkLoadingButton.setTag("player_skip_link_loading");
+                skipLinkLoadingButton.setEnabled(false);
+                message.addView(skipLinkLoadingButton, marginParams(dp(230), dp(52), 0, 18, 0, 0));
+            } else {
+                Button retry = button("Retry", v -> {
+                    if (!isDeferredProviderContextCurrent()) return;
+                    showProviderResolutionState("Finding links…", true);
+                    startDeferredProviderResolution();
+                });
+                message.addView(retry, marginParams(dp(180), dp(52), 0, 18, 0, 0));
+            }
+        }
         Button back = button("Back", v -> finishPlayback(StopReason.USER_EXIT));
         message.addView(back, marginParams(dp(180), dp(52), 0, 22, 0, 0));
         root.addView(message, new FrameLayout.LayoutParams(-1, -1));
@@ -1179,8 +1241,6 @@ public final class OrbitPlayerActivity extends Activity {
         }
         try {
             trailerResolutionTask = null;
-            youtubeTrailerTitle = pending.media == null || TextUtils.isEmpty(pending.media.title)
-                    ? "Trailer" : pending.media.title;
             showYouTubeTrailerPlayer(videos);
             deferredTrailerPlayback = null;
             trailerResolutionGeneration++;
@@ -1195,19 +1255,10 @@ public final class OrbitPlayerActivity extends Activity {
         destroyYouTubeTrailerWebView();
         FrameLayout playerRoot = new FrameLayout(this);
         playerRoot.setBackgroundColor(SCREEN);
-        LinearLayout screen = new LinearLayout(this);
-        screen.setOrientation(LinearLayout.VERTICAL);
-        screen.setBackgroundColor(SCREEN);
-        LinearLayout header = createYouTubeTrailerHeader();
-        screen.addView(header, new LinearLayout.LayoutParams(-1, dp(television ? 76 : 58)));
-        FrameLayout content = new FrameLayout(this);
-        screen.addView(content, new LinearLayout.LayoutParams(-1, 0, 1f));
-        playerRoot.addView(screen, new FrameLayout.LayoutParams(-1, -1));
 
         WebView webView = new WebView(this);
         youtubeTrailerWebView = webView;
-        youtubeTrailerPageLoaded = false;
-        youtubeTrailerQueuedCommands.clear();
+        youtubeTrailerRoot = playerRoot;
         root = playerRoot;
         webView.setBackgroundColor(SCREEN);
         webView.setFocusable(true);
@@ -1222,15 +1273,6 @@ public final class OrbitPlayerActivity extends Activity {
         settings.setSupportMultipleWindows(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         webView.setWebViewClient(new WebViewClient() {
-            @Override public void onPageFinished(WebView view, String url) {
-                if (view != youtubeTrailerWebView) return;
-                youtubeTrailerPageLoaded = true;
-                for (YouTubeTrailerCommand command : youtubeTrailerQueuedCommands) {
-                    evaluateYouTubeTrailerCommand(view, command);
-                }
-                youtubeTrailerQueuedCommands.clear();
-            }
-
             @Override public boolean shouldOverrideUrlLoading(WebView view,
                     WebResourceRequest request) {
                 return request.isForMainFrame()
@@ -1258,9 +1300,25 @@ public final class OrbitPlayerActivity extends Activity {
         });
         webView.setWebChromeClient(new WebChromeClient() {
             @Override public void onShowCustomView(View view, CustomViewCallback callback) {
-                if (callback != null) {
-                    try { callback.onCustomViewHidden(); } catch (RuntimeException ignored) { }
+                FrameLayout container = youtubeTrailerRoot;
+                if (view == null || container == null
+                        || youtubeTrailerCustomView != null) {
+                    if (callback != null) {
+                        try { callback.onCustomViewHidden(); } catch (RuntimeException ignored) { }
+                    }
+                    return;
                 }
+                if (view.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) view.getParent()).removeView(view);
+                }
+                youtubeTrailerCustomView = view;
+                youtubeTrailerCustomViewCallback = callback;
+                container.addView(view, new FrameLayout.LayoutParams(-1, -1));
+                hideSystemChrome();
+            }
+
+            @Override public void onHideCustomView() {
+                hideYouTubeTrailerCustomView();
             }
 
             @Override public boolean onCreateWindow(WebView view, boolean isDialog,
@@ -1268,82 +1326,13 @@ public final class OrbitPlayerActivity extends Activity {
                 return false;
             }
         });
-        YouTubeTrailerViewport viewport = new YouTubeTrailerViewport(this);
-        viewport.setTag("youtube_trailer_viewport");
-        viewport.setBackgroundColor(Color.BLACK);
-        viewport.addView(webView, new FrameLayout.LayoutParams(-1, -1));
-        content.addView(viewport, new FrameLayout.LayoutParams(
-                -2, -2, Gravity.CENTER));
+        playerRoot.addView(webView, new FrameLayout.LayoutParams(-1, -1));
         setContentView(playerRoot);
-        webView.loadDataWithBaseURL(TmdbTrailerRepositoryKt.YOUTUBE_TRAILER_PAGE_BASE_ORIGIN,
-                TmdbTrailerRepositoryKt.createYouTubeTrailerEmbedHtml(videos),
+        String trailerAppOrigin = "https://" + getPackageName() + "/";
+        webView.loadDataWithBaseURL(trailerAppOrigin,
+                TmdbTrailerRepositoryKt.createYouTubeTrailerEmbedHtml(videos, trailerAppOrigin),
                 "text/html", "UTF-8", null);
-        if (television && youtubeTrailerBackButton != null) youtubeTrailerBackButton.requestFocus();
-        else webView.requestFocus();
-    }
-
-    private LinearLayout createYouTubeTrailerHeader() {
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setBackgroundColor(SURFACE);
-        header.setPadding(dp(television ? 24 : 12), 0, dp(television ? 24 : 12), 0);
-
-        Button back = createYouTubeTrailerBackButton();
-        youtubeTrailerBackButton = back;
-        if (television) {
-            header.addView(back, new LinearLayout.LayoutParams(dp(112), dp(48)));
-            ImageView brandMark = new ImageView(this);
-            brandMark.setImageResource(R.drawable.auras_orbit_mark);
-            brandMark.setContentDescription("Auras Orbit");
-            brandMark.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            LinearLayout.LayoutParams markParams = new LinearLayout.LayoutParams(dp(36), dp(36));
-            markParams.leftMargin = dp(18);
-            header.addView(brandMark, markParams);
-            header.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-            TextView title = text(youtubeTrailerTitle, 20, TEXT, true);
-            title.setTag("youtube_trailer_title");
-            title.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-            title.setMaxLines(1);
-            title.setEllipsize(TextUtils.TruncateAt.END);
-            title.setContentDescription("Trailer: " + youtubeTrailerTitle);
-            header.addView(title, new LinearLayout.LayoutParams(
-                    Math.min(dp(420), getResources().getDisplayMetrics().widthPixels / 2), -1));
-        } else {
-            FrameLayout phoneHeader = new FrameLayout(this);
-            phoneHeader.setClipChildren(false);
-            phoneHeader.setClipToPadding(false);
-            FrameLayout.LayoutParams backParams = new FrameLayout.LayoutParams(
-                    dp(48), dp(48), Gravity.START | Gravity.CENTER_VERTICAL);
-            phoneHeader.addView(back, backParams);
-            TextView title = text(youtubeTrailerTitle, 17, TEXT, true);
-            title.setTag("youtube_trailer_title");
-            title.setGravity(Gravity.CENTER);
-            title.setSingleLine(true);
-            title.setEllipsize(TextUtils.TruncateAt.END);
-            title.setContentDescription("Trailer: " + youtubeTrailerTitle);
-            FrameLayout.LayoutParams titleParams = new FrameLayout.LayoutParams(
-                    -1, -1, Gravity.CENTER);
-            titleParams.leftMargin = dp(60);
-            titleParams.rightMargin = dp(60);
-            phoneHeader.addView(title, titleParams);
-            header.addView(phoneHeader, new LinearLayout.LayoutParams(-1, -1));
-        }
-        return header;
-    }
-
-    private Button createYouTubeTrailerBackButton() {
-        Button back = button(television ? "‹  Back" : "‹",
-                v -> finishPlayback(StopReason.USER_EXIT));
-        back.setTag("youtube_trailer_back");
-        back.setContentDescription("Back to title page");
-        back.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        back.setTextSize(television ? 16 : 28);
-        back.setMinWidth(dp(48));
-        back.setMinHeight(dp(48));
-        back.setPadding(0, 0, 0, 0);
-        back.setGravity(Gravity.CENTER);
-        return back;
+        webView.requestFocus();
     }
 
     private void showYouTubeTrailerUnavailable() {
@@ -1354,29 +1343,34 @@ public final class OrbitPlayerActivity extends Activity {
         message.setGravity(Gravity.CENTER);
         message.setOrientation(LinearLayout.VERTICAL);
         message.setPadding(dp(24), dp(24), dp(24), dp(24));
-        TextView heading = text(youtubeTrailerTitle, 22, TEXT, true);
-        TextView detail = text("This trailer is unavailable. Press Back to return.", 15, MUTED, false);
+        TextView detail = text("This trailer is unavailable. Press Back to return.", 18, TEXT, false);
         detail.setGravity(Gravity.CENTER);
-        message.addView(heading);
-        message.addView(detail, marginParams(-2, -2, 0, 12, 0, 18));
-        Button back = button("Back", v -> finishPlayback(StopReason.USER_EXIT));
-        back.setTag("youtube_trailer_back");
-        message.addView(back, new LinearLayout.LayoutParams(dp(180), dp(52)));
+        message.addView(detail, marginParams(-2, -2, 0, 0, 0, 0));
         root.addView(message, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
-        back.requestFocus();
+    }
+
+    private void hideYouTubeTrailerCustomView() {
+        View customView = youtubeTrailerCustomView;
+        WebChromeClient.CustomViewCallback callback = youtubeTrailerCustomViewCallback;
+        youtubeTrailerCustomView = null;
+        youtubeTrailerCustomViewCallback = null;
+        if (customView != null && customView.getParent() instanceof ViewGroup) {
+            ((ViewGroup) customView.getParent()).removeView(customView);
+        }
+        if (callback != null) {
+            try { callback.onCustomViewHidden(); } catch (RuntimeException ignored) { }
+        }
+        WebView webView = youtubeTrailerWebView;
+        if (webView != null) webView.requestFocus();
+        hideSystemChrome();
     }
 
     private void destroyYouTubeTrailerWebView() {
+        hideYouTubeTrailerCustomView();
         WebView webView = youtubeTrailerWebView;
         youtubeTrailerWebView = null;
-        youtubeTrailerPageLoaded = false;
-        youtubeTrailerQueuedCommands.clear();
-        Button trailerBack = youtubeTrailerBackButton;
-        youtubeTrailerBackButton = null;
-        if (trailerBack != null && trailerBack.getParent() instanceof ViewGroup) {
-            ((ViewGroup) trailerBack.getParent()).removeView(trailerBack);
-        }
+        youtubeTrailerRoot = null;
         if (webView == null) return;
         webView.setWebChromeClient(null);
         webView.setWebViewClient(null);
@@ -1388,55 +1382,6 @@ public final class OrbitPlayerActivity extends Activity {
         try { webView.loadUrl("about:blank"); } catch (RuntimeException ignored) { }
         try { webView.removeAllViews(); } catch (RuntimeException ignored) { }
         try { webView.destroy(); } catch (RuntimeException ignored) { }
-    }
-
-    private void dispatchYouTubeTrailerCommand(YouTubeTrailerCommand command) {
-        WebView webView = youtubeTrailerWebView;
-        if (webView == null || command == null) return;
-        if (!youtubeTrailerPageLoaded) {
-            if (youtubeTrailerQueuedCommands.size() < 8) youtubeTrailerQueuedCommands.add(command);
-        } else {
-            evaluateYouTubeTrailerCommand(webView, command);
-        }
-    }
-
-    private void evaluateYouTubeTrailerCommand(WebView webView,
-            YouTubeTrailerCommand command) {
-        if (webView == null || command == null || webView != youtubeTrailerWebView) return;
-        webView.evaluateJavascript(
-                TmdbTrailerRepositoryKt.createYouTubeTrailerCommandScript(command), null);
-    }
-
-    private boolean dispatchYouTubeTrailerKeyEvent(KeyEvent event) {
-        if (event == null || (event.getAction() != KeyEvent.ACTION_DOWN
-                && event.getAction() != KeyEvent.ACTION_UP)) return false;
-        Button trailerBack = youtubeTrailerBackButton;
-        if (trailerBack != null) {
-            int keyCode = event.getKeyCode();
-            if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                    if (keyCode == KeyEvent.KEYCODE_DPAD_UP) trailerBack.requestFocus();
-                    else if (trailerBack.hasFocus()) {
-                        if (youtubeTrailerWebView != null) youtubeTrailerWebView.requestFocus();
-                    }
-                }
-                return true;
-            }
-            if (trailerBack.hasFocus()
-                    && (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                    trailerBack.performClick();
-                }
-                return true;
-            }
-        }
-        YouTubeTrailerCommand command =
-                TmdbTrailerRepositoryKt.youtubeTrailerCommandForKeyCode(event.getKeyCode());
-        if (command == null) return false;
-        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-            dispatchYouTubeTrailerCommand(command);
-        }
-        return true;
     }
 
     private void showDeferredTrailerResolutionError(int generation,
@@ -1526,14 +1471,28 @@ public final class OrbitPlayerActivity extends Activity {
             return;
         }
         final int generation = ++providerResolutionGeneration;
+        initialLinkHandoffStarted = false;
         providerResolutionTerminal = false;
+        firstDeferredProviderLinkMarked = false;
+        deferredProviderResolutionTrace = OrbitStartupDiagnostics.beginAsync(
+                OrbitStartupDiagnostics.AsyncStage.PLAYER_PROVIDER_LINK_RESOLUTION);
         try {
+            if (cacheableMedia(pending.media)) {
+                ProviderOutcome<ProviderLinkResult> cached = providerOperationCoordinator.cachedPlaybackOutcome(
+                        pending.provider, pending.profileId, pending.providerItemId, true);
+                if (cached != null && initialPlayableSourceCount(cached.value) > 0) {
+                    activeLinksFromCache = true;
+                    completeInitialLinkDiscovery(false, cached);
+                    return;
+                }
+            }
             long timeoutMs = ProviderOperationCoordinator.boundedLinkResolutionTimeoutMs(
                     pending.provider);
             providerLinksBatch = providerOperationCoordinator.loadLinksProgressively(
                     pending.provider, pending.providerItemId, false, timeoutMs, outcomes -> main.post(() ->
                             onDeferredProviderLinksChanged(generation, outcomes)));
         } catch (RuntimeException error) {
+            finishDeferredProviderResolutionTrace();
             providerLinksBatch = null;
             providerResolutionTerminal = true;
             if (request == null) {
@@ -1566,6 +1525,7 @@ public final class OrbitPlayerActivity extends Activity {
         ProviderOutcome<ProviderLinkResult> outcome = outcomes == null || outcomes.isEmpty()
                 ? null : outcomes.get(0);
         if (!isDeferredProviderContextCurrent()) {
+            finishDeferredProviderResolutionTrace();
             providerResolutionTerminal = true;
             if (providerLinksBatch != null) providerLinksBatch.close();
             providerLinksBatch = null;
@@ -1575,24 +1535,127 @@ public final class OrbitPlayerActivity extends Activity {
             else showStatus(message);
             return;
         }
-        if (outcome != null && outcome.value != null) {
-            try {
-                consumeProviderLinkSnapshot(outcome.value);
-            } catch (RuntimeException ignored) {
-                // An invalid optional candidate must not replace a source already in playback.
+        if (initialLinkHandoffStarted) return;
+        if (outcome != null && outcome.status == ProviderOutcome.Status.LOADING) {
+            int count = initialPlayableSourceCount(outcome.value);
+            updateSkipLinkButton(skipLinkLoadingButton, count);
+            if (count > 0 && !firstDeferredProviderLinkMarked) {
+                firstDeferredProviderLinkMarked = true;
+                OrbitStartupDiagnostics.mark(
+                        OrbitStartupDiagnostics.InstantStage.PLAYER_FIRST_PROVIDER_LINK);
             }
-        }
-        if (outcome != null && outcome.status == ProviderOutcome.Status.LOADING) return;
-
-        providerResolutionTerminal = true;
-        providerLinksBatch = null;
-        deferredProviderPlayback = null;
-        if (request == null) {
-            showProviderResolutionState(
-                    "No playable links available. Choose another source or press Back to exit.", false);
             return;
         }
-        if (sourceFailoverPending) continueSourceFailover();
+        completeInitialLinkDiscovery(false, outcome);
+    }
+
+    private static boolean cacheableMedia(PlaybackRequest.MediaMetadata media) {
+        return media != null && ("MOVIE".equalsIgnoreCase(media.mediaType)
+                || "SERIES".equalsIgnoreCase(media.mediaType));
+    }
+
+    private void rememberPlaybackLinks(MediaProvider provider, String profile, String payload,
+            ProviderOutcome<ProviderLinkResult> outcome) {
+        if (providerOperationCoordinator == null || outcome == null || outcome.value == null
+                || outcome.status == ProviderOutcome.Status.CANCELLED) return;
+        providerOperationCoordinator.playbackLinkCache().put(provider, profile, payload,
+                outcome.value, outcome.status == ProviderOutcome.Status.SUCCESS,
+                SystemClock.elapsedRealtime());
+    }
+
+    private int initialPlayableSourceCount(ProviderLinkResult result) {
+        DeferredProviderPlayback pending = deferredProviderPlayback;
+        if (pending == null || result == null) return 0;
+        try {
+            return PlaybackRequest.fromProviderLinkResult(pending.profileId, "", pending.media,
+                    pending.episode, result, pending.provider.descriptor().name,
+                    pending.initialPositionMs, pending.queue).sources.size();
+        } catch (RuntimeException invalid) { return 0; }
+    }
+
+    private void updateSkipLinkButton(Button button, int count) {
+        if (button == null) return;
+        boolean becameAvailable = count > 0 && !button.isEnabled();
+        button.setText("Skip Loading (" + count + ")");
+        button.setEnabled(count > 0);
+        if (becameAvailable && television) button.requestFocus();
+    }
+
+    private void skipInitialLinkDiscovery() {
+        if (initialLinkHandoffStarted || !isDeferredProviderContextCurrent()
+                || providerLinksBatch == null) return;
+        List<ProviderOutcome<ProviderLinkResult>> snapshot = providerLinksBatch.snapshot();
+        ProviderOutcome<ProviderLinkResult> latest = snapshot.isEmpty() ? null : snapshot.get(0);
+        if (latest == null || initialPlayableSourceCount(latest.value) == 0) return;
+        completeInitialLinkDiscovery(true, latest);
+    }
+
+    private void completeInitialLinkDiscovery(boolean skipped,
+            ProviderOutcome<ProviderLinkResult> outcome) {
+        if (initialLinkHandoffStarted || !isDeferredProviderContextCurrent()) return;
+        initialLinkHandoffStarted = true;
+        providerResolutionGeneration++;
+        ProviderBatch<ProviderLinkResult> batch = providerLinksBatch;
+        providerLinksBatch = null;
+        if (batch != null) {
+            List<ProviderOutcome<ProviderLinkResult>> frozen = batch.closeAndSnapshot();
+            if (!frozen.isEmpty()) outcome = frozen.get(0);
+        }
+        if (skipped) cancelDeferredProviderResolutionTrace();
+        else finishDeferredProviderResolutionTrace();
+        providerResolutionTerminal = true;
+        if (outcome != null && outcome.status != ProviderOutcome.Status.CANCELLED
+                && initialPlayableSourceCount(outcome.value) > 0) {
+            DeferredProviderPlayback pending = deferredProviderPlayback;
+            if (cacheableMedia(pending.media) && !activeLinksFromCache) {
+                rememberPlaybackLinks(pending.provider, pending.profileId, pending.providerItemId, outcome);
+            }
+            activeLinkPayload = pending.providerItemId;
+            activeLinkProvider = pending.provider;
+            refreshedExhaustedLinks = false;
+            consumeProviderLinkSnapshot(outcome.value);
+        }
+        if (request != null) {
+            deferredProviderPlayback = null;
+            skipLinkLoadingButton = null;
+        } else {
+            showProviderResolutionState("No playable links available. Retry or press Back to exit.", false);
+        }
+    }
+
+    private void finishDeferredProviderResolutionTrace() {
+        OrbitStartupDiagnostics.AsyncToken token = deferredProviderResolutionTrace;
+        deferredProviderResolutionTrace = null;
+        if (token != null) token.finish();
+    }
+
+    private void cancelDeferredProviderResolutionTrace() {
+        if (deferredProviderResolutionTrace != null && !providerResolutionTerminal) {
+            OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                    .PLAYER_PROVIDER_LINK_RESOLUTION_CANCELLED);
+        }
+        finishDeferredProviderResolutionTrace();
+    }
+
+    private void finishFirstRenderedFrameTrace() {
+        OrbitStartupDiagnostics.AsyncToken token = firstRenderedFrameTrace;
+        firstRenderedFrameTrace = null;
+        if (token != null) {
+            OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                    .PLAYER_FIRST_RENDERED_FRAME_CANCELLED);
+            token.finish();
+        }
+    }
+
+    private void finishFirstStreamLoadTrace(OrbitStartupDiagnostics.InstantStage outcome) {
+        OrbitStartupDiagnostics.AsyncToken token = firstStreamLoadTrace;
+        firstStreamLoadTrace = null;
+        if (token == null) return;
+        if (outcome == OrbitStartupDiagnostics.InstantStage.PLAYER_FIRST_STREAM_LOAD_COMPLETED) {
+            firstStreamLoadCompleted = true;
+        }
+        OrbitStartupDiagnostics.mark(outcome);
+        token.finish();
     }
 
     private void consumeProviderLinkSnapshot(ProviderLinkResult result) {
@@ -1608,6 +1671,7 @@ public final class OrbitPlayerActivity extends Activity {
             } catch (IllegalArgumentException noPlayableCandidateYet) {
                 return;
             }
+            SourcePreferences.apply(this, firstRequest);
             firstRequest.activateProviderHooks(providerOperationCoordinator);
             request = firstRequest;
             currentSource = request.getDefaultSource();
@@ -2273,11 +2337,81 @@ public final class OrbitPlayerActivity extends Activity {
                 .setTrackSelector(trackSelector)
                 .build();
         playerView.setPlayer(player);
+        player.addAnalyticsListener(new AnalyticsListener() {
+            @Override public void onLoadStarted(AnalyticsListener.EventTime eventTime,
+                    LoadEventInfo loadEventInfo, MediaLoadData mediaLoadData, int retryCount) {
+                if (mediaLoadData == null
+                        || (mediaLoadData.dataType != C.DATA_TYPE_MEDIA
+                                && mediaLoadData.dataType != C.DATA_TYPE_MANIFEST)
+                        || firstStreamLoadCompleted || firstStreamLoadTrace != null) {
+                    return;
+                }
+                OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                        .PLAYER_FIRST_STREAM_LOAD_STARTED);
+                firstStreamLoadTrace = OrbitStartupDiagnostics.beginAsync(
+                        OrbitStartupDiagnostics.AsyncStage.PLAYER_FIRST_STREAM_LOAD);
+            }
+
+            @Override public void onLoadCompleted(AnalyticsListener.EventTime eventTime,
+                    LoadEventInfo loadEventInfo, MediaLoadData mediaLoadData) {
+                if (mediaLoadData != null
+                        && (mediaLoadData.dataType == C.DATA_TYPE_MEDIA
+                                || mediaLoadData.dataType == C.DATA_TYPE_MANIFEST)) {
+                    finishFirstStreamLoadTrace(OrbitStartupDiagnostics.InstantStage
+                            .PLAYER_FIRST_STREAM_LOAD_COMPLETED);
+                }
+            }
+
+            @Override public void onLoadCanceled(AnalyticsListener.EventTime eventTime,
+                    LoadEventInfo loadEventInfo, MediaLoadData mediaLoadData) {
+                if (mediaLoadData != null
+                        && (mediaLoadData.dataType == C.DATA_TYPE_MEDIA
+                                || mediaLoadData.dataType == C.DATA_TYPE_MANIFEST)) {
+                    finishFirstStreamLoadTrace(OrbitStartupDiagnostics.InstantStage
+                            .PLAYER_FIRST_STREAM_LOAD_CANCELLED);
+                }
+            }
+
+            @Override public void onLoadError(AnalyticsListener.EventTime eventTime,
+                    LoadEventInfo loadEventInfo, MediaLoadData mediaLoadData, IOException error,
+                    boolean wasCanceled) {
+                if (mediaLoadData != null
+                        && (mediaLoadData.dataType == C.DATA_TYPE_MEDIA
+                                || mediaLoadData.dataType == C.DATA_TYPE_MANIFEST)) {
+                    finishFirstStreamLoadTrace(wasCanceled
+                            ? OrbitStartupDiagnostics.InstantStage.PLAYER_FIRST_STREAM_LOAD_CANCELLED
+                            : OrbitStartupDiagnostics.InstantStage.PLAYER_FIRST_STREAM_LOAD_FAILED);
+                }
+            }
+
+            @Override public void onVideoDecoderInitialized(AnalyticsListener.EventTime eventTime,
+                    String decoderName, long initializedTimestampMs, long initializationDurationMs) {
+                if (firstVideoDecoderInitializedMarked) return;
+                firstVideoDecoderInitializedMarked = true;
+                OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                        .PLAYER_VIDEO_DECODER_INITIALIZED);
+                OrbitStartupDiagnostics.setCounter(OrbitStartupDiagnostics.CounterStage
+                        .PLAYER_VIDEO_DECODER_INITIALIZATION_MS, initializationDurationMs);
+            }
+
+            @Override public void onRenderedFirstFrame(AnalyticsListener.EventTime eventTime,
+                    Object output, long renderTimeMs) {
+                OrbitStartupDiagnostics.AsyncToken token = firstRenderedFrameTrace;
+                firstRenderedFrameTrace = null;
+                if (token != null) token.finish();
+            }
+        });
         player.addListener(new Player.Listener() {
             @Override public void onPlaybackStateChanged(int playbackState) {
                 if (playbackState == Player.STATE_BUFFERING) {
+                    cancelNextLinkPreload();
                     showStatus(PlaybackStatusMessages.sourceLoadingMessage(retryingSourceFailureMessage));
                 } else if (playbackState == Player.STATE_READY) {
+                    if (!firstMediaReadyMarked) {
+                        firstMediaReadyMarked = true;
+                        OrbitStartupDiagnostics.mark(
+                                OrbitStartupDiagnostics.InstantStage.PLAYER_MEDIA_READY);
+                    }
                     pendingSourceFailureMessage = null;
                     retryingSourceFailureMessage = null;
                     hideStatus();
@@ -2324,6 +2458,7 @@ public final class OrbitPlayerActivity extends Activity {
                 if (!isPlayerErrorForCurrentSource()) return;
                 if (playerErrorHandledForCurrentLoad) return;
                 playerErrorHandledForCurrentLoad = true;
+                cancelNextLinkPreload();
                 if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
                         && recoverBehindLiveWindow()) return;
                 if (!selectedExternalAudioTrackId.isEmpty()) {
@@ -2654,6 +2789,10 @@ public final class OrbitPlayerActivity extends Activity {
             externalAudioTrackGroup = null;
             pendingExternalAudioTrackSelection = false;
         }
+        if (firstRenderedFrameTrace == null) {
+            firstRenderedFrameTrace = OrbitStartupDiagnostics.beginAsync(
+                    OrbitStartupDiagnostics.AsyncStage.PLAYER_FIRST_RENDERED_FRAME);
+        }
         player.setMediaSource(mediaSource, safePosition);
         player.prepare();
         player.setPlayWhenReady(playWhenReady);
@@ -2733,6 +2872,11 @@ public final class OrbitPlayerActivity extends Activity {
             setControlsVisible(true);
             return;
         }
+        if (tryRefreshExhaustedCachedLinks()) return;
+        if (providerOperationCoordinator != null && request != null && activeLinkProvider != null) {
+            providerOperationCoordinator.playbackLinkCache().invalidate(activeLinkProvider,
+                    request.profileId, activeLinkPayload);
+        }
         sourceFailoverPending = false;
         pendingSourceFailoverPositionMs = 0L;
         pendingSourceFailureMessage = null;
@@ -2741,6 +2885,124 @@ public final class OrbitPlayerActivity extends Activity {
         showStatus("No playable links available. Choose another source or press Back to exit.");
         setControlsVisible(true);
         notifyObserverError();
+    }
+
+    private boolean tryRefreshExhaustedCachedLinks() {
+        if (request == null || !activeLinksFromCache || refreshedExhaustedLinks
+                || refreshingExhaustedLinks || providerOperationCoordinator == null
+                || activeLinkProvider == null || TextUtils.isEmpty(activeLinkPayload)
+                || !isCurrentProviderRegistration(activeLinkProvider, request.profileId)) return false;
+        refreshedExhaustedLinks = true;
+        refreshingExhaustedLinks = true;
+        cancelNextLinkPreload();
+        providerOperationCoordinator.playbackLinkCache().invalidate(activeLinkProvider,
+                request.profileId, activeLinkPayload);
+        freshExtractionPosition = pendingSourceFailoverPositionMs;
+        final PlaybackRequest expected = request;
+        final int generation = ++recoveryGeneration;
+        showStatus("Refreshing expired sources…");
+        try {
+            recoveryLinksBatch = providerOperationCoordinator.loadLinksProgressively(
+                    activeLinkProvider, activeLinkPayload, false,
+                    ProviderOperationCoordinator.boundedLinkResolutionTimeoutMs(activeLinkProvider),
+                    outcomes -> main.post(() -> finishRecoveryLinks(expected, generation, outcomes)));
+            return true;
+        } catch (RuntimeException unavailable) {
+            refreshingExhaustedLinks = false;
+            return false;
+        }
+    }
+
+    private void finishRecoveryLinks(PlaybackRequest expected, int generation,
+            List<ProviderOutcome<ProviderLinkResult>> outcomes) {
+        if (generation != recoveryGeneration || request != expected || isFinishing() || isDestroyed()) return;
+        ProviderOutcome<ProviderLinkResult> outcome = outcomes == null || outcomes.isEmpty()
+                ? null : outcomes.get(0);
+        if (outcome != null && outcome.status == ProviderOutcome.Status.LOADING) return;
+        if (recoveryLinksBatch != null) recoveryLinksBatch.close();
+        recoveryLinksBatch = null;
+        refreshingExhaustedLinks = false;
+        activeLinksFromCache = false;
+        if (outcome != null && outcome.status != ProviderOutcome.Status.CANCELLED
+                && outcome.value != null && isCurrentProviderRegistration(activeLinkProvider, expected.profileId)) {
+            PlaybackRequest fresh;
+            try {
+                fresh = PlaybackRequest.fromProviderLinkResult(expected.profileId, expected.observerKey,
+                        expected.media, expected.episode, outcome.value, activeLinkProvider.descriptor().name,
+                        freshExtractionPosition, expected.queue).withEpisodeCatalogue(expected.episodeCatalogue);
+                SourcePreferences.apply(this, fresh);
+                fresh.activateProviderHooks(providerOperationCoordinator);
+            } catch (RuntimeException invalid) { fresh = null; }
+            if (fresh != null) {
+                rememberPlaybackLinks(activeLinkProvider, expected.profileId, activeLinkPayload, outcome);
+                expected.closeProviderHooks();
+                request = fresh;
+                attemptedSourceIds.clear();
+                failedSourceIds.clear();
+                sourceFailoverPending = false;
+                pendingSourceFailoverPositionMs = 0L;
+                pendingSourceFailureMessage = null;
+                currentSource = fresh.getDefaultSource();
+                refreshProviderSourceLabels();
+                loadSource(currentSource, freshExtractionPosition, activityResumed);
+                return;
+            }
+        }
+        continueSourceFailover();
+    }
+
+    private void cancelRecoveryLinks() {
+        recoveryGeneration++;
+        if (recoveryLinksBatch != null) recoveryLinksBatch.close();
+        recoveryLinksBatch = null;
+        refreshingExhaustedLinks = false;
+    }
+
+    private void maybePreloadNextLinks() {
+        if (request == null || player == null || !activityResumed || !player.isPlaying()
+                || player.getPlaybackState() != Player.STATE_READY || queuedEpisodeResolution != null
+                || sourceFailoverPending || refreshingExhaustedLinks || nextLinkPreload != null
+                || request.ephemeral || request.queue.isEmpty() || providerOperationCoordinator == null) return;
+        long duration = player.getDuration();
+        if (duration < 30_000L || player.getCurrentPosition() < duration - duration / 5L) return;
+        PlaybackRequest.QueueItem next = request.queue.get(0);
+        if (!next.isLazy() || request.episode.id.equals(preloadAttemptedEpisode)) return;
+        MediaProvider provider = currentProviderForQueuedEpisode(next, request.profileId);
+        if (provider == null) return;
+        preloadAttemptedEpisode = request.episode.id;
+        if (providerOperationCoordinator.cachedPlaybackOutcome(provider, request.profileId,
+                next.providerData, true) != null) return;
+        NextLinkPreload preload = new NextLinkPreload(provider, request.profileId, next.providerData);
+        nextLinkPreload = preload;
+        try {
+            preload.batch = providerOperationCoordinator.loadLinksProgressively(provider,
+                    next.providerData, false, ProviderOperationCoordinator.boundedLinkResolutionTimeoutMs(provider),
+                    outcomes -> main.post(() -> onPreloadedLinks(preload, outcomes)));
+        } catch (RuntimeException unavailable) {
+            nextLinkPreload = null;
+        }
+    }
+
+    private void onPreloadedLinks(NextLinkPreload preload, List<ProviderOutcome<ProviderLinkResult>> outcomes) {
+        if (preload.joinedGeneration != 0) {
+            onQueuedEpisodeLinksChanged(preload.joinedGeneration, outcomes);
+            return;
+        }
+        if (nextLinkPreload != preload || isFinishing() || isDestroyed()) return;
+        ProviderOutcome<ProviderLinkResult> outcome = outcomes == null || outcomes.isEmpty()
+                ? null : outcomes.get(0);
+        if (outcome != null && outcome.status == ProviderOutcome.Status.LOADING) return;
+        if (request != null && request.profileId.equals(preload.profile)
+                && isCurrentProviderRegistration(preload.provider, preload.profile)) {
+            rememberPlaybackLinks(preload.provider, preload.profile, preload.payload, outcome);
+        }
+        cancelNextLinkPreload();
+    }
+
+    private void cancelNextLinkPreload() {
+        NextLinkPreload preload = nextLinkPreload;
+        nextLinkPreload = null;
+        if (preload != null && preload.batch != null) preload.batch.close();
     }
 
     private void onCurrentItemEnded() {
@@ -2774,6 +3036,7 @@ public final class OrbitPlayerActivity extends Activity {
             return;
         }
         if (!selectedNextPrompt) recordCurrentEpisodeCompletion();
+        else persistContinuationCompletion();
         beginQueuedEpisodeAdvance(selectedNextPrompt, selectedNextPrompt);
     }
 
@@ -2805,6 +3068,12 @@ public final class OrbitPlayerActivity extends Activity {
             PlaybackRequest nextRequest;
             try {
                 nextRequest = request.startNext(next);
+                cancelNextLinkPreload();
+                cancelRecoveryLinks();
+                activeLinkProvider = null;
+                activeLinkPayload = null;
+                activeLinksFromCache = false;
+                preloadAttemptedEpisode = "";
             } catch (RuntimeException invalidQueueItem) {
                 showNextEpisodeUnavailable(next);
                 return;
@@ -2826,6 +3095,7 @@ public final class OrbitPlayerActivity extends Activity {
             return;
         }
         cancelInitialProviderLinkResolutionForEpisodeTransition();
+        cancelRecoveryLinks();
         final int generation = ++queuedEpisodeResolutionGeneration;
         queuedEpisodeNaturalEndPending = false;
         QueuedEpisodeResolution resolution = new QueuedEpisodeResolution(generation, next,
@@ -2836,7 +3106,26 @@ public final class OrbitPlayerActivity extends Activity {
         if (promptButton != null) promptButton.setEnabled(false);
         showStatus("Finding links for " + safeLabel(next.episode.title.isEmpty()
                 ? next.media.title : next.episode.title) + "…");
+        showQueuedSkipLinkButton();
         try {
+            ProviderOutcome<ProviderLinkResult> cached = providerOperationCoordinator.cachedPlaybackOutcome(
+                    provider, request.profileId, next.providerData, true);
+            if (cached != null && queuedPlayableSourceCount(resolution, cached.value) > 0) {
+                cancelNextLinkPreload();
+                resolution.fromCache = true;
+                completeQueuedLinkDiscovery(resolution, cached);
+                return;
+            }
+            NextLinkPreload preload = nextLinkPreload;
+            if (preload != null && preload.batch != null
+                    && preload.matches(provider, request.profileId, next.providerData)) {
+                nextLinkPreload = null;
+                preload.joinedGeneration = generation;
+                queuedEpisodeLinksBatch = preload.batch;
+                onQueuedEpisodeLinksChanged(generation, preload.batch.snapshot());
+                return;
+            }
+            cancelNextLinkPreload();
             long timeoutMs = ProviderOperationCoordinator.boundedLinkResolutionTimeoutMs(provider);
             queuedEpisodeLinksBatch = providerOperationCoordinator.loadLinksProgressively(provider,
                     next.providerData, false, timeoutMs, outcomes -> main.post(() ->
@@ -2844,6 +3133,7 @@ public final class OrbitPlayerActivity extends Activity {
         } catch (RuntimeException unavailable) {
             queuedEpisodeLinksBatch = null;
             queuedEpisodeResolution = null;
+            removeQueuedSkipLinkButton();
             updateNextEpisodeButton();
             if (promptButton != null) promptButton.setEnabled(true);
             restorePlayerAfterEpisodeSelectionFailure(fromEpisodeCatalogue
@@ -2854,6 +3144,7 @@ public final class OrbitPlayerActivity extends Activity {
 
     private void cancelInitialProviderLinkResolutionForEpisodeTransition() {
         if (deferredProviderPlayback == null && providerLinksBatch == null) return;
+        cancelDeferredProviderResolutionTrace();
         providerResolutionGeneration++;
         providerResolutionTerminal = true;
         deferredProviderPlayback = null;
@@ -2929,8 +3220,41 @@ public final class OrbitPlayerActivity extends Activity {
         PlaybackRequest next = resolution.fromEpisodeCatalogue
                 ? request.startCatalogueEpisode(resolution.item, result, providerName, null)
                 : request.startNext(resolution.item, result, providerName, null);
-        next.activateProviderHooks(providerOperationCoordinator);
         return next;
+    }
+
+    private void showQueuedSkipLinkButton() {
+        removeQueuedSkipLinkButton();
+        if (root == null) return;
+        queuedSkipLinkLoadingButton = button("Skip Loading (0)", v -> skipQueuedLinkDiscovery());
+        queuedSkipLinkLoadingButton.setTag("player_skip_queued_link_loading");
+        queuedSkipLinkLoadingButton.setEnabled(false);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(dp(230), dp(52),
+                Gravity.CENTER);
+        root.addView(queuedSkipLinkLoadingButton, params);
+    }
+
+    private void removeQueuedSkipLinkButton() {
+        if (queuedSkipLinkLoadingButton != null && queuedSkipLinkLoadingButton.getParent()
+                instanceof ViewGroup) {
+            ((ViewGroup) queuedSkipLinkLoadingButton.getParent()).removeView(queuedSkipLinkLoadingButton);
+        }
+        queuedSkipLinkLoadingButton = null;
+    }
+
+    private int queuedPlayableSourceCount(QueuedEpisodeResolution resolution, ProviderLinkResult result) {
+        if (result == null) return 0;
+        try { return createQueuedEpisodeRequest(resolution, result).sources.size(); }
+        catch (RuntimeException invalid) { return 0; }
+    }
+
+    private void skipQueuedLinkDiscovery() {
+        QueuedEpisodeResolution resolution = queuedEpisodeResolution;
+        if (!isQueuedEpisodeResolutionCurrent(resolution) || queuedEpisodeLinksBatch == null) return;
+        List<ProviderOutcome<ProviderLinkResult>> snapshot = queuedEpisodeLinksBatch.snapshot();
+        ProviderOutcome<ProviderLinkResult> latest = snapshot.isEmpty() ? null : snapshot.get(0);
+        if (latest == null || queuedPlayableSourceCount(resolution, latest.value) == 0) return;
+        completeQueuedLinkDiscovery(resolution, latest);
     }
 
     private void onQueuedEpisodeLinksChanged(int generation,
@@ -2947,48 +3271,54 @@ public final class OrbitPlayerActivity extends Activity {
             showStatus("The active profile or provider changed. Choose another title to continue.");
             return;
         }
-        if (outcome != null && outcome.value != null) {
-            if (!resolution.playbackStarted) {
-                PlaybackRequest nextRequest = null;
-                try {
-                    nextRequest = createQueuedEpisodeRequest(resolution, outcome.value);
-                } catch (RuntimeException notPlayableYet) {
-                    // Progressive providers may publish metadata-only snapshots before links.
-                }
-                if (nextRequest != null) {
-                    commitQueuedEpisodeAdvance(resolution.item, nextRequest,
-                            resolution.completeCurrentOnSuccess, resolution.saveAtDuration,
-                            resolution.playWhenReadyOnSuccess);
-                    resolution.playbackStarted = true;
-                }
-            } else if (!queuedEpisodeNaturalEndPending) {
-                try {
-                    mergeQueuedEpisodeLinkSnapshot(resolution, outcome.value);
-                } catch (RuntimeException invalidOptionalSnapshot) {
-                    // Keep already published sources usable if a later snapshot is malformed.
-                }
-            }
+        if (outcome != null && outcome.status == ProviderOutcome.Status.LOADING) {
+            updateSkipLinkButton(queuedSkipLinkLoadingButton,
+                    queuedPlayableSourceCount(resolution, outcome.value));
+            return;
         }
-        if (outcome != null && outcome.status == ProviderOutcome.Status.LOADING) return;
-        boolean drainNaturalEnd = resolution.playbackStarted
-                && queuedEpisodeNaturalEndPending;
+        completeQueuedLinkDiscovery(resolution, outcome);
+    }
+
+    private void completeQueuedLinkDiscovery(QueuedEpisodeResolution resolution,
+            ProviderOutcome<ProviderLinkResult> outcome) {
+        if (!isQueuedEpisodeResolutionCurrent(resolution)) return;
+        queuedEpisodeResolutionGeneration++;
+        ProviderBatch<ProviderLinkResult> batch = queuedEpisodeLinksBatch;
+        queuedEpisodeLinksBatch = null;
+        if (batch != null) {
+            List<ProviderOutcome<ProviderLinkResult>> frozen = batch.closeAndSnapshot();
+            if (!frozen.isEmpty()) outcome = frozen.get(0);
+        }
+        PlaybackRequest nextRequest = null;
+        if (outcome != null && outcome.status != ProviderOutcome.Status.CANCELLED
+                && outcome.value != null) {
+            try {
+                nextRequest = createQueuedEpisodeRequest(resolution, outcome.value);
+                SourcePreferences.apply(this, nextRequest);
+                nextRequest.activateProviderHooks(providerOperationCoordinator);
+            } catch (RuntimeException invalid) { nextRequest = null; }
+        }
         finishQueuedEpisodeResolution(resolution);
-        if (!resolution.playbackStarted) {
+        if (nextRequest == null) {
             if (player != null && player.getPlaybackState() == Player.STATE_ENDED) {
                 recordCurrentEpisodeCompletion();
             }
             restorePlayerAfterEpisodeSelectionFailure(
                     resolution.fromEpisodeCatalogue && resolution.playWhenReadyOnSuccess);
             showNextEpisodeUnavailable(resolution.item);
-        } else {
-            hideStatus();
-            if (drainNaturalEnd) {
-                queuedEpisodeNaturalEndPending = false;
-                onCurrentItemEnded();
-                return;
-            }
-            if (sourceFailoverPending) continueSourceFailover();
+            return;
         }
+        hideStatus();
+        if (!resolution.fromCache) rememberPlaybackLinks(resolution.provider, resolution.profileId,
+                resolution.item.providerData, outcome);
+        activeLinkProvider = resolution.provider;
+        activeLinkPayload = resolution.item.providerData;
+        activeLinksFromCache = resolution.fromCache;
+        refreshedExhaustedLinks = false;
+        preloadAttemptedEpisode = "";
+        commitQueuedEpisodeAdvance(resolution.item, nextRequest,
+                resolution.completeCurrentOnSuccess, resolution.saveAtDuration,
+                resolution.fromEpisodeCatalogue ? resolution.playWhenReadyOnSuccess : activityResumed);
     }
 
     private void mergeQueuedEpisodeLinkSnapshot(QueuedEpisodeResolution resolution,
@@ -3014,32 +3344,55 @@ public final class OrbitPlayerActivity extends Activity {
         if (queuedEpisodeLinksBatch != null) queuedEpisodeLinksBatch.close();
         queuedEpisodeLinksBatch = null;
         queuedEpisodeResolution = null;
+        removeQueuedSkipLinkButton();
         updateNextEpisodeButton();
         if (promptButton != null) promptButton.setEnabled(true);
     }
 
     private void recordCurrentEpisodeCompletion() {
         if (currentEpisodeCompletionRecorded) return;
-        if (player != null && player.getDuration() > 0L) saveProgressAt(player.getDuration());
-        else saveProgress();
-        markCurrentEpisodeWatched();
+        persistContinuationCompletion();
         sendObserverProgress();
         notifyObserverStopped(StopReason.COMPLETED);
         currentEpisodeCompletionRecorded = true;
     }
 
-    private void markCurrentEpisodeWatched() {
+    private boolean persistContinuationCompletion() {
+        if (continuationCompletionPersisted) return true;
         if (request == null || request.ephemeral || request.media == null
                 || request.episode == null || libraryStore == null
-                || TextUtils.isEmpty(request.profileId)
-                || TextUtils.isEmpty(request.media.stableId)
-                || TextUtils.isEmpty(request.episode.id)
-                || !"Series".equalsIgnoreCase(request.media.mediaType)) return;
+                || TextUtils.isEmpty(request.profileId) || TextUtils.isEmpty(request.media.stableId)
+                || "LIVE".equalsIgnoreCase(request.media.mediaType)) return false;
+        boolean series = "SERIES".equalsIgnoreCase(request.media.mediaType);
+        if (series && TextUtils.isEmpty(request.episode.id)) return false;
+        if (!series && !"MOVIE".equalsIgnoreCase(request.media.mediaType)) return false;
+        PlaybackRequest.QueueItem next = series && !request.queue.isEmpty()
+                ? request.queue.get(0) : null;
+        if (next != null && (!TextUtils.equals(next.media.stableId, request.media.stableId)
+                || !TextUtils.equals(next.media.providerId, request.media.providerId)
+                || TextUtils.isEmpty(next.episode.id)
+                || TextUtils.equals(next.episode.id, request.episode.id))) next = null;
+        String artwork = next == null ? "" : next.episode.artworkRef;
+        if (!ArtworkRepository.isLibraryReferenceForProfile(request.profileId, artwork)
+                || !ArtworkRepository.isRetainedFileAvailable(getApplicationContext(), artwork)) {
+            artwork = "";
+        }
         try {
-            libraryStore.setEpisodeWatched(request.profileId, request.media.stableId,
-                    request.episode.id, true);
-        } catch (RuntimeException ignored) {
-            // Completion should still advance playback if local watch-state storage is unavailable.
+            SavedTitle title = new SavedTitle(request.media.stableId, request.media.providerId,
+                    request.media.title, request.media.mediaType, request.media.detailUrl,
+                    request.media.posterUri, request.media.year, request.media.summary,
+                    request.media.creator);
+            long duration = player == null ? 0L : Math.max(0L, player.getDuration());
+            long position = player == null ? 0L : Math.max(0L, player.getCurrentPosition());
+            continuationCompletionPersisted = libraryStore.recordPlaybackCompletion(
+                    request.profileId, title, position, duration, request.episode.id,
+                    request.episode.title, request.episode.season, request.episode.number,
+                    next == null ? "" : next.episode.id, next == null ? "" : next.episode.title,
+                    next == null ? -1 : next.episode.season, next == null ? -1 : next.episode.number,
+                    artwork);
+            return continuationCompletionPersisted;
+        } catch (RuntimeException unavailable) {
+            return false;
         }
     }
 
@@ -3049,12 +3402,8 @@ public final class OrbitPlayerActivity extends Activity {
         if (itemEndHandled || request == null || item == null || nextRequest == null) return;
         if (!currentEpisodeCompletionRecorded) {
             boolean complete = completeCurrentOnSuccess;
-            if (complete && saveAtDuration && player != null && player.getDuration() > 0L) {
-                saveProgressAt(player.getDuration());
-            } else {
-                saveProgress();
-            }
-            if (complete) markCurrentEpisodeWatched();
+            if (complete) persistContinuationCompletion();
+            else saveProgress();
             sendObserverProgress();
             notifyObserverStopped(complete ? StopReason.COMPLETED : StopReason.USER_EXIT);
             currentEpisodeCompletionRecorded = complete;
@@ -3088,6 +3437,7 @@ public final class OrbitPlayerActivity extends Activity {
         updateTitleAndEpisode();
         activePromptId = "";
         currentEpisodeCompletionRecorded = false;
+        continuationCompletionPersisted = false;
         queuedEpisodeNaturalEndPending = false;
         selectedSubtitleId = "";
         pendingSubtitleId = "";
@@ -3102,7 +3452,9 @@ public final class OrbitPlayerActivity extends Activity {
         observerReadyForCurrentItem = false;
         startedForCurrentItem = false;
         setControlsVisible(true);
-        loadSource(currentSource, 0L, playWhenReady && activityResumed);
+        long episodeResume = libraryStore == null ? 0L : libraryStore.getEpisodeResumePosition(
+                request.profileId,request.media.stableId,request.media.providerId,request.episode.id);
+        loadSource(currentSource, episodeResume, playWhenReady && activityResumed);
         requestDiscoveredSkipSegments();
     }
 
@@ -4614,7 +4966,7 @@ public final class OrbitPlayerActivity extends Activity {
         if (request == null || player == null || activePromptId.isEmpty()
                 || queuedEpisodeResolution != null) return;
         if (activePromptId.startsWith("skip:")) {
-            if (television) focusPlayPauseFromPrompt();
+            final boolean restoreTransportFocus = television;
             String id = activePromptId.substring("skip:".length());
             for (PlaybackRequest.SkipSegment segment : activeSkipSegments) if (segment.id.equals(id)) {
                 long durationMs = player.getDuration();
@@ -4627,6 +4979,9 @@ public final class OrbitPlayerActivity extends Activity {
                 sendObserverProgress();
                 activePromptId = "";
                 updateTimeAndPrompts();
+                // A seek may synchronously dispatch player callbacks that change
+                // overlay visibility. Transfer focus after those updates, not before.
+                if (restoreTransportFocus) focusPlayPauseFromPrompt();
                 scheduleTimelineRefresh();
                 return;
             }
@@ -4671,20 +5026,21 @@ public final class OrbitPlayerActivity extends Activity {
         } else {
             boolean focusedPrompt = television && promptButton.hasFocus();
             activePromptId = "";
+            // Move focus before hiding a focused child so Android does not
+            // select an unrelated fallback. Complete synchronously after hide
+            // if the first request could not succeed; never queue stale focus.
+            if (focusedPrompt && controlsVisible) focusPlayPauseFromPrompt();
             promptButton.setVisibility(View.GONE);
-            if (focusedPrompt && root != null) {
-                root.post(() -> {
-                    if (promptButton != null && !promptButton.isShown()) {
-                        focusPlayPauseFromPrompt();
-                    }
-                });
+            if (focusedPrompt && (playPauseButton == null || !playPauseButton.hasFocus())) {
+                focusPlayPauseFromPrompt();
             }
         }
         promptButton.setEnabled(queuedEpisodeResolution == null);
     }
 
     private void focusPlayPauseFromPrompt() {
-        if (!television || root == null || playPauseButton == null) return;
+        if (!television || root == null || playPauseButton == null || hasOpenDialog()
+                || isFinishing() || isDestroyed() || isActuallyInPictureInPicture()) return;
         if (!controlsVisible) setControlsVisible(true);
         if (playPauseButton.isShown() && playPauseButton.isEnabled()
                 && playPauseButton.isFocusable()) {
@@ -4903,6 +5259,7 @@ public final class OrbitPlayerActivity extends Activity {
             cancelQueuedEpisodeResolution();
         }
         currentEpisodeCompletionRecorded = false;
+        continuationCompletionPersisted = false;
         queuedEpisodeNaturalEndPending = false;
         player.seekTo(0L);
         player.play();
@@ -6606,9 +6963,25 @@ public final class OrbitPlayerActivity extends Activity {
 
     private void saveProgress(long positionMsOverride) {
         if (player == null || request == null || request.ephemeral || libraryStore == null
+                || continuationCompletionPersisted || !startedForCurrentItem
                 || "LIVE".equalsIgnoreCase(request.media.mediaType)) return;
         long duration = Math.max(0L, player.getDuration());
         long position = positionMsOverride >= 0L ? positionMsOverride : Math.max(0L, player.getCurrentPosition());
+        if (player.getPlaybackState() == Player.STATE_READY
+                || player.getPlaybackState() == Player.STATE_ENDED) {
+            boolean complete = PlaybackCompletionPolicy.reachesThreshold(position, duration);
+            if (!complete) {
+                // Only explicit request metadata is trusted for early credits completion.
+                for (PlaybackRequest.SkipSegment segment : request.skipSegments) {
+                    if ("credits".equals(segment.kind) && PlaybackCompletionPolicy.reachesEndCredits(
+                            position, duration, segment.startMs, segment.endMs)) {
+                        complete = true;
+                        break;
+                    }
+                }
+            }
+            if (complete && persistContinuationCompletion()) return;
+        }
         try {
             SavedTitle title = new SavedTitle(request.media.stableId, request.media.providerId,
                     request.media.title, request.media.mediaType, request.media.detailUrl,
@@ -6669,6 +7042,9 @@ public final class OrbitPlayerActivity extends Activity {
 
     private void finishPlayback(StopReason reason) {
         cancelDeferredTrailerResolution();
+        cancelNextLinkPreload();
+        cancelRecoveryLinks();
+        cancelInitialProviderLinkResolutionForEpisodeTransition();
         if (activityStopNotified) {
             if (!isFinishing()) {
                 finish();
@@ -6677,10 +7053,11 @@ public final class OrbitPlayerActivity extends Activity {
         }
         boolean completionAlreadyRecorded = currentEpisodeCompletionRecorded;
         if (!completionAlreadyRecorded) {
-            saveProgress();
-            if (reason == StopReason.COMPLETED) markCurrentEpisodeWatched();
+            if (reason == StopReason.COMPLETED) persistContinuationCompletion();
+            else saveProgress();
             sendObserverProgress();
-            notifyObserverStopped(reason);
+            notifyObserverStopped(continuationCompletionPersisted && reason == StopReason.USER_EXIT
+                    ? StopReason.COMPLETED : reason);
         }
         cancelQueuedEpisodeResolution();
         activityStopNotified = true;
@@ -7097,6 +7474,7 @@ public final class OrbitPlayerActivity extends Activity {
         if (queuedEpisodeLinksBatch != null) queuedEpisodeLinksBatch.close();
         queuedEpisodeLinksBatch = null;
         queuedEpisodeResolution = null;
+        removeQueuedSkipLinkButton();
         queuedEpisodeNaturalEndPending = false;
         updateNextEpisodeButton();
         if (promptButton != null) promptButton.setEnabled(true);
@@ -8032,38 +8410,6 @@ public final class OrbitPlayerActivity extends Activity {
         }
     }
 
-    private static final class YouTubeTrailerViewport extends FrameLayout {
-        YouTubeTrailerViewport(Context context) {
-            super(context);
-            setClipChildren(true);
-            setClipToPadding(true);
-        }
-
-        @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-            int displayWidth = getResources().getDisplayMetrics().widthPixels;
-            int displayHeight = getResources().getDisplayMetrics().heightPixels;
-            int widthMode = MeasureSpec.getMode(widthMeasureSpec);
-            int heightMode = MeasureSpec.getMode(heightMeasureSpec);
-            int maxWidth = widthMode == MeasureSpec.UNSPECIFIED
-                    ? displayWidth : MeasureSpec.getSize(widthMeasureSpec);
-            int maxHeight = heightMode == MeasureSpec.UNSPECIFIED
-                    ? displayHeight : MeasureSpec.getSize(heightMeasureSpec);
-            maxWidth = Math.max(1, maxWidth);
-            maxHeight = Math.max(1, maxHeight);
-
-            int measuredWidth = Math.min(maxWidth, maxHeight * 16 / 9);
-            int measuredHeight = measuredWidth * 9 / 16;
-            setMeasuredDimension(
-                    resolveSize(measuredWidth, widthMeasureSpec),
-                    resolveSize(measuredHeight, heightMeasureSpec));
-            int childWidthSpec = MeasureSpec.makeMeasureSpec(getMeasuredWidth(), MeasureSpec.EXACTLY);
-            int childHeightSpec = MeasureSpec.makeMeasureSpec(getMeasuredHeight(), MeasureSpec.EXACTLY);
-            for (int index = 0; index < getChildCount(); index++) {
-                getChildAt(index).measure(childWidthSpec, childHeightSpec);
-            }
-        }
-    }
-
     private final class BoundedTrackScrollView extends ScrollView {
         private final int maxHeight;
 
@@ -8080,10 +8426,7 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        if (youtubeTrailerWebView != null) {
-            if (television && dispatchYouTubeTrailerKeyEvent(event)) return true;
-            return super.dispatchKeyEvent(event);
-        }
+        if (youtubeTrailerWebView != null) return super.dispatchKeyEvent(event);
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
             if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) { togglePlayPause(); return true; }
@@ -8093,6 +8436,12 @@ public final class OrbitPlayerActivity extends Activity {
             if (!controlsVisible && code == KeyEvent.KEYCODE_DPAD_RIGHT) { seekBy(10_000L); return true; }
             if (!controlsVisible && television
                     && (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER)) {
+                // A visible prompt is outside the transport overlay. Its focused
+                // button owns activation even when the transport has auto-hidden.
+                if (promptButton != null && promptButton.isShown()
+                        && promptButton.isEnabled() && promptButton.hasFocus()) {
+                    return super.dispatchKeyEvent(event);
+                }
                 togglePlayPause(); return true;
             }
             if (!controlsVisible && television
@@ -8153,6 +8502,7 @@ public final class OrbitPlayerActivity extends Activity {
     @Override protected void onPause() {
         super.onPause();
         activityResumed = false;
+        cancelNextLinkPreload();
         if (youtubeTrailerWebView != null) youtubeTrailerWebView.onPause();
         main.removeCallbacks(timelineRefreshTask);
         boolean inPictureInPicture = isActuallyInPictureInPicture() || pictureInPictureMode;
@@ -8181,6 +8531,9 @@ public final class OrbitPlayerActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (television && getApplication() instanceof com.auras.orbit.OrbitApplication) {
+            ((com.auras.orbit.OrbitApplication) getApplication()).trimTvBrowsingArtworkForPlayback();
+        }
         activityResumed = true;
         resumeDeferredTrailerCompletion();
         if (youtubeTrailerWebView != null) youtubeTrailerWebView.onResume();
@@ -8196,7 +8549,21 @@ public final class OrbitPlayerActivity extends Activity {
         scheduleTimelineRefresh();
     }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            cancelNextLinkPreload();
+            if (providerOperationCoordinator != null) providerOperationCoordinator.playbackLinkCache().clear();
+        }
+    }
+
     @Override protected void onDestroy() {
+        cancelNextLinkPreload();
+        cancelRecoveryLinks();
+        cancelDeferredProviderResolutionTrace();
+        finishFirstRenderedFrameTrace();
+        finishFirstStreamLoadTrace(OrbitStartupDiagnostics.InstantStage
+                .PLAYER_FIRST_STREAM_LOAD_CANCELLED);
         dismissSourcesDialog();
         unregisterApi33BackCallback();
         cancelMediaLogoLoad();
@@ -8225,7 +8592,8 @@ public final class OrbitPlayerActivity extends Activity {
         if (!currentEpisodeCompletionRecorded) saveProgress();
         if (isFinishing() && !activityStopNotified && request != null) {
             if (!currentEpisodeCompletionRecorded) {
-                notifyObserverStopped(lastSourceFailed ? StopReason.FAILURE : StopReason.USER_EXIT);
+                notifyObserverStopped(continuationCompletionPersisted ? StopReason.COMPLETED
+                        : lastSourceFailed ? StopReason.FAILURE : StopReason.USER_EXIT);
             }
             activityStopNotified = true;
             unregisterPlaybackObserver(request.observerKey);

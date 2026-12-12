@@ -155,6 +155,11 @@ dependencies {
     androidTestImplementation(libs.android.test.runner)
     androidTestImplementation(libs.android.test.ext.junit)
     testImplementation(libs.junit4)
+    constraints {
+        implementation("org.json:json:${libs.versions.json.get()}") {
+            because("Use the patched JSON dependency already selected in the version catalog")
+        }
+    }
     testImplementation(libs.json)
 }
 
@@ -171,6 +176,14 @@ val orbitIncomingRequestAndroidTest =
     providers.gradleProperty("orbitIncomingRequestAndroidTest").orNull == "true"
 val orbitCs3AcceptanceAndroidTest =
     providers.gradleProperty("orbitCs3AcceptanceAndroidTest").orNull == "true"
+val orbitArchiveRecoveryAndroidTest =
+    providers.gradleProperty("orbitArchiveRecoveryAndroidTest").orNull == "true"
+
+require(!(orbitArchiveRecoveryAndroidTest &&
+    (orbitQueueRenderAndroidTest || orbitWebViewResolverAndroidTest ||
+        orbitIncomingRequestAndroidTest || orbitCs3AcceptanceAndroidTest))) {
+    "orbitArchiveRecoveryAndroidTest cannot be combined with another isolated AndroidTest variant"
+}
 
 require(!(orbitIncomingRequestAndroidTest &&
     (orbitQueueRenderAndroidTest || orbitWebViewResolverAndroidTest || orbitCs3AcceptanceAndroidTest))) {
@@ -193,6 +206,7 @@ android {
         orbitQueueRenderAndroidTest -> "queueRender"
         orbitWebViewResolverAndroidTest -> "webviewFixture"
         orbitIncomingRequestAndroidTest -> "incomingRequestFixture"
+        orbitArchiveRecoveryAndroidTest -> "archiveRecoveryFixture"
         orbitCs3AcceptanceAndroidTest -> "cs3Acceptance"
         else -> "debug"
     }
@@ -202,6 +216,7 @@ android {
         testApplicationId = when {
             orbitWebViewResolverAndroidTest -> "com.auras.orbit.webviewfixture.test"
             orbitIncomingRequestAndroidTest -> "com.auras.orbit.debug.test"
+            orbitArchiveRecoveryAndroidTest -> "com.auras.orbit.archivefixture.test"
             else -> "com.auras.orbit.test"
         }
         testInstrumentationRunner = "com.auras.orbit.testing.OrbitIsolatedAndroidJUnitRunner"
@@ -249,6 +264,12 @@ android {
                 initWith(getByName("debug"))
                 applicationIdSuffix = ".debug"
                 buildConfigField("boolean", "CS3_CANARY_BUILD", "false")
+            }
+        }
+        if (orbitArchiveRecoveryAndroidTest) {
+            create("archiveRecoveryFixture") {
+                initWith(getByName("debug"))
+                applicationIdSuffix = ".archivefixture"
             }
         }
         create("cs3Acceptance") {

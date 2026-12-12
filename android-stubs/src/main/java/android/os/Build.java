@@ -15,6 +15,9 @@ public class Build {
     public static final String TYPE = "user";
     public static final String TAGS = "release-keys";
     public static final long TIME = 1672531200000L;
+    // Keep the existing desktop compatibility build identity internally consistent.
+    public static final String FINGERPRINT = BRAND + "/" + PRODUCT + "/" + DEVICE + ":"
+            + VERSION.RELEASE + "/" + ID + "/" + DISPLAY + ":" + TYPE + "/" + TAGS;
 
     public static class VERSION {
         public static final String RELEASE = "13";

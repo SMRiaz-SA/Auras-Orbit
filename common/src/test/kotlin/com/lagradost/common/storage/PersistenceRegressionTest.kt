@@ -33,8 +33,11 @@ class PersistenceRegressionTest {
         DesktopDataStore.setKey(retiredCredential, "legacy")
         DesktopDataStore.setKey("82/theme", "keep")
         DesktopDataStore.setKey("81/theme", "remove")
+        DesktopDataStore.setKey("fixture_profile_81", "remove")
         DesktopDataStore.deleteProfileData(81, emptyMap())
         assertNull(DesktopDataStore.getKey<String>("81/theme"))
+        assertNull(DesktopDataStore.getKey<String>("fixture_profile_81"))
+        assertFailsWith<IllegalStateException> { DesktopDataStore.removeKey("deleted_profile_ids_v1") }
         assertNull(DesktopDataStore.getKey<String>(removedCredential))
         assertNull(DesktopDataStore.getKey<String>(retiredCredential))
         assertEquals("kept", DesktopDataStore.getKey<String>(retainedCredential))
@@ -127,6 +130,37 @@ class PersistenceRegressionTest {
             }
             DesktopDataStore.setPluginTrusted(trustedName, false)
             assertFalse(DesktopDataStore.getTrustedPlugins().contains(trustedName))
+        }
+    }
+
+    @Test
+    fun committedLegacyMigrationNeverReplaysOverNewerData() {
+        val data = File(PlatformPaths.dataDir, "datastore.json")
+        val backup = File(PlatformPaths.dataDir, "datastore.json.bak")
+        val key = "migration-replay-fixture"
+        val json = """{"$key":"\"old\""}"""
+        check(!data.exists() && !backup.exists()) { "Migration fixture requires isolated test storage" }
+        try {
+            data.writeText(json)
+            DesktopDataStore.init()
+            assertEquals("old", DesktopDataStore.getKey<String>(key))
+            DesktopDataStore.setKey(key, "new")
+            // Recreate the exact state after commit, before source archival.
+            data.writeText(json)
+            DesktopDataStore.init()
+            assertEquals("new", DesktopDataStore.getKey<String>(key))
+            assertEquals(json, backup.readText())
+            assertFalse(data.exists())
+            assertFailsWith<IllegalStateException> { DesktopDataStore.removeKey("orbit_legacy_migration_sha256_v1") }
+            // A different source after a committed import is not silently replayed.
+            data.writeText("""{"$key":"\"different\""}""")
+            assertFailsWith<IllegalStateException> { DesktopDataStore.init() }
+            assertEquals("new", DesktopDataStore.getKey<String>(key))
+            assertTrue(data.exists())
+        } finally {
+            data.delete()
+            backup.delete()
+            DesktopDataStore.removeKey(key)
         }
     }
 

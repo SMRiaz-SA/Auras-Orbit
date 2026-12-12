@@ -33,7 +33,7 @@ dependencies {
     implementation(libs.fastutil) // Required by the DEX method splitter
 
     // JSON for manifest parsing
-    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.18.3")
+    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.21.9")
 
     // ASM Bytecode Manipulation for Static Verification
     implementation(libs.asm)

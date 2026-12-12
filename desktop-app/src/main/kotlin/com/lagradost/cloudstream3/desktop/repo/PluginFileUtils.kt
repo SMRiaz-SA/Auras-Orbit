@@ -101,34 +101,55 @@ internal object PluginFileUtils {
         files: List<File>,
         onBeforeRestore: () -> Unit = {},
         onAfterRestore: () -> Unit = {},
+        backupRoot: File = getExtensionsDir(),
+        promotedHashes: Map<File, String?>? = null,
+        checkpoint: (String) -> Unit = {},
         operation: suspend () -> T,
     ): T = withContext(Dispatchers.IO) {
         val targets = withCacheIdentityFiles(files).map { it.canonicalFile }.distinct()
-        val extensionsDir = getExtensionsDir()
-        if (!extensionsDir.exists()) extensionsDir.mkdirs()
-        val backupDir = Files.createTempDirectory(extensionsDir.toPath(), ".plugin-rollback-").toFile()
+        if (!backupRoot.exists()) backupRoot.mkdirs()
+        val owned = promotedHashes != null
+        val preparing = Files.createTempDirectory(
+            backupRoot.toPath(),
+            if (owned) ".orbit-preparing-" else ".plugin-rollback-",
+        ).toFile()
+        var backupDir = preparing
         val backups = try {
             targets.mapIndexed { index, target ->
                 val backup = File(backupDir, index.toString())
                 val existed = target.isFile
-                if (existed) Files.copy(target.toPath(), backup.toPath())
+                if (existed) Files.copy(target.toPath(), backup.toPath(), StandardCopyOption.COPY_ATTRIBUTES)
                 target to backup.takeIf { existed }
+            }.let { snapshots ->
+                PluginRecoveryJournal.prepare(backupDir, snapshots, promotedHashes)
+                if (!owned) {
+                    snapshots
+                } else {
+                    val published = backupRoot.resolve(".plugin-rollback-" + java.util.UUID.randomUUID())
+                    Files.move(preparing.toPath(), published.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                    backupDir = published
+                    checkpoint("published")
+                    snapshots.map { (target, backup) -> target to backup?.let { published.resolve(it.name) } }
+                }
             }
         } catch (failure: Throwable) {
             backupDir.deleteRecursively()
             throw failure
         }
 
+        var preserveBackup = false
         try {
-            operation()
+            operation().also { PluginRecoveryJournal.finish(backupDir, "committed") }
         } catch (failure: Throwable) {
+            preserveBackup = true
+            var restored = true
             try {
                 onBeforeRestore()
             } catch (rollbackFailure: Throwable) {
+                restored = false
                 failure.addSuppressed(rollbackFailure)
             }
 
-            var restored = true
             backups.forEach { (target, backup) ->
                 try {
                     if (backup == null) {
@@ -146,12 +167,99 @@ internal object PluginFileUtils {
                 try {
                     onAfterRestore()
                 } catch (rollbackFailure: Throwable) {
+                    restored = false
                     failure.addSuppressed(rollbackFailure)
                 }
             }
+            if (restored) {
+                try {
+                    PluginRecoveryJournal.finish(backupDir, "restored")
+                } catch (journalFailure: Throwable) {
+                    restored = false
+                    failure.addSuppressed(journalFailure)
+                }
+            }
+            preserveBackup = !restored
             throw failure
         } finally {
-            backupDir.deleteRecursively()
+            if (preserveBackup) {
+                AppLogger.w("Plugin rollback incomplete; recovery snapshots retained in " + backupDir.name)
+            } else if (owned) {
+                // A terminal manifest is atomically retired before any snapshot
+                // is deleted. Retain evidence if cleanup cannot be completed.
+                runCatching { PluginRecoveryJournal.retireOwnedTerminal(backupRoot, backupDir, checkpoint) }
+                    .onFailure { AppLogger.w("Plugin transaction cleanup deferred: " + backupDir.name) }
+            } else {
+                backupDir.deleteRecursively()
+            }
+        }
+    }
+
+    internal suspend fun removeOwnedArtifacts(
+        root: File,
+        files: List<File>,
+        before: () -> Unit = {},
+        afterRestore: () -> Unit = {},
+        checkpoint: (String) -> Unit = {},
+        repositoryMetadata: ByteArray? = null,
+    ) {
+        val base = root.canonicalFile.toPath()
+        val targets = withCacheIdentityFiles(files).map { file ->
+            val canonical = file.canonicalFile
+            require(
+                file.absoluteFile.toPath().normalize() == canonical.toPath() &&
+                    canonical.toPath().startsWith(base) && canonical.toPath() != base &&
+                    canonical.name.matches(Regex("(?i).+\\.(jar|cs3|dex)(\\.identity)?")),
+            ) {
+                "Uninstall target outside permitted plugin artifacts"
+            }
+            require(!canonical.exists() || Files.isRegularFile(canonical.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            canonical
+        }.distinct()
+        val metadata = root.canonicalFile.resolve("repos.json")
+        val promoted = targets.associateWith<File, String?> { null }.toMutableMap()
+        if (repositoryMetadata != null) {
+            require(!metadata.exists() || Files.isRegularFile(metadata.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            promoted[metadata] = "sha256-" + MessageDigest.getInstance("SHA-256").digest(repositoryMetadata)
+                .joinToString("") { "%02x".format(it) }
+        }
+        if (promoted.isEmpty()) return
+        withFileRollback(
+            files = promoted.keys.toList(),
+            backupRoot = root,
+            promotedHashes = promoted,
+            onAfterRestore = afterRestore,
+            checkpoint = checkpoint,
+        ) {
+            before()
+            targets.forEachIndexed { index, file ->
+                Files.deleteIfExists(file.toPath())
+                checkpoint("uninstall-$index")
+            }
+            if (repositoryMetadata != null) {
+                writeAtomicBytes(metadata, repositoryMetadata)
+                checkpoint("repository-metadata")
+            }
+        }
+    }
+
+    internal fun writeAtomicBytes(file: File, bytes: ByteArray) {
+        val target = file.toPath()
+        Files.createDirectories(target.parent)
+        require(
+            !Files.exists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
+                Files.isRegularFile(target, java.nio.file.LinkOption.NOFOLLOW_LINKS),
+        ) { "Invalid metadata target" }
+        val temp = Files.createTempFile(target.parent, ".orbit-metadata-", ".tmp")
+        try {
+            java.nio.channels.FileChannel.open(temp, java.nio.file.StandardOpenOption.WRITE).use { channel ->
+                val buffer = java.nio.ByteBuffer.wrap(bytes)
+                while (buffer.hasRemaining()) channel.write(buffer)
+                channel.force(true)
+            }
+            Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(temp)
         }
     }
 
@@ -159,14 +267,15 @@ internal object PluginFileUtils {
         target.parentFile?.mkdirs()
         val temporary = File.createTempFile(".${target.name}.", ".restore", target.parentFile)
         try {
-            Files.copy(backup.toPath(), temporary.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            moveReplacing(temporary, target)
+            Files.copy(backup.toPath(), temporary.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES)
+            java.nio.channels.FileChannel.open(temporary.toPath(), java.nio.file.StandardOpenOption.WRITE).use { it.force(true) }
+            Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         } finally {
             temporary.delete()
         }
     }
 
-    private fun moveReplacing(source: File, target: File) {
+    internal fun moveReplacing(source: File, target: File) {
         try {
             Files.move(
                 source.toPath(),
@@ -222,6 +331,7 @@ internal object PluginFileUtils {
         destFile: File,
         candidateUrls: List<String>,
         client: okhttp3.OkHttpClient,
+        backupRoot: File = getExtensionsDir(),
     ): File? = withContext(Dispatchers.IO) {
         val repoDir = destFile.parentFile ?: return@withContext null
         if (!repoDir.exists()) repoDir.mkdirs()
@@ -337,7 +447,12 @@ internal object PluginFileUtils {
             }
 
             try {
-                withFileRollback(withCacheIdentityFiles(listOf(destFile, jvmDestFile, secureDestFile, dexPackageFile, extractedDexFile))) {
+                // A DEX candidate must translate before replacing installed files.
+                // A valid precompiled sidecar keeps its existing fast path.
+                if (!preparedJvmSidecar) {
+                    preparedJvmSidecar = ExtensionLoader.prepareDexJvmJarIfNeeded(tempFile, jvmTempFile)
+                }
+                withFileRollback(withCacheIdentityFiles(listOf(destFile, jvmDestFile, secureDestFile, dexPackageFile, extractedDexFile)), backupRoot = backupRoot) {
                     moveReplacing(tempFile, destFile)
                     Files.deleteIfExists(sourceIdentityFile.toPath())
                     Files.deleteIfExists(secureDestFile.toPath())

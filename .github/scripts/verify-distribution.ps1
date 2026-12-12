@@ -89,6 +89,31 @@ if ($sourceHash -ne $nativeManifest.sourceSha256 -or $binaryHash -ne $nativeMani
     throw 'Packaged player bridge does not match the source build manifest.'
 }
 
+$browserDirectory = Join-Path $distribution 'app/resources/plugin-browser'
+$browserManifestFile = Join-Path $browserDirectory 'plugin-browser-build.json'
+if (!(Test-Path -LiteralPath $browserManifestFile -PathType Leaf)) {
+    throw 'Packaged plugin browser build manifest is missing.'
+}
+$browserManifest = Get-Content -Raw -LiteralPath $browserManifestFile | ConvertFrom-Json
+if ($browserManifest.formatVersion -ne 1) { throw 'Unknown plugin browser manifest format.' }
+foreach ($name in @('plugin_inline_browser_host.cpp','orbit_worker_host.cpp')) {
+    $path = Join-Path $repoRoot "desktop-app/src/main/cpp/windows/$name"
+    if ((Get-FileHash -LiteralPath $path).Hash -ne $browserManifest.sourceSha256.$name) {
+        throw "Packaged plugin browser source mismatch: $name"
+    }
+}
+$sdkLoader = Join-Path $repoRoot 'desktop-app/src/main/cpp/webview2/build/native/x64/WebView2Loader.dll'
+if ((Get-FileHash -LiteralPath $sdkLoader).Hash -ne $browserManifest.sourceSha256.'WebView2Loader.dll') {
+    throw 'Packaged plugin browser loader source mismatch.'
+}
+foreach ($name in @('OrbitInlineBrowserHost.exe','OrbitWorkerHost.exe','WebView2Loader.dll')) {
+    $path = Join-Path $browserDirectory $name
+    if (!(Test-Path -LiteralPath $path -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $path).Hash -ne $browserManifest.binarySha256.$name) {
+        throw "Packaged plugin runtime binary missing or mismatched: $name"
+    }
+}
+
 if ($RequireInstaller) {
     Assert-ExecutableVersion $installerPath 'Installer'
 }

@@ -1,7 +1,6 @@
 package com.auras.orbit.metadata
 
 import android.util.Log
-import android.view.KeyEvent
 import com.uwetrottmann.tmdb2.Tmdb
 import com.uwetrottmann.tmdb2.entities.Videos
 import com.uwetrottmann.tmdb2.enumerations.VideoType
@@ -175,37 +174,22 @@ private val YOUTUBE_TRAILER_HOSTS = setOf(
     "www.youtube-nocookie.com",
 )
 private const val MAX_YOUTUBE_TRAILER_NAVIGATION_URL_CHARS = 2048
+private val HTTPS_APP_ORIGIN_HOST = Regex("[A-Za-z0-9.-]+")
 
-enum class YouTubeTrailerCommand(val jsName: String, val feedbackMessage: String) {
-    SEEK_BACKWARD("seekBackward", "Rewinding 10 seconds"),
-    SEEK_FORWARD("seekForward", "Forward 10 seconds"),
-    TOGGLE("toggle", "Play / pause"),
-    PLAY("play", "Playing"),
-    PAUSE("pause", "Paused"),
-}
-
-fun createYouTubeTrailerCommandScript(command: YouTubeTrailerCommand): String =
-    "window.orbitTrailerCommand('${command.jsName}')"
-
-fun youtubeTrailerCommandForKeyCode(keyCode: Int): YouTubeTrailerCommand? = when (keyCode) {
-    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND ->
-        YouTubeTrailerCommand.SEEK_BACKWARD
-    KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD ->
-        YouTubeTrailerCommand.SEEK_FORWARD
-    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
-    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> YouTubeTrailerCommand.TOGGLE
-    KeyEvent.KEYCODE_MEDIA_PLAY -> YouTubeTrailerCommand.PLAY
-    KeyEvent.KEYCODE_MEDIA_PAUSE -> YouTubeTrailerCommand.PAUSE
-    else -> null
-}
-
-fun createYouTubeTrailerEmbedHtml(videos: List<TmdbTrailerVideo>): String {
+@JvmOverloads
+fun createYouTubeTrailerEmbedHtml(
+    videos: List<TmdbTrailerVideo>,
+    pageBaseOrigin: String = YOUTUBE_TRAILER_PAGE_BASE_ORIGIN,
+): String {
     val ids = videos.asSequence()
         .mapNotNull { video -> video.key.takeIf(YOUTUBE_TRAILER_KEY::matches) }
         .distinct()
         .take(4)
         .toList()
     if (ids.isEmpty()) return unavailableDocument()
+    val baseOrigin = normalizeTrailerPageBaseOrigin(pageBaseOrigin)
+        ?: YOUTUBE_TRAILER_PAGE_BASE_ORIGIN
+    val playerOrigin = baseOrigin.removeSuffix("/")
     val idsLiteral = ids.joinToString(prefix = "[", postfix = "]") { "\"$it\"" }
     return """
             <!doctype html>
@@ -227,7 +211,6 @@ fun createYouTubeTrailerEmbedHtml(videos: List<TmdbTrailerVideo>): String {
               let candidateFallbackPending = false;
               let playerStartupTimeout = null;
               let candidateTimeout = null;
-              const pendingTrailerCommands = [];
               function clearPlayerStartupTimeout() {
                 if (playerStartupTimeout !== null) window.clearTimeout(playerStartupTimeout);
                 playerStartupTimeout = null;
@@ -242,7 +225,6 @@ fun createYouTubeTrailerEmbedHtml(videos: List<TmdbTrailerVideo>): String {
                 clearPlayerStartupTimeout();
                 clearCandidateTimeout();
                 candidateFallbackPending = false;
-                pendingTrailerCommands.length = 0;
                 if (trailerPlayer && trailerPlayerReady) {
                   try { trailerPlayer.stopVideo(); } catch (ignored) {}
                 }
@@ -293,9 +275,6 @@ fun createYouTubeTrailerEmbedHtml(videos: List<TmdbTrailerVideo>): String {
                   armCandidateTimeout();
                   event.target.playVideo();
                 }
-                while (pendingTrailerCommands.length > 0) {
-                  runTrailerCommand(pendingTrailerCommands.shift());
-                }
               }
               function onPlayerStateChange(event) {
                 if (trailerUnavailable) return;
@@ -308,37 +287,14 @@ fun createYouTubeTrailerEmbedHtml(videos: List<TmdbTrailerVideo>): String {
                 if (trailerUnavailable) return;
                 tryNextCandidate();
               }
-              function runTrailerCommand(command) {
-                if (trailerUnavailable || !trailerPlayer || !trailerPlayerReady) return;
-                if (command === 'seekBackward' || command === 'seekForward') {
-                  const delta = command === 'seekBackward' ? -10 : 10;
-                  const target = Math.max(0, trailerPlayer.getCurrentTime() + delta);
-                  trailerPlayer.seekTo(target, true);
-                } else if (command === 'play') {
-                  trailerPlayer.playVideo();
-                } else if (command === 'pause') {
-                  trailerPlayer.pauseVideo();
-                } else if (command === 'toggle') {
-                  if (trailerPlayer.getPlayerState() === 1) trailerPlayer.pauseVideo();
-                  else trailerPlayer.playVideo();
-                }
-              }
-              window.orbitTrailerCommand = function(command) {
-                if (trailerUnavailable) return;
-                if (!trailerPlayerReady) {
-                  if (pendingTrailerCommands.length < 8) pendingTrailerCommands.push(command);
-                  return;
-                }
-                runTrailerCommand(command);
-              }
               function onYouTubeIframeAPIReady() {
                 if (trailerUnavailable) return;
                 clearPlayerStartupTimeout();
                 trailerPlayer = new YT.Player('player', {
                   width:'100%', height:'100%', host:'https://www.youtube-nocookie.com',
                   videoId:trailerIds[0],
-                  playerVars:{controls:0, fs:0, disablekb:1, playsinline:1, rel:0,
-                    origin:'https://www.youtube-nocookie.com'},
+                  playerVars:{controls:1, fs:1, playsinline:1, rel:0,
+                    origin:'$playerOrigin'},
                   events:{onReady:onPlayerReady, onError:onPlayerError,
                     onStateChange:onPlayerStateChange}
                 });
@@ -349,6 +305,26 @@ fun createYouTubeTrailerEmbedHtml(videos: List<TmdbTrailerVideo>): String {
             <script src="https://www.youtube.com/iframe_api" onerror="showUnavailable()"></script>
             </body></html>
         """.trimIndent()
+}
+
+private fun normalizeTrailerPageBaseOrigin(rawOrigin: String): String? {
+    if (rawOrigin.isBlank() || rawOrigin.length > 256 || rawOrigin.any(Char::isISOControl)) {
+        return null
+    }
+    return try {
+        val uri = URI(rawOrigin)
+        val host = uri.host ?: return null
+        if (!uri.scheme.equals("https", ignoreCase = true)
+            || uri.rawUserInfo != null
+            || uri.port !in listOf(-1, 443)
+            || uri.rawPath !in listOf(null, "", "/")
+            || uri.rawQuery != null
+            || uri.rawFragment != null
+            || !HTTPS_APP_ORIGIN_HOST.matches(host)) return null
+        "https://${host.lowercase(Locale.ROOT)}/"
+    } catch (_: Exception) {
+        null
+    }
 }
 
 fun isAllowedYouTubeTrailerMainFrameNavigation(rawUrl: String?): Boolean {

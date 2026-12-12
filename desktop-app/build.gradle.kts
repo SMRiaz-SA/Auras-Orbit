@@ -61,7 +61,7 @@ dependencies {
 
     // JSON
     implementation("com.google.code.gson:gson:2.11.0") // Required for plugins using JsonParser.parseString (matches Android app)
-    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.18.3")
+    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.21.9")
     implementation(kotlin("reflect")) // Required for Jackson to deserialize plugin Kotlin data classes
     implementation(libs.json) // Required for plugins using org.json (natively included on Android)
 
@@ -99,7 +99,7 @@ dependencies {
 
     // Logging
     implementation(libs.slf4j.api)
-    implementation(libs.logback.classic)
+    implementation("ch.qos.logback:logback-classic:1.6.8")
 
     testImplementation(kotlin("test"))
 
@@ -176,11 +176,12 @@ compose.desktop {
 }
 
 tasks.matching { it.name == "run" }.configureEach {
-    dependsOn("compileNativeBridge")
+    dependsOn("prepareRuntimeResources")
     val runTask = this as JavaExec
     runTask.jvmArgs(
         "-Djna.library.path=${project.file("appResources/windows/mpv").absolutePath}",
         "-Djava.library.path=${project.file("build/native/jni").absolutePath}",
+        "-Dcompose.application.resources.dir=${layout.buildDirectory.dir("generated/appResources/windows").get().asFile.absolutePath}",
         "-Dcloudstream.version=$appVersion",
     )
 }
@@ -246,7 +247,34 @@ val compileNativeBridge by tasks.registering(Exec::class) {
     commandLine("pwsh", "-NoProfile", "-File", rootProject.file("compile_jni.ps1").absolutePath)
 }
 
+val compilePluginBrowserHosts by tasks.registering(Exec::class) {
+    group = "build"
+    workingDir = rootProject.projectDir
+    inputs.file("src/main/cpp/windows/build_plugin_hosts.ps1")
+    inputs.file("src/main/cpp/windows/plugin_inline_browser_host.cpp")
+    inputs.file("src/main/cpp/windows/orbit_worker_host.cpp")
+    inputs.file(rootProject.file(".github/scripts/fetch-native-toolchain.ps1"))
+    inputs.dir("src/main/cpp/webview2/build/native/include")
+    inputs.file("src/main/cpp/webview2/build/native/x64/WebView2Loader.dll")
+    outputs.dir(layout.buildDirectory.dir("native/plugin-browser"))
+    commandLine(
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        project.file("src/main/cpp/windows/build_plugin_hosts.ps1").absolutePath,
+        "-RepoRoot",
+        rootProject.projectDir.absolutePath,
+        "-OutputDirectory",
+        layout.buildDirectory.dir("native/plugin-browser").get().asFile.absolutePath,
+    )
+}
+
 val prepareRuntimeResources by tasks.registering(Sync::class) {
+    dependsOn(compilePluginBrowserHosts)
+    from(layout.buildDirectory.dir("native/plugin-browser")) {
+        into("windows/plugin-browser")
+        include("OrbitInlineBrowserHost.exe", "OrbitWorkerHost.exe", "WebView2Loader.dll", "plugin-browser-build.json")
+    }
     dependsOn(compileNativeBridge)
     from("appResources") { exclude("windows/jni/player_bridge.dll") }
     from(layout.buildDirectory.dir("native/jni")) { into("windows/jni") }
@@ -340,4 +368,185 @@ tasks.register<JavaExec>("runTestMpvPlayer") {
     mainClass.set("com.lagradost.cloudstream3.desktop.test.TestMpvPlayerKt")
     classpath = sourceSets["main"].runtimeClasspath
     jvmArgs("-Djna.library.path=appResources/windows/mpv")
+}
+
+/** Explicit local native-browser fixture; never runs during a release or ordinary test task. */
+tasks.register<JavaExec>("verifyInlineAndroidWebView") {
+    group = "verification"
+    description = "Runs the experimental Android inline WebView contract against a locally compiled browser host."
+    dependsOn("testClasses")
+    mainClass.set("com.lagradost.cloudstream3.desktop.pluginbrowser.InlineAndroidWebViewProof")
+    classpath = sourceSets["test"].runtimeClasspath
+    dependsOn(prepareRuntimeResources)
+    val binaries =
+        providers.gradleProperty("inlineBrowserHostDirectory").orElse(
+            layout.buildDirectory.dir("generated/appResources/windows/plugin-browser").map { it.asFile.absolutePath },
+        )
+    doFirst {
+        require(binaries.isPresent) { "Set -PinlineBrowserHostDirectory to the verified native host directory." }
+        args(file(binaries.get()).absolutePath)
+    }
+}
+
+/** Ordinary Android WebView ABI proof, only in an explicitly configured fixture JVM. */
+tasks.register<JavaExec>("verifyOrdinaryWebView") {
+    group = "verification"
+    description = "Verifies ordinary WebView ABI and scoped inline browser ownership."
+    dependsOn("testClasses")
+    mainClass.set("com.lagradost.cloudstream3.desktop.pluginbrowser.OrdinaryWebViewProof")
+    classpath = sourceSets["test"].runtimeClasspath
+    dependsOn(prepareRuntimeResources)
+    val binaries =
+        providers.gradleProperty("inlineBrowserHostDirectory").orElse(
+            layout.buildDirectory.dir("generated/appResources/windows/plugin-browser").map { it.asFile.absolutePath },
+        )
+    doFirst {
+        require(binaries.isPresent) { "Set -PinlineBrowserHostDirectory to the verified native host directory." }
+        args(file(binaries.get()).absolutePath)
+    }
+}
+/** Explicit network development fixture; uses only a loopback HTTP server. */
+tasks.register<JavaExec>("verifyNetworkWebView") {
+    group = "verification"
+    dependsOn("testClasses")
+    mainClass.set("com.lagradost.cloudstream3.desktop.pluginbrowser.NetworkWebViewProof")
+    classpath = sourceSets["test"].runtimeClasspath
+    dependsOn(prepareRuntimeResources)
+    val binaries =
+        providers.gradleProperty("inlineBrowserHostDirectory").orElse(
+            layout.buildDirectory.dir("generated/appResources/windows/plugin-browser").map { it.asFile.absolutePath },
+        )
+    doFirst {
+        require(binaries.isPresent) { "Set -PinlineBrowserHostDirectory to the verified native host directory." }
+        args(file(binaries.get()).absolutePath)
+    }
+}
+
+/** Explicit packaged synthetic plugin against the ordinary worker protocol. */
+tasks.register<JavaExec>("verifyBrowserWorkerIntegration") {
+    group = "verification"
+    dependsOn("testClasses")
+    mainClass.set("com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerIntegrationProof")
+    classpath = sourceSets["test"].runtimeClasspath
+    dependsOn(prepareRuntimeResources)
+    val binaries =
+        providers.gradleProperty("inlineBrowserHostDirectory").orElse(
+            layout.buildDirectory.dir("generated/appResources/windows/plugin-browser").map { it.asFile.absolutePath },
+        )
+    doFirst {
+        require(binaries.isPresent) { "Set -PinlineBrowserHostDirectory to the verified native host directory." }
+        args(file(binaries.get()).absolutePath)
+    }
+}
+
+tasks.register<JavaExec>("verifyOriginalPluginBootstrap") {
+    group = "verification"
+    dependsOn("testClasses")
+    mainClass.set("com.lagradost.cloudstream3.desktop.pluginbrowser.OriginalPluginBootstrapProof")
+    classpath = sourceSets["test"].runtimeClasspath
+    dependsOn(prepareRuntimeResources)
+    val binaries =
+        providers.gradleProperty("inlineBrowserHostDirectory").orElse(
+            layout.buildDirectory.dir("generated/appResources/windows/plugin-browser").map { it.asFile.absolutePath },
+        )
+    val inputs = providers.gradleProperty("compatibilityInputs")
+    val report = layout.buildDirectory.file("reports/original-plugin-bootstrap.json")
+    doFirst {
+        require(binaries.isPresent && inputs.isPresent)
+        val output = report.get().asFile
+        output.parentFile.mkdirs()
+        args(file(binaries.get()).absolutePath, file(inputs.get()).absolutePath, output.absolutePath)
+    }
+}
+
+tasks.register<JavaExec>("verifyJavaScriptBridge") {
+    group = "verification"
+    dependsOn("testClasses")
+    mainClass.set("com.lagradost.cloudstream3.desktop.pluginbrowser.JavaScriptBridgeProof")
+    classpath = sourceSets["test"].runtimeClasspath
+    dependsOn(prepareRuntimeResources)
+    val binaries =
+        providers.gradleProperty("inlineBrowserHostDirectory").orElse(
+            layout.buildDirectory.dir("generated/appResources/windows/plugin-browser").map { it.asFile.absolutePath },
+        )
+    doFirst {
+        require(binaries.isPresent)
+        args(file(binaries.get()).absolutePath)
+    }
+}
+
+tasks.register<JavaExec>("verifyPluginCrashRecovery") {
+    group = "verification"
+    dependsOn("testClasses")
+    mainClass.set("com.lagradost.cloudstream3.desktop.repo.PluginCrashRecoveryProof")
+    classpath = sourceSets["test"].runtimeClasspath
+}
+tasks.register<JavaExec>("verifyWebResourceInterception") {
+    group = "verification"
+    dependsOn("testClasses")
+    mainClass.set("com.lagradost.cloudstream3.desktop.pluginbrowser.WebResourceInterceptionProof")
+    classpath = sourceSets["test"].runtimeClasspath
+    dependsOn(prepareRuntimeResources)
+    val binaries =
+        providers.gradleProperty("inlineBrowserHostDirectory").orElse(
+            layout.buildDirectory.dir("generated/appResources/windows/plugin-browser").map { it.asFile.absolutePath },
+        )
+    doFirst {
+        require(binaries.isPresent)
+        args(file(binaries.get()).absolutePath)
+    }
+}
+tasks.register<JavaExec>("verifySharedBrowserProfile") {
+    group = "verification"
+    dependsOn("testClasses")
+    mainClass.set("com.lagradost.cloudstream3.desktop.pluginbrowser.SharedBrowserProfileProof")
+    classpath = sourceSets["test"].runtimeClasspath
+    dependsOn(prepareRuntimeResources)
+    val binaries =
+        providers.gradleProperty("inlineBrowserHostDirectory").orElse(
+            layout.buildDirectory.dir("generated/appResources/windows/plugin-browser").map { it.asFile.absolutePath },
+        )
+    doFirst {
+        require(binaries.isPresent)
+        args(file(binaries.get()).absolutePath)
+    }
+}
+// Public CI fixtures require only the application-owned native resources, not
+// the developer's private original-package corpus.
+tasks.register<JavaExec>("verifySharedDataConsistency") {
+    group = "verification"
+    dependsOn("testClasses")
+    mainClass.set("com.lagradost.cloudstream3.desktop.SharedDataConsistencyProof")
+    classpath = sourceSets["test"].runtimeClasspath
+}
+
+val verifyNativePluginRuntime by tasks.registering(Exec::class) {
+    group = "verification"
+    dependsOn(prepareRuntimeResources)
+    commandLine(
+        "pwsh",
+        "-NoProfile",
+        "-File",
+        project.file("src/test/cpp/verify_plugin_runtime_native.ps1").absolutePath,
+        "-HostDirectory",
+        layout.buildDirectory.dir("generated/appResources/windows/plugin-browser").get().asFile.absolutePath,
+    )
+}
+
+val browserVerificationTasks =
+    listOf(
+        "verifyInlineAndroidWebView",
+        "verifyOrdinaryWebView",
+        "verifyNetworkWebView",
+        "verifyBrowserWorkerIntegration",
+        "verifyJavaScriptBridge",
+        "verifyWebResourceInterception",
+        "verifySharedBrowserProfile",
+    )
+tasks.register("verifyDesktopRuntime") {
+    group = "verification"
+    description = "Verifies desktop plugin/browser contracts, shared data and crash recovery using local fixtures."
+    dependsOn(verifyNativePluginRuntime)
+    dependsOn(browserVerificationTasks)
+    dependsOn("verifyPluginCrashRecovery", "verifySharedDataConsistency")
 }

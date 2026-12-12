@@ -139,63 +139,50 @@ fun initNetwork() {
         }
     }
 
-    // Bind the CookieManager stub to OkHttp CookieJar and merge with CloudflareKiller clearance cookies
-    android.webkit.CookieManager.setCookieHandler = { url, value ->
-        val httpUrl = url.toHttpUrlOrNull()
-        if (httpUrl != null) {
-            val parsedCookie = okhttp3.Cookie.parse(httpUrl, value)
-            val cookie = if (parsedCookie != null) {
-                parsedCookie
-            } else {
-                val parts = value.split(";", limit = 2)[0].split("=", limit = 2)
-                if (parts.size == 2) {
-                    val k = parts[0].trim()
-                    val v = parts[1].trim()
-                    if (k.isNotEmpty()) {
-                        try {
-                            okhttp3.Cookie.Builder()
-                                .domain(httpUrl.host)
-                                .path("/")
-                                .name(k)
-                                .value(v)
-                                .build()
-                        } catch (_: Exception) {
-                            null
-                        }
-                    } else {
-                        null
-                    }
-                } else {
-                    null
-                }
-            }
-            if (cookie != null) {
-                app.baseClient.cookieJar.saveFromResponse(httpUrl, listOf(cookie))
-            }
+    // Browser-provisioned workers share one native profile cookie authority.
+    // Desktop/legacy HTTP-only callers retain their existing persistent jar.
+    android.webkit.CookieManager.setCookieHandler = cookieSet@{ url, value ->
+        val httpUrl = url.toHttpUrlOrNull() ?: return@cookieSet false
+        if (com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerRuntime.hasCookieProfile()) {
+            return@cookieSet com.lagradost.cloudstream3.desktop.network.NativeCookieInterop.writeRaw(httpUrl, value)
         }
+        val cookie = okhttp3.Cookie.parse(httpUrl, value) ?: return@cookieSet false
+        if (cookie.secure && !httpUrl.isHttps) return@cookieSet false
+        if (value.split(';').drop(1).any { it.trim().substringBefore('=').trim().equals("Partitioned", ignoreCase = true) }) {
+            return@cookieSet false
+        }
+        app.baseClient.cookieJar.saveFromResponse(httpUrl, listOf(cookie))
+        true
     }
 
     android.webkit.CookieManager.getCookieHandler = { url ->
-        val httpUrl = url.toHttpUrlOrNull()
-        if (httpUrl != null) {
-            val jarCookies = app.baseClient.cookieJar.loadForRequest(httpUrl)
-            val cfCookies = CloudflareKiller.getSavedCookies(httpUrl.host)
-            val merged = mutableMapOf<String, String>()
-            jarCookies.forEach { merged[it.name] = it.value }
-            cfCookies.forEach { (k, v) -> merged[k] = v }
-            if (merged.isNotEmpty()) {
-                merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
-            } else {
-                null
-            }
-        } else {
-            null
+        url.toHttpUrlOrNull()?.let { httpUrl ->
+            app.baseClient.cookieJar.loadForRequest(httpUrl)
+                .filter { it.matches(httpUrl) && it.expiresAt > System.currentTimeMillis() }
+                .sortedByDescending { it.path.length }
+                .joinToString("; ") { "${it.name}=${it.value}" }.takeIf { it.isNotEmpty() }
         }
     }
 
-    android.webkit.CookieManager.removeAllCookiesHandler = { callback ->
-        (app.baseClient.cookieJar as? com.lagradost.cloudstream3.desktop.network.DesktopCookieJar)?.removeAll()
-        callback?.onReceiveValue(true)
+    fun removeCookies(sessionOnly: Boolean): Boolean {
+        val jar = app.baseClient.cookieJar as? com.lagradost.cloudstream3.desktop.network.DesktopCookieJar
+        return if (sessionOnly) {
+            val removed = jar?.removeSessionCookies() ?: false
+            CloudflareKiller.clearSessionClearance()
+            removed
+        } else {
+            val removed = jar?.removeAllCookies() ?: false
+            CloudflareKiller.clearStoredClearanceCache()
+            removed
+        }
+    }
+
+    android.webkit.CookieManager.removeAllCookiesHandler = { removeCookies(false) }
+    android.webkit.CookieManager.removeSessionCookiesHandler = { removeCookies(true) }
+    android.webkit.CookieManager.hasCookiesHandler = {
+        val native = com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerRuntime.hasCookies()
+        native || (app.baseClient.cookieJar as? com.lagradost.cloudstream3.desktop.network.DesktopCookieJar)
+            ?.getAllStoredCookies()?.isNotEmpty() == true
     }
 
     com.lagradost.cloudstream3.desktop.network.NetworkMonitor.initialize()

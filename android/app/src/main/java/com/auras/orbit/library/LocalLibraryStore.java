@@ -26,7 +26,7 @@ import java.net.URISyntaxException;
 /** Profile-scoped local lists, resume state, and collections for the Orbit shell. */
 public final class LocalLibraryStore extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "orbit_local_library.db";
-    private static final int DATABASE_VERSION = 8;
+    private static final int DATABASE_VERSION = 10;
 
     private static final String TABLE_TITLES = "saved_titles";
     private static final String TABLE_PLAYBACK = "playback_progress";
@@ -43,8 +43,12 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             "score"
     };
     private static final String[] ROW_RESUME_TEXT_TIE_FIELDS = {
-            "resume_episode_id", "resume_episode_title"
+            "resume_episode_id", "resume_episode_title", "continuation_state"
     };
+
+    public static final String CONTINUATION_IN_PROGRESS = "IN_PROGRESS";
+    public static final String CONTINUATION_NEXT_EPISODE = "NEXT_EPISODE";
+    public static final String CONTINUATION_CAUGHT_UP = "CAUGHT_UP";
 
     public static final String STATUS_NONE = "NONE";
     public static final String STATUS_WATCHING = "WATCHING";
@@ -95,6 +99,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 + "watch_status TEXT NOT NULL DEFAULT 'NONE',"
                 + "progress_ms INTEGER NOT NULL DEFAULT 0,"
                 + "duration_ms INTEGER NOT NULL DEFAULT 0,"
+                + "continuation_state TEXT NOT NULL DEFAULT '',"
                 + "resume_episode_id TEXT NOT NULL DEFAULT '',"
                 + "resume_episode_title TEXT NOT NULL DEFAULT '',"
                 + "resume_artwork_ref TEXT NOT NULL DEFAULT '',"
@@ -155,6 +160,19 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         if (oldVersion < 6) createEpisodeWatchStateTable(db);
         if (oldVersion < 7) createRecentSearchesTable(db);
         if (oldVersion < 8) addTextColumnIfMissing(db, TABLE_TITLES, "score");
+        if (oldVersion < 9) {
+            addTextColumnIfMissing(db, TABLE_TITLES, "continuation_state");
+            addTextColumnIfMissing(db, TABLE_PLAYBACK, "continuation_state");
+        }
+        if (oldVersion < 10) {
+            if (oldVersion >= 6) {
+                db.execSQL("ALTER TABLE " + TABLE_EPISODE_WATCH_STATES + " ADD COLUMN progress_ms INTEGER NOT NULL DEFAULT 0");
+                db.execSQL("ALTER TABLE " + TABLE_EPISODE_WATCH_STATES + " ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0");
+                db.execSQL("ALTER TABLE " + TABLE_EPISODE_WATCH_STATES + " ADD COLUMN progress_updated_at INTEGER NOT NULL DEFAULT 0");
+                db.execSQL("ALTER TABLE " + TABLE_EPISODE_WATCH_STATES + " ADD COLUMN progress_source_id TEXT NOT NULL DEFAULT ''");
+            }
+            seedEpisodeProgress(db);
+        }
     }
 
     private static void createEpisodeWatchStateTable(SQLiteDatabase db) {
@@ -164,6 +182,10 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 + "episode_stable_id TEXT NOT NULL,"
                 + "watched INTEGER NOT NULL DEFAULT 0,"
                 + "updated_at INTEGER NOT NULL DEFAULT 0,"
+                + "progress_ms INTEGER NOT NULL DEFAULT 0,"
+                + "duration_ms INTEGER NOT NULL DEFAULT 0,"
+                + "progress_updated_at INTEGER NOT NULL DEFAULT 0,"
+                + "progress_source_id TEXT NOT NULL DEFAULT '',"
                 + "PRIMARY KEY(profile_id, title_stable_id, episode_stable_id))");
         db.execSQL("CREATE INDEX IF NOT EXISTS episode_watch_profile_title ON "
                 + TABLE_EPISODE_WATCH_STATES
@@ -212,6 +234,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 + "watch_status TEXT NOT NULL DEFAULT 'NONE',"
                 + "progress_ms INTEGER NOT NULL DEFAULT 0,"
                 + "duration_ms INTEGER NOT NULL DEFAULT 0,"
+                + "continuation_state TEXT NOT NULL DEFAULT '',"
                 + "resume_episode_id TEXT NOT NULL DEFAULT '',"
                 + "resume_episode_title TEXT NOT NULL DEFAULT '',"
                 + "resume_artwork_ref TEXT NOT NULL DEFAULT '',"
@@ -382,8 +405,8 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 + " THEN s.poster_url ELSE '' END AS saved_poster_fallback_url FROM "
                 + TABLE_PLAYBACK + " p LEFT JOIN "
                 + TABLE_TITLES + " s ON p.profile_id=s.profile_id AND p.stable_id=s.stable_id"
-                + " WHERE p.profile_id=? AND p.progress_ms>0"
-                + " AND (p.duration_ms<=0 OR p.progress_ms<p.duration_ms)"
+                + " WHERE p.profile_id=? AND (p.continuation_state='NEXT_EPISODE' OR (p.continuation_state<>'CAUGHT_UP' AND p.progress_ms>0"
+                + " AND (p.duration_ms<=0 OR p.progress_ms<p.duration_ms)))"
                 + " AND COALESCE(s.watch_status, p.watch_status)<>?"
                 + " ORDER BY p.updated_at DESC LIMIT ?";
         try (Cursor cursor = getReadableDatabase().rawQuery(sql,
@@ -414,8 +437,8 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         if (isBlank(profileId) || isBlank(stableId)) return false;
         String sql = "SELECT 1 FROM " + TABLE_PLAYBACK + " p LEFT JOIN " + TABLE_TITLES
                 + " s ON p.profile_id=s.profile_id AND p.stable_id=s.stable_id"
-                + " WHERE p.profile_id=? AND p.stable_id=? AND p.progress_ms>0"
-                + " AND (p.duration_ms<=0 OR p.progress_ms<p.duration_ms)"
+                + " WHERE p.profile_id=? AND p.stable_id=? AND (p.continuation_state='NEXT_EPISODE' OR (p.continuation_state<>'CAUGHT_UP' AND p.progress_ms>0"
+                + " AND (p.duration_ms<=0 OR p.progress_ms<p.duration_ms)))"
                 + " AND COALESCE(s.watch_status, p.watch_status)<>? LIMIT 1";
         try (Cursor cursor = getReadableDatabase().rawQuery(sql,
                 new String[]{profileId, stableId, STATUS_COMPLETED})) {
@@ -463,8 +486,8 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
     private static String continueWatchingStableIdSubquery() {
         return "stable_id IN (SELECT p.stable_id FROM " + TABLE_PLAYBACK + " p LEFT JOIN "
                 + TABLE_TITLES + " s ON p.profile_id=s.profile_id AND p.stable_id=s.stable_id"
-                + " WHERE p.profile_id=? AND p.progress_ms>0"
-                + " AND (p.duration_ms<=0 OR p.progress_ms<p.duration_ms)"
+                + " WHERE p.profile_id=? AND (p.continuation_state='NEXT_EPISODE' OR (p.continuation_state<>'CAUGHT_UP' AND p.progress_ms>0"
+                + " AND (p.duration_ms<=0 OR p.progress_ms<p.duration_ms)))"
                 + " AND COALESCE(s.watch_status, p.watch_status)<>?)";
     }
 
@@ -472,6 +495,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         ContentValues values = new ContentValues();
         values.put("progress_ms", 0L);
         values.put("duration_ms", 0L);
+        values.put("continuation_state", "");
         values.put("resume_episode_id", "");
         values.put("resume_episode_title", "");
         values.put("resume_artwork_ref", "");
@@ -505,6 +529,51 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 "profile_id=? AND title_stable_id=? AND episode_stable_id=?",
                 new String[]{profileId, titleStableId, episodeStableId}, null, null, null, "1")) {
             return cursor.moveToFirst() && cursor.getInt(0) != 0;
+        }
+    }
+
+    private static final String EPISODE_KEY = "profile_id=? AND title_stable_id=? AND episode_stable_id=?";
+
+    /** Resume an exact episode, never a different source or a watched episode. */
+    public synchronized long getEpisodeResumePosition(String profile, String title, String source, String episode) {
+        if (isBlank(profile) || isBlank(title) || isBlank(episode)) return 0L;
+        try (Cursor cursor = getReadableDatabase().query(TABLE_EPISODE_WATCH_STATES,
+                new String[]{"progress_ms","duration_ms","watched"},
+                EPISODE_KEY + " AND progress_source_id=?",
+                new String[]{profile,title,episode,clean(source)},null,null,null,"1")) {
+            if (!cursor.moveToFirst() || cursor.getInt(2) != 0) return 0L;
+            long position = cursor.getLong(0), duration = cursor.getLong(1);
+            return com.auras.orbit.player.PlaybackCompletionPolicy.reachesThreshold(position,duration)
+                    ? 0L : Math.max(0L,position);
+        }
+    }
+
+    private static void writeEpisodeProgress(SQLiteDatabase db, String profile, String title,
+            String source, String episode, long position, long duration, long updatedAt) {
+        if (isBlank(episode)) return;
+        String[] key = {profile,title,episode};
+        ContentValues identity = new ContentValues();
+        identity.put("profile_id",profile);
+        identity.put("title_stable_id",title);
+        identity.put("episode_stable_id",episode);
+        db.insertWithOnConflict(TABLE_EPISODE_WATCH_STATES,null,identity,SQLiteDatabase.CONFLICT_IGNORE);
+        ContentValues values = new ContentValues();
+        values.put("progress_ms",Math.max(0L,position));
+        values.put("duration_ms",Math.max(0L,duration));
+        values.put("progress_updated_at",updatedAt);
+        values.put("progress_source_id",clean(source));
+        db.update(TABLE_EPISODE_WATCH_STATES,values,EPISODE_KEY+" AND progress_updated_at<=?",
+                new String[]{profile,title,episode,Long.toString(updatedAt)});
+    }
+
+    private static void seedEpisodeProgress(SQLiteDatabase db) {
+        try (Cursor c = db.query(TABLE_PLAYBACK,
+                new String[]{"profile_id","stable_id","source_id","resume_episode_id",
+                        "progress_ms","duration_ms","updated_at"},
+                "UPPER(media_type)='SERIES' AND resume_episode_id<>'' AND progress_ms>0 AND continuation_state<>'NEXT_EPISODE'",
+                null,null,null,null)) {
+            while(c.moveToNext()) writeEpisodeProgress(db,c.getString(0),c.getString(1),
+                    c.getString(2),c.getString(3),c.getLong(4),c.getLong(5),c.getLong(6));
         }
     }
 
@@ -552,7 +621,17 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 values.put("watched", watched ? 1 : 0);
                 values.put("updated_at", updatedAt);
                 db.insertWithOnConflict(TABLE_EPISODE_WATCH_STATES, null, values,
-                        SQLiteDatabase.CONFLICT_REPLACE);
+                        SQLiteDatabase.CONFLICT_IGNORE);
+                db.update(TABLE_EPISODE_WATCH_STATES, values, EPISODE_KEY,
+                        new String[]{profileId,titleStableId,episodeStableId});
+                if (!watched) {
+                    ContentValues reset = new ContentValues();
+                    reset.put("progress_ms",0L);
+                    reset.put("duration_ms",0L);
+                    reset.put("progress_updated_at",updatedAt);
+                    db.update(TABLE_EPISODE_WATCH_STATES,reset,EPISODE_KEY,
+                            new String[]{profileId,titleStableId,episodeStableId});
+                }
             }
             db.setTransactionSuccessful();
         } finally {
@@ -596,6 +675,8 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         ContentValues values = new ContentValues();
         values.put("progress_ms", boundedProgress);
         values.put("duration_ms", boundedDuration);
+        values.put("continuation_state", continuationForProgress(db, profileId, stableId,
+                episodeId, boundedProgress));
         values.put("resume_episode_id", clean(episodeId));
         values.put("resume_episode_title", clean(episodeTitle));
         values.put("resume_artwork_ref", normalizedArtworkRef);
@@ -616,6 +697,83 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
     public synchronized boolean recordPlaybackProgress(String profileId, SavedTitle title, long progressMs,
             long durationMs, String episodeId, String episodeTitle, int season, int episodeNumber,
             String resumeArtworkRef) {
+        return recordPlaybackProgressWithState(profileId, title, progressMs, durationMs,
+                episodeId, episodeTitle, season, episodeNumber, resumeArtworkRef, null);
+    }
+
+    private static String continuationForProgress(SQLiteDatabase db, String profileId,
+            String stableId, String episodeId, long progress) {
+        if (progress == 0L && !isBlank(episodeId)) {
+            ContentValues existing = findRow(db, TABLE_PLAYBACK, "profile_id=? AND stable_id=?",
+                    new String[]{profileId, stableId});
+            if (existing != null && CONTINUATION_NEXT_EPISODE.equals(
+                    existing.getAsString("continuation_state"))
+                    && clean(episodeId).equals(existing.getAsString("resume_episode_id"))) {
+                return CONTINUATION_NEXT_EPISODE;
+            }
+        }
+        return CONTINUATION_IN_PROGRESS;
+    }
+
+    /** Commit completion and the successor together, independently of stream resolution. */
+    public synchronized boolean recordPlaybackCompletion(String profileId, SavedTitle title,
+            long positionMs, long durationMs, String episodeId, String episodeTitle,
+            int season, int episodeNumber, String nextId, String nextTitle,
+            int nextSeason, int nextNumber, String nextArtworkRef) {
+        boolean series = "SERIES".equalsIgnoreCase(title.mediaType);
+        boolean hasNext = series && !isBlank(episodeId) && !isBlank(nextId)
+                && !clean(episodeId).equals(clean(nextId));
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            if (series && !isBlank(episodeId)) {
+                setEpisodeWatched(profileId, title.stableId, episodeId, true);
+                writeEpisodeProgress(db,profileId,title.stableId,title.sourceId,episodeId,
+                        0L,Math.max(0L,durationMs),System.currentTimeMillis());
+            }
+            boolean recorded = recordPlaybackProgressWithState(profileId, title,
+                    hasNext ? 0L : positionMs, hasNext ? 0L : durationMs,
+                    hasNext ? nextId : episodeId, hasNext ? nextTitle : episodeTitle,
+                    hasNext ? nextSeason : season, hasNext ? nextNumber : episodeNumber,
+                    hasNext ? clean(nextArtworkRef) : null,
+                    hasNext ? CONTINUATION_NEXT_EPISODE : CONTINUATION_CAUGHT_UP);
+            if (recorded) db.setTransactionSuccessful();
+            return recorded;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    /** Reconcile old history against an exact, current provider catalogue without replacing newer writes. */
+    public synchronized SavedTitle reconcileCompletedPlayback(String profileId, SavedTitle expected,
+            String nextId, String nextTitle, int nextSeason, int nextNumber) {
+        if (expected == null) return null;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            SavedTitle current = getPlaybackProgress(profileId, expected.stableId);
+            if (current == null || current.updatedAt != expected.updatedAt
+                    || !current.resumeEpisodeId.equals(expected.resumeEpisodeId)
+                    || !current.sourceId.equals(expected.sourceId)
+                    || current.progressMs != expected.progressMs
+                    || !current.continuationState.equals(expected.continuationState)) return current;
+            boolean caughtUp = CONTINUATION_CAUGHT_UP.equals(current.continuationState);
+            boolean legacy = !CONTINUATION_NEXT_EPISODE.equals(current.continuationState)
+                    && !caughtUp && com.auras.orbit.player.PlaybackCompletionPolicy
+                    .reachesThreshold(current.progressMs, current.durationMs);
+            if (!legacy && !(caughtUp && !isBlank(nextId))) return current;
+            if (!recordPlaybackCompletion(profileId, current, current.progressMs, current.durationMs,
+                    current.resumeEpisodeId, current.resumeEpisodeTitle, current.resumeSeason,
+                    current.resumeEpisodeNumber, nextId, nextTitle, nextSeason, nextNumber, "")) return current;
+            SavedTitle updated = getPlaybackProgress(profileId, expected.stableId);
+            db.setTransactionSuccessful();
+            return updated;
+        } finally { db.endTransaction(); }
+    }
+
+    private boolean recordPlaybackProgressWithState(String profileId, SavedTitle title,
+            long progressMs, long durationMs, String episodeId, String episodeTitle,
+            int season, int episodeNumber, String resumeArtworkRef, String explicitState) {
         requireId(profileId, "profile id");
         if (title == null) throw new IllegalArgumentException("title metadata is required");
         requireId(title.stableId, "stable title id");
@@ -669,6 +827,10 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             values.put("watch_status", STATUS_NONE);
             values.put("progress_ms", boundedProgress);
             values.put("duration_ms", boundedDuration);
+            String state = explicitState == null
+                    ? continuationForProgress(db, profileId, title.stableId, episodeId, boundedProgress)
+                    : explicitState;
+            values.put("continuation_state", state);
             values.put("resume_episode_id", clean(episodeId));
             values.put("resume_episode_title", clean(episodeTitle));
             String normalizedArtworkRef = resumeArtworkRef == null
@@ -680,10 +842,15 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             values.put("resume_episode_number", episodeNumber);
             values.put("updated_at", now);
             db.insertWithOnConflict(TABLE_PLAYBACK, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+            if ("SERIES".equalsIgnoreCase(title.mediaType) && explicitState == null && !isBlank(episodeId)) {
+                writeEpisodeProgress(db,profileId,title.stableId,title.sourceId,episodeId,
+                        boundedProgress,boundedDuration,now);
+            }
 
             ContentValues savedProgress = new ContentValues();
             savedProgress.put("progress_ms", boundedProgress);
             savedProgress.put("duration_ms", boundedDuration);
+            savedProgress.put("continuation_state", state);
             savedProgress.put("resume_episode_id", clean(episodeId));
             savedProgress.put("resume_episode_title", clean(episodeTitle));
             savedProgress.put("resume_artwork_ref", normalizedArtworkRef);
@@ -1000,6 +1167,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             mergeTitleRows(db, TABLE_TITLES, savedTitles, true);
             mergeTitleRows(db, TABLE_PLAYBACK, playback, false);
             mergeEpisodeWatchStates(db, episodeWatchStates);
+            seedEpisodeProgress(db);
             for (int index = 0; index < playback.length(); index++) {
                 JSONObject row = requiredObject(playback, index);
                 copyNewerProgressToSavedTitle(db, row.getString("profileId"), row.getString("stableId"));
@@ -1073,6 +1241,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 row.put("watchStatus", cursor.getString(cursor.getColumnIndexOrThrow("watch_status")));
                 row.put("progressMs", cursor.getLong(cursor.getColumnIndexOrThrow("progress_ms")));
                 row.put("durationMs", cursor.getLong(cursor.getColumnIndexOrThrow("duration_ms")));
+                row.put("continuationState", cursor.getString(cursor.getColumnIndexOrThrow("continuation_state")));
                 row.put("resumeEpisodeId", cursor.getString(cursor.getColumnIndexOrThrow("resume_episode_id")));
                 row.put("resumeEpisodeTitle", cursor.getString(cursor.getColumnIndexOrThrow("resume_episode_title")));
                 row.put("resumeSeason", cursor.getInt(cursor.getColumnIndexOrThrow("resume_season")));
@@ -1128,6 +1297,10 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 row.put("episodeStableId", cursor.getString(cursor.getColumnIndexOrThrow("episode_stable_id")));
                 row.put("watched", cursor.getInt(cursor.getColumnIndexOrThrow("watched")) != 0);
                 row.put("updatedAt", cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")));
+                row.put("progressMs",cursor.getLong(cursor.getColumnIndexOrThrow("progress_ms")));
+                row.put("durationMs",cursor.getLong(cursor.getColumnIndexOrThrow("duration_ms")));
+                row.put("progressUpdatedAt",cursor.getLong(cursor.getColumnIndexOrThrow("progress_updated_at")));
+                row.put("progressSourceId",cursor.getString(cursor.getColumnIndexOrThrow("progress_source_id")));
                 rows.put(row);
             }
         }
@@ -1142,6 +1315,15 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             String titleStableId = row.getString("titleStableId");
             String episodeStableId = row.getString("episodeStableId");
             long updatedAt = row.getLong("updatedAt");
+            if (row.has("progressUpdatedAt")) {
+                long position = row.getLong("progressMs"), duration = row.getLong("durationMs");
+                long stamp = row.getLong("progressUpdatedAt");
+                String source = row.getString("progressSourceId");
+                if (position < 0 || duration < 0 || stamp < 0 || source.length() > 4096
+                        || (duration > 0 && position > duration)) throw new IllegalArgumentException("Invalid episode progress");
+                if (stamp > 0) writeEpisodeProgress(db,profileId,titleStableId,source,
+                        episodeStableId,position,duration,stamp);
+            }
             if (updatedAt < episodeWatchUpdatedAt(db, profileId, titleStableId, episodeStableId)) {
                 continue;
             }
@@ -1152,7 +1334,9 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             values.put("watched", row.getBoolean("watched") ? 1 : 0);
             values.put("updated_at", updatedAt);
             db.insertWithOnConflict(TABLE_EPISODE_WATCH_STATES, null, values,
-                    SQLiteDatabase.CONFLICT_REPLACE);
+                    SQLiteDatabase.CONFLICT_IGNORE);
+            db.update(TABLE_EPISODE_WATCH_STATES,values,EPISODE_KEY,
+                    new String[]{profileId,titleStableId,episodeStableId});
         }
     }
 
@@ -1185,7 +1369,8 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 copyNonEmpty(incoming, merged, "creator");
                 if (saved) copyNonEmpty(incoming, merged, "score");
                 copy(incoming, merged, "progress_ms", "duration_ms", "resume_episode_id",
-                        "resume_episode_title", "resume_season", "resume_episode_number");
+                        "resume_episode_title", "resume_season", "resume_episode_number",
+                        "continuation_state");
                 mergeResumeArtworkReference(incoming, current, merged);
                 if (saved) copy(incoming, merged, "watch_status");
             } else if (incomingUpdated == currentUpdated
@@ -1193,7 +1378,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 copy(incoming, merged, "source_id", "title", "media_type", "detail_url",
                         "year", "synopsis", "progress_ms", "duration_ms",
                         "resume_episode_id", "resume_episode_title", "resume_season",
-                        "resume_episode_number");
+                        "resume_episode_number", "continuation_state");
                 copyNonEmpty(incoming, merged, "poster_url");
                 mergeResumeArtworkReference(incoming, current, merged);
                 copyNonEmpty(incoming, merged, "creator");
@@ -1368,6 +1553,19 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         values.put("watch_status", row.getString("watchStatus"));
         values.put("progress_ms", row.getLong("progressMs"));
         values.put("duration_ms", row.getLong("durationMs"));
+        String continuation = row.optString("continuationState", "");
+        if (!continuation.isEmpty() && !CONTINUATION_IN_PROGRESS.equals(continuation)
+                && !CONTINUATION_NEXT_EPISODE.equals(continuation)
+                && !CONTINUATION_CAUGHT_UP.equals(continuation)) {
+            throw new JSONException("Invalid continuation state");
+        }
+        if (CONTINUATION_NEXT_EPISODE.equals(continuation)
+                && (!"SERIES".equalsIgnoreCase(row.getString("mediaType"))
+                || isBlank(row.getString("resumeEpisodeId"))
+                || row.getLong("progressMs") != 0L)) {
+            throw new JSONException("Invalid next episode continuation");
+        }
+        values.put("continuation_state", continuation);
         values.put("resume_episode_id", row.getString("resumeEpisodeId"));
         values.put("resume_episode_title", row.getString("resumeEpisodeTitle"));
         // Artwork bytes are not part of the archive, so imports start without cache references.
@@ -1475,7 +1673,8 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
 
     private static void copyProgressToSavedTitle(SQLiteDatabase db, String profileId, String stableId) {
         String[] columns = {"progress_ms", "duration_ms", "resume_episode_id", "resume_episode_title",
-                "resume_artwork_ref", "resume_season", "resume_episode_number", "updated_at"};
+                "resume_artwork_ref", "resume_season", "resume_episode_number", "updated_at",
+                "continuation_state"};
         try (Cursor cursor = db.query(TABLE_PLAYBACK, columns, "profile_id=? AND stable_id=?",
                 new String[]{profileId, stableId}, null, null, null, "1")) {
             if (!cursor.moveToFirst()) return;
@@ -1488,6 +1687,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             progress.put("resume_season", cursor.getInt(5));
             progress.put("resume_episode_number", cursor.getInt(6));
             progress.put("updated_at", cursor.getLong(7));
+            progress.put("continuation_state", cursor.getString(8));
             db.update(TABLE_TITLES, progress, "profile_id=? AND stable_id=?",
                     new String[]{profileId, stableId});
         }
@@ -1536,7 +1736,8 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                         cursor.getColumnIndexOrThrow("resume_artwork_ref"))),
                 cursor.getInt(cursor.getColumnIndexOrThrow("resume_season")),
                 cursor.getInt(cursor.getColumnIndexOrThrow("resume_episode_number")),
-                cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")));
+                cursor.getLong(cursor.getColumnIndexOrThrow("updated_at")), "",
+                cursor.getString(cursor.getColumnIndexOrThrow("continuation_state")));
     }
 
     private static SavedTitle readPlaybackTitle(Cursor cursor) {
@@ -1560,7 +1761,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 title.score, title.savedAt, title.favorite, title.watchStatus, title.progressMs,
                 title.durationMs, title.resumeEpisodeId, title.resumeEpisodeTitle,
                 title.resumeArtworkRef, title.resumeSeason, title.resumeEpisodeNumber,
-                title.updatedAt, savedPosterFallback);
+                title.updatedAt, savedPosterFallback, title.continuationState);
     }
 
     private static String normalizeStatus(String status) {
@@ -1619,6 +1820,11 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         public final long updatedAt;
         /** Same-provider saved poster kept apart from an older URL on the progress row. */
         public final String savedPosterFallbackUrl;
+        public final String continuationState;
+
+        public boolean isNextEpisode() {
+            return CONTINUATION_NEXT_EPISODE.equals(continuationState);
+        }
 
         public SavedTitle(String stableId, String sourceId, String title, String mediaType,
                 String detailUrl, String posterUrl, String year, String synopsis) {
@@ -1647,7 +1853,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             this(stableId, sourceId, title, mediaType, detailUrl, posterUrl, year, synopsis,
                     creator, score, savedAt, favorite, watchStatus, progressMs, durationMs,
                     resumeEpisodeId, resumeEpisodeTitle, resumeArtworkRef, resumeSeason,
-                    resumeEpisodeNumber, updatedAt, "");
+                    resumeEpisodeNumber, updatedAt, "", "");
         }
 
         private SavedTitle(String stableId, String sourceId, String title, String mediaType,
@@ -1655,7 +1861,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
                 String score, long savedAt, boolean favorite, String watchStatus, long progressMs,
                 long durationMs, String resumeEpisodeId, String resumeEpisodeTitle,
                 String resumeArtworkRef, int resumeSeason, int resumeEpisodeNumber, long updatedAt,
-                String savedPosterFallbackUrl) {
+                String savedPosterFallbackUrl, String continuationState) {
             this.stableId = stableId;
             this.sourceId = sourceId;
             this.title = title;
@@ -1678,6 +1884,7 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
             this.resumeEpisodeNumber = resumeEpisodeNumber;
             this.updatedAt = updatedAt;
             this.savedPosterFallbackUrl = clean(savedPosterFallbackUrl);
+            this.continuationState = clean(continuationState);
         }
     }
 

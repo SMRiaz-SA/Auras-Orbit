@@ -5,6 +5,8 @@ import com.auras.orbit.metadata.store.OrbitMetadataCacheDatabase;
 
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -18,6 +20,57 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public final class OrbitApplicationMetadataReadSchedulingTest {
+    @Test
+    public void cachedProviderCardReadsPublishSmallChunksBeforeTheBatchFinishes() {
+        List<OrbitApplication.ProviderCatalogCardReadUpdate> updates = new ArrayList<>();
+        OrbitApplication.ProviderCatalogCardReadBatch batch =
+                new OrbitApplication.ProviderCatalogCardReadBatch(2, updates::add);
+        OrbitApplication.ProviderCatalogCardDisplay firstDisplay =
+                new OrbitApplication.ProviderCatalogCardDisplay(null, null, null, null, false);
+        OrbitApplication.ProviderCatalogCardDisplay secondDisplay =
+                new OrbitApplication.ProviderCatalogCardDisplay(null, null, null, null, false);
+
+        batch.complete("first", firstDisplay);
+        assertTrue(updates.isEmpty());
+
+        batch.complete("second", secondDisplay);
+
+        assertEquals(1, updates.size());
+        assertFalse(updates.get(0).complete);
+        assertEquals(2, updates.get(0).completedKeys.size());
+        assertSame(firstDisplay, updates.get(0).records.get("first"));
+        assertSame(secondDisplay, updates.get(0).records.get("second"));
+
+        batch.complete("third", null);
+        assertEquals(1, updates.size());
+
+        batch.finish();
+
+        assertEquals(2, updates.size());
+        assertTrue(updates.get(1).complete);
+        assertEquals(1, updates.get(1).completedKeys.size());
+        assertEquals("third", updates.get(1).completedKeys.get(0));
+        assertTrue(updates.get(1).records.isEmpty());
+    }
+
+    @Test
+    public void cachedProviderFieldsSurviveUnavailableCatalogIdentity() {
+        OrbitMetadataCacheDatabase.Display providerCache =
+                new OrbitMetadataCacheDatabase.Display("Provider title", "Provider synopsis",
+                        "2001", "https://provider.invalid/poster.jpg", true);
+
+        OrbitApplication.ProviderCatalogCardDisplay display =
+                OrbitApplication.providerCatalogDisplayWithCatalogFallback(providerCache,
+                        "Corrected title", "Corrected synopsis", 0, false, null, "MOVIE");
+
+        assertNotNull(display);
+        assertSame(providerCache, display.providerCache);
+        assertEquals("Corrected title", display.userTitle);
+        assertEquals("Corrected synopsis", display.userSynopsis);
+        assertNull(display.catalog);
+        assertFalse(display.catalogMatchVerified);
+    }
+
     @Test
     public void rejectedReadCompletesWithUnavailableSnapshot() {
         Executor rejectingWorker = command -> { throw new RejectedExecutionException(); };

@@ -146,11 +146,69 @@ object DesktopDataStore {
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
 
     private val dataFile = File(PlatformPaths.dataDir, "datastore.json")
+    private const val LEGACY_MIGRATION_KEY = "orbit_legacy_migration_sha256_v1"
+    private const val DELETED_PROFILE_IDS_KEY = "deleted_profile_ids_v1"
+
+    private fun legacyDigest(bytes: ByteArray): String =
+        java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes))
+
+    private fun belongsToProfile(key: String, profileId: Int): Boolean =
+        key.startsWith("$profileId/") || key.endsWith("_profile_$profileId") ||
+            (profileId == 0 && (key.startsWith("auth_tokens_") || key.startsWith("tracker_credentials_v1_")) && key.endsWith("_default"))
+
+    private fun archiveMigratedLegacy(digest: String) {
+        // The transaction marker proves these exact bytes were committed.
+        // Never overwrite a different existing recovery backup.
+        check(legacyDigest(dataFile.readBytes()) == digest) { "Legacy source changed after migration" }
+        val preferred = File(PlatformPaths.dataDir, "datastore.json.bak")
+        if (preferred.isFile && legacyDigest(preferred.readBytes()) == digest) {
+            java.nio.file.Files.delete(dataFile.toPath())
+            return
+        }
+        val backup = if (!preferred.exists()) {
+            preferred
+        } else {
+            File(PlatformPaths.dataDir, "datastore.json.$digest.bak")
+        }
+        if (backup.isFile && legacyDigest(backup.readBytes()) == digest) {
+            java.nio.file.Files.delete(dataFile.toPath())
+        } else {
+            java.nio.file.Files.move(dataFile.toPath(), backup.toPath())
+        }
+    }
 
     val rawKeyCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
-    @Volatile @PublishedApi
-    internal var isPreCacheLoaded = false
+    // Cache retained as a diagnostic mirror, never as the source of shared-state reads.
+    @PublishedApi
+    internal fun readSharedKey(key: String): String? {
+        val value = DatabaseFactory.database.cloudstreamDBQueries.selectKeyValue(key).executeAsOneOrNull()
+        if (value == null) rawKeyCache.remove(key) else rawKeyCache[key] = value
+        return value
+    }
+
+    // Coordinate cooperative profile mutations across JVMs. The monitor is
+    // reentrant, as library merges may call other protected methods.
+    private var mutationDepth = 0
+    private inline fun <T> profileMutation(operation: () -> T): T = synchronized(this) {
+        if (mutationDepth > 0) return@synchronized operation()
+        val path = File(PlatformPaths.dataDir, ".orbit-profile-mutation.lock").toPath()
+        java.nio.channels.FileChannel.open(
+            path,
+            java.nio.file.StandardOpenOption.CREATE,
+            java.nio.file.StandardOpenOption.WRITE,
+            java.nio.file.LinkOption.NOFOLLOW_LINKS,
+        ).use { channel ->
+            channel.lock().use {
+                mutationDepth++
+                try {
+                    operation()
+                } finally {
+                    mutationDepth--
+                }
+            }
+        }
+    }
 
     val historyUpdates = MutableStateFlow(0)
     val episodeTrackingUpdates = MutableStateFlow(0)
@@ -158,79 +216,95 @@ object DesktopDataStore {
     val pluginUpdatesFlow = MutableStateFlow(0)
 
     fun init() {
-        // Initialize the database
-        val db = DatabaseFactory.database
+        return profileMutation {
+            // Initialize the database
+            val db = DatabaseFactory.database
 
-        // Pre-load all key-values into RAM cache for zero-latency O(1) reads
-        try {
-            db.cloudstreamDBQueries.selectAllKeyValues().executeAsList().forEach { row ->
-                rawKeyCache[row.key] = row.value_
-            }
-            isPreCacheLoaded = true
-        } catch (e: Exception) {
-            AppLogger.e("Failed to pre-cache key-values", e)
-        }
-
-        // Migration from old datastore.json
-        if (dataFile.exists() && dataFile.length() > 0L) {
+            // Populate the diagnostic mirror from the current database snapshot.
             try {
-                AppLogger.i("Migrating legacy datastore.json to SQLDelight...")
-                val cache: Map<String, String> = mapper.readValue(dataFile)
+                db.cloudstreamDBQueries.selectAllKeyValues().executeAsList().forEach { row ->
+                    rawKeyCache[row.key] = row.value_
+                }
+                // The mirror is not authoritative across processes.
+            } catch (e: Exception) {
+                AppLogger.e("Failed to pre-cache key-values", e)
+            }
 
-                db.cloudstreamDBQueries.transaction {
-                    for ((key, jsonStr) in cache) {
-                        when (key) {
-                            "user_bookmarks" -> {
-                                try {
-                                    val bookmarks: List<DesktopBookmark> = mapper.readValue(jsonStr, object : TypeReference<List<DesktopBookmark>>() {})
-                                    bookmarks.forEach { b ->
-                                        db.cloudstreamDBQueries.insertBookmark(b.id, b.name, b.url, b.apiName, b.posterUrl, b.watchType.toLong(), b.dateAdded)
+            // Migration from old datastore.json
+            if (dataFile.exists() && dataFile.length() > 0L) {
+                try {
+                    AppLogger.i("Migrating legacy datastore.json to SQLDelight...")
+                    val bytes = dataFile.readBytes()
+                    val digest = legacyDigest(bytes)
+                    val committed = readSharedKey(LEGACY_MIGRATION_KEY)?.let { mapper.readValue<String>(it) }
+                    if (committed != null) {
+                        check(committed == digest) { "A different legacy datastore appeared after migration; both copies preserved" }
+                        archiveMigratedLegacy(digest)
+                        return@profileMutation
+                    }
+                    val cache: Map<String, String> = mapper.readValue(bytes)
+                    check(LEGACY_MIGRATION_KEY !in cache && DELETED_PROFILE_IDS_KEY !in cache) {
+                        "Legacy datastore contains reserved recovery metadata"
+                    }
+                    val deleted = deletedProfileIds()
+                    db.cloudstreamDBQueries.transaction {
+                        for ((key, jsonStr) in cache) {
+                            when (key) {
+                                "user_bookmarks" -> {
+                                    try {
+                                        val bookmarks: List<DesktopBookmark> = mapper.readValue(jsonStr, object : TypeReference<List<DesktopBookmark>>() {})
+                                        bookmarks.filterNot { b ->
+                                            val owner = Regex("^p(\\d+)_").find(b.id)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                                            owner in deleted
+                                        }.forEach { b ->
+                                            db.cloudstreamDBQueries.insertBookmark(b.id, b.name, b.url, b.apiName, b.posterUrl, b.watchType.toLong(), b.dateAdded)
+                                        }
+                                    } catch (e: Exception) {
+                                        AppLogger.e("Failed to migrate bookmarks", e)
+                                        throw e
                                     }
-                                } catch (e: Exception) {
-                                    AppLogger.e("Failed to migrate bookmarks", e)
-                                    throw e
                                 }
-                            }
-                            "user_watch_history" -> {
-                                try {
-                                    val history: List<WatchHistory> = mapper.readValue(jsonStr, object : TypeReference<List<WatchHistory>>() {})
-                                    history.forEach { h ->
-                                        db.cloudstreamDBQueries.insertWatchHistory(
-                                            h.parentId, h.episodeId ?: "", h.showName, h.showUrl, h.apiName, h.posterUrl,
-                                            h.episodeThumbnailUrl, h.screenshotUrl,
-                                            h.episode?.toLong(), h.season?.toLong(), h.position, h.duration, h.updateTime,
-                                            h.episodeName, h.episodeDescription,
-                                        )
+                                "user_watch_history" -> {
+                                    try {
+                                        val history: List<WatchHistory> = mapper.readValue(jsonStr, object : TypeReference<List<WatchHistory>>() {})
+                                        history.filterNot { isHistoryOwnerDeleted(it.parentId) }.forEach { h ->
+                                            db.cloudstreamDBQueries.insertWatchHistory(
+                                                h.parentId, h.episodeId ?: "", h.showName, h.showUrl, h.apiName, h.posterUrl,
+                                                h.episodeThumbnailUrl, h.screenshotUrl,
+                                                h.episode?.toLong(), h.season?.toLong(), h.position, h.duration, h.updateTime,
+                                                h.episodeName, h.episodeDescription,
+                                            )
+                                        }
+                                    } catch (e: Exception) {
+                                        AppLogger.e("Failed to migrate watch history", e)
+                                        throw e
                                     }
-                                } catch (e: Exception) {
-                                    AppLogger.e("Failed to migrate watch history", e)
-                                    throw e
                                 }
-                            }
-                            "plugin_updates_history_v2" -> {
-                                try {
-                                    val updates: List<PluginUpdateRecord> = mapper.readValue(jsonStr, object : TypeReference<List<PluginUpdateRecord>>() {})
-                                    updates.forEach { u ->
-                                        db.cloudstreamDBQueries.insertPluginUpdate(u.pluginName, u.version.toLong(), u.iconUrl, u.timestamp)
+                                "plugin_updates_history_v2" -> {
+                                    try {
+                                        val updates: List<PluginUpdateRecord> = mapper.readValue(jsonStr, object : TypeReference<List<PluginUpdateRecord>>() {})
+                                        updates.forEach { u ->
+                                            db.cloudstreamDBQueries.insertPluginUpdate(u.pluginName, u.version.toLong(), u.iconUrl, u.timestamp)
+                                        }
+                                    } catch (e: Exception) {
+                                        AppLogger.e("Failed to migrate plugin updates", e)
+                                        throw e
                                     }
-                                } catch (e: Exception) {
-                                    AppLogger.e("Failed to migrate plugin updates", e)
-                                    throw e
                                 }
-                            }
-                            else -> {
-                                db.cloudstreamDBQueries.insertKeyValue(key, jsonStr)
+                                else -> {
+                                    if (deleted.none { belongsToProfile(key, it) }) db.cloudstreamDBQueries.insertKeyValue(key, jsonStr)
+                                }
                             }
                         }
+                        db.cloudstreamDBQueries.insertKeyValue(LEGACY_MIGRATION_KEY, mapper.writeValueAsString(digest))
                     }
+                    db.cloudstreamDBQueries.selectAllKeyValues().executeAsList().forEach { rawKeyCache[it.key] = it.value_ }
+                    archiveMigratedLegacy(digest)
+                    AppLogger.i("Legacy migration committed and source archived")
+                } catch (e: Exception) {
+                    AppLogger.e("Critical failure migrating datastore.json", e)
+                    throw IllegalStateException("Legacy data migration failed; the original datastore.json was preserved for recovery", e)
                 }
-                val bakFile = File(PlatformPaths.dataDir, "datastore.json.bak")
-                db.cloudstreamDBQueries.selectAllKeyValues().executeAsList().forEach { rawKeyCache[it.key] = it.value_ }
-                java.nio.file.Files.move(dataFile.toPath(), bakFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                AppLogger.i("Migration complete. Old file renamed to datastore.json.bak")
-            } catch (e: Exception) {
-                AppLogger.e("Critical failure migrating datastore.json", e)
-                throw IllegalStateException("Legacy data migration failed; the original datastore.json was preserved for recovery", e)
             }
         }
     }
@@ -242,30 +316,27 @@ object DesktopDataStore {
     /** Returns only after the complete mutation is committed. Failures propagate to the caller. */
     @Synchronized
     fun setKeys(values: Map<String, Any?>, removed: Set<String> = emptySet()) {
-        val deleted = getKey<List<Int>>("deleted_profile_ids_v1").orEmpty().toSet()
-        check(values.keys.none { key -> deleted.any { key.startsWith("$it/") || key.endsWith("_profile_$it") } }) {
-            "Cannot write data for a deleted profile"
+        return profileMutation {
+            check((values.keys + removed).none { it == LEGACY_MIGRATION_KEY || it == DELETED_PROFILE_IDS_KEY }) {
+                "Cannot modify internal recovery metadata through ordinary preferences"
+            }
+            val deleted = deletedProfileIds().toSet()
+            check(values.keys.none { key -> deleted.any { belongsToProfile(key, it) } }) {
+                "Cannot write data for a deleted profile"
+            }
+            val serialized = values.mapValues { mapper.writeValueAsString(it.value) }
+            val queries = DatabaseFactory.database.cloudstreamDBQueries
+            queries.transaction {
+                removed.forEach { queries.deleteKeyValue(it) }
+                serialized.forEach { (key, json) -> queries.insertKeyValue(key, json) }
+            }
+            removed.forEach { rawKeyCache.remove(it) }
+            rawKeyCache.putAll(serialized)
         }
-        val serialized = values.mapValues { mapper.writeValueAsString(it.value) }
-        val queries = DatabaseFactory.database.cloudstreamDBQueries
-        queries.transaction {
-            removed.forEach { queries.deleteKeyValue(it) }
-            serialized.forEach { (key, json) -> queries.insertKeyValue(key, json) }
-        }
-        removed.forEach { rawKeyCache.remove(it) }
-        rawKeyCache.putAll(serialized)
     }
 
     fun <T> getKey(key: String, clazz: Class<T>): T? {
-        val json = rawKeyCache[key] ?: if (!isPreCacheLoaded) {
-            val dbJson = DatabaseFactory.database.cloudstreamDBQueries.selectKeyValue(key).executeAsOneOrNull()
-            if (dbJson != null) {
-                rawKeyCache[key] = dbJson
-            }
-            dbJson
-        } else {
-            null
-        } ?: return null
+        val json = readSharedKey(key) ?: return null
         return try {
             mapper.readValue(json, clazz)
         } catch (e: Exception) {
@@ -274,15 +345,7 @@ object DesktopDataStore {
     }
 
     inline fun <reified T> getKey(key: String): T? {
-        val json = rawKeyCache[key] ?: if (!isPreCacheLoaded) {
-            val dbJson = DatabaseFactory.database.cloudstreamDBQueries.selectKeyValue(key).executeAsOneOrNull()
-            if (dbJson != null) {
-                rawKeyCache[key] = dbJson
-            }
-            dbJson
-        } else {
-            null
-        } ?: return null
+        val json = readSharedKey(key) ?: return null
         return try {
             mapper.readValue(json)
         } catch (e: Exception) {
@@ -291,9 +354,7 @@ object DesktopDataStore {
     }
 
     fun containsKey(key: String): Boolean {
-        if (rawKeyCache.containsKey(key)) return true
-        if (isPreCacheLoaded) return false
-        return DatabaseFactory.database.cloudstreamDBQueries.selectKeyValue(key).executeAsOneOrNull() != null
+        return readSharedKey(key) != null
     }
 
     fun removeKey(key: String) {
@@ -302,34 +363,40 @@ object DesktopDataStore {
 
     @Synchronized
     fun deleteProfileData(profileId: Int, profileValues: Map<String, Any?>) {
-        val committedValues = profileValues + ("deleted_profile_ids_v1" to (getKey<List<Int>>("deleted_profile_ids_v1").orEmpty() + profileId).distinct())
-        val prefix = "p${profileId}_"
-        val suffix = if (profileId == 0) "_default" else "_profile_$profileId"
-        val queries = DatabaseFactory.database.cloudstreamDBQueries
-        val removed = queries.selectAllKeyValues().executeAsList().map { it.key }.filter {
-            it.startsWith("$profileId/") ||
-                (it.startsWith("auth_tokens_") || it.startsWith("tracker_credentials_v1_")) && it.endsWith(suffix)
-        }.toSet()
-        queries.transaction {
-            queries.selectAllBookmarks().executeAsList().filter {
-                it.id.startsWith(prefix) || (profileId == 0 && !PROFILE_SCOPED_BOOKMARK_ID.containsMatchIn(it.id))
+        return profileMutation {
+            require(profileId >= 0)
+            check(profileValues.keys.none { it == LEGACY_MIGRATION_KEY || it == DELETED_PROFILE_IDS_KEY || belongsToProfile(it, profileId) }) {
+                "Invalid profile deletion metadata"
             }
-                .forEach { queries.deleteBookmark(it.id) }
-            queries.selectAllWatchHistory().executeAsList().filter { it.parentId.startsWith(prefix) || (profileId == 0 && !it.parentId.matches(Regex("p\\d+_.*"))) }
-                .forEach { queries.deleteWatchHistoryByParent(it.parentId) }
-            queries.deleteFollowedShowsByProfile(profileId.toLong())
-            queries.deleteEpisodeWatchMarksByProfile(profileId.toLong())
-            queries.deleteCustomListItemsByProfile(profileId.toLong())
-            queries.deleteCustomListsByProfile(profileId.toLong())
-            removed.forEach { queries.deleteKeyValue(it) }
-            committedValues.forEach { (key, value) -> queries.insertKeyValue(key, mapper.writeValueAsString(value)) }
+            val committedValues = profileValues + (DELETED_PROFILE_IDS_KEY to (deletedProfileIds() + profileId).distinct())
+            val prefix = "p${profileId}_"
+            val queries = DatabaseFactory.database.cloudstreamDBQueries
+            val removed = queries.selectAllKeyValues().executeAsList().map { it.key }
+                .filter { belongsToProfile(it, profileId) }.toSet()
+            queries.transaction {
+                queries.selectAllBookmarks().executeAsList().filter {
+                    it.id.startsWith(prefix) || (profileId == 0 && !PROFILE_SCOPED_BOOKMARK_ID.containsMatchIn(it.id))
+                }
+                    .forEach { queries.deleteBookmark(it.id) }
+                queries.selectAllWatchHistory().executeAsList().filter { it.parentId.startsWith(prefix) || (profileId == 0 && !it.parentId.matches(Regex("p\\d+_.*"))) }
+                    .forEach { queries.deleteWatchHistoryByParent(it.parentId) }
+                queries.deleteFollowedShowsByProfile(profileId.toLong())
+                queries.deleteEpisodeWatchMarksByProfile(profileId.toLong())
+                queries.deleteCustomListItemsByProfile(profileId.toLong())
+                queries.deleteCustomListsByProfile(profileId.toLong())
+                removed.forEach { queries.deleteKeyValue(it) }
+                committedValues.forEach { (key, value) -> queries.insertKeyValue(key, mapper.writeValueAsString(value)) }
+            }
+            removed.forEach { rawKeyCache.remove(it) }
+            committedValues.forEach { (key, value) -> rawKeyCache[key] = mapper.writeValueAsString(value) }
+            notifyCustomListsChanged()
         }
-        removed.forEach { rawKeyCache.remove(it) }
-        committedValues.forEach { (key, value) -> rawKeyCache[key] = mapper.writeValueAsString(value) }
-        notifyCustomListsChanged()
     }
 
-    fun isProfileDeleted(profileId: Int): Boolean = profileId in getKey<List<Int>>("deleted_profile_ids_v1").orEmpty()
+    private fun deletedProfileIds(): List<Int> =
+        readSharedKey(DELETED_PROFILE_IDS_KEY)?.let { mapper.readValue<List<Int>>(it) }.orEmpty()
+
+    fun isProfileDeleted(profileId: Int): Boolean = profileId in deletedProfileIds()
 
     private fun isHistoryOwnerDeleted(parentId: String): Boolean {
         val profileId = Regex("^p(\\d+)_").find(parentId)?.groupValues?.get(1)?.toIntOrNull() ?: 0
@@ -407,203 +474,205 @@ object DesktopDataStore {
         customLists: List<DesktopCustomList> = emptyList(),
         customListItems: List<DesktopCustomListItem> = emptyList(),
     ): ProfileLibraryMergeResult {
-        check(!isProfileDeleted(profileId)) { "The target profile no longer exists" }
+        return profileMutation {
+            check(!isProfileDeleted(profileId)) { "The target profile no longer exists" }
 
-        val queries = DatabaseFactory.database.cloudstreamDBQueries
-        var bookmarksAdded = 0
-        var bookmarksSkipped = 0
-        var historyAdded = 0
-        var historyUpdated = 0
-        var historyUnchanged = 0
-        var followedShowsAdded = 0
-        var followedShowsSkipped = 0
-        var episodeWatchMarksAdded = 0
-        var episodeWatchMarksSkipped = 0
-        var customListsAdded = 0
-        var customListsMerged = 0
-        var customListItemsAdded = 0
-        var customListItemsSkipped = 0
-        val legacyCompletedMarks = mutableListOf<EpisodeWatchMark>()
+            val queries = DatabaseFactory.database.cloudstreamDBQueries
+            var bookmarksAdded = 0
+            var bookmarksSkipped = 0
+            var historyAdded = 0
+            var historyUpdated = 0
+            var historyUnchanged = 0
+            var followedShowsAdded = 0
+            var followedShowsSkipped = 0
+            var episodeWatchMarksAdded = 0
+            var episodeWatchMarksSkipped = 0
+            var customListsAdded = 0
+            var customListsMerged = 0
+            var customListItemsAdded = 0
+            var customListItemsSkipped = 0
+            val legacyCompletedMarks = mutableListOf<EpisodeWatchMark>()
 
-        queries.transaction {
-            val existingBookmarkIds = getBookmarks(profileId).mapTo(mutableSetOf()) { it.id }
-            bookmarks.forEach { bookmark ->
-                if (!existingBookmarkIds.add(bookmark.id)) {
-                    bookmarksSkipped++
-                } else {
-                    queries.insertBookmark(
-                        "p${profileId}_${bookmark.id}",
-                        bookmark.name,
-                        bookmark.url,
-                        bookmark.apiName,
-                        bookmark.posterUrl,
-                        bookmark.watchType.toLong(),
-                        bookmark.dateAdded,
-                    )
-                    bookmarksAdded++
+            queries.transaction {
+                val existingBookmarkIds = getBookmarks(profileId).mapTo(mutableSetOf()) { it.id }
+                bookmarks.forEach { bookmark ->
+                    if (!existingBookmarkIds.add(bookmark.id)) {
+                        bookmarksSkipped++
+                    } else {
+                        queries.insertBookmark(
+                            "p${profileId}_${bookmark.id}",
+                            bookmark.name,
+                            bookmark.url,
+                            bookmark.apiName,
+                            bookmark.posterUrl,
+                            bookmark.watchType.toLong(),
+                            bookmark.dateAdded,
+                        )
+                        bookmarksAdded++
+                    }
                 }
-            }
 
-            val listIdMapping = mutableMapOf<String, String>()
-            val existingLists = queries.selectCustomListsByProfile(profileId.toLong()).executeAsList()
-            val usedNames = existingLists.mapTo(mutableSetOf()) { it.normalizedName }
-            val existingListIds = existingLists.mapTo(mutableSetOf()) { it.id }
-            customLists.sortedBy { it.sortOrder }.forEach { imported ->
-                val safeName = validateCustomListName(imported.name)
-                if (imported.id in existingListIds) {
-                    listIdMapping[imported.id] = imported.id
-                    customListsMerged++
-                } else {
-                    val normalized = normalizeCustomListName(safeName)
-                    val uniqueName = if (normalized in usedNames) uniqueImportedListName(safeName, usedNames) else safeName
-                    val uniqueNormalized = normalizeCustomListName(uniqueName)
-                    queries.insertCustomList(
-                        profileId = profileId.toLong(),
-                        id = imported.id,
-                        name = uniqueName,
-                        normalizedName = uniqueNormalized,
-                        sortOrder = queries.selectCustomListsByProfile(profileId.toLong()).executeAsList().size.toLong(),
-                        createdAt = imported.createdAt.coerceAtLeast(0L),
-                        showOnHome = if (imported.showOnHome) 1L else 0L,
-                    )
-                    usedNames += uniqueNormalized
-                    existingListIds += imported.id
-                    listIdMapping[imported.id] = imported.id
-                    customListsAdded++
+                val listIdMapping = mutableMapOf<String, String>()
+                val existingLists = queries.selectCustomListsByProfile(profileId.toLong()).executeAsList()
+                val usedNames = existingLists.mapTo(mutableSetOf()) { it.normalizedName }
+                val existingListIds = existingLists.mapTo(mutableSetOf()) { it.id }
+                customLists.sortedBy { it.sortOrder }.forEach { imported ->
+                    val safeName = validateCustomListName(imported.name)
+                    if (imported.id in existingListIds) {
+                        listIdMapping[imported.id] = imported.id
+                        customListsMerged++
+                    } else {
+                        val normalized = normalizeCustomListName(safeName)
+                        val uniqueName = if (normalized in usedNames) uniqueImportedListName(safeName, usedNames) else safeName
+                        val uniqueNormalized = normalizeCustomListName(uniqueName)
+                        queries.insertCustomList(
+                            profileId = profileId.toLong(),
+                            id = imported.id,
+                            name = uniqueName,
+                            normalizedName = uniqueNormalized,
+                            sortOrder = queries.selectCustomListsByProfile(profileId.toLong()).executeAsList().size.toLong(),
+                            createdAt = imported.createdAt.coerceAtLeast(0L),
+                            showOnHome = if (imported.showOnHome) 1L else 0L,
+                        )
+                        usedNames += uniqueNormalized
+                        existingListIds += imported.id
+                        listIdMapping[imported.id] = imported.id
+                        customListsAdded++
+                    }
                 }
-            }
 
-            val knownMemberships = queries.selectCustomListItemsByProfile(profileId.toLong()).executeAsList()
-                .mapTo(mutableSetOf()) { "${it.listId}\u0000${it.bookmarkId}" }
-            customListItems.forEach { imported ->
-                val targetListId = listIdMapping[imported.listId]
-                if (targetListId == null || imported.bookmarkId !in existingBookmarkIds) {
-                    customListItemsSkipped++
-                } else {
-                    val key = "$targetListId\u0000${imported.bookmarkId}"
-                    if (!knownMemberships.add(key)) {
+                val knownMemberships = queries.selectCustomListItemsByProfile(profileId.toLong()).executeAsList()
+                    .mapTo(mutableSetOf()) { "${it.listId}\u0000${it.bookmarkId}" }
+                customListItems.forEach { imported ->
+                    val targetListId = listIdMapping[imported.listId]
+                    if (targetListId == null || imported.bookmarkId !in existingBookmarkIds) {
                         customListItemsSkipped++
                     } else {
-                        queries.insertCustomListItem(
-                            profileId = profileId.toLong(),
-                            listId = targetListId,
-                            bookmarkId = imported.bookmarkId,
-                            addedAt = imported.addedAt.coerceAtLeast(0L),
+                        val key = "$targetListId\u0000${imported.bookmarkId}"
+                        if (!knownMemberships.add(key)) {
+                            customListItemsSkipped++
+                        } else {
+                            queries.insertCustomListItem(
+                                profileId = profileId.toLong(),
+                                listId = targetListId,
+                                bookmarkId = imported.bookmarkId,
+                                addedAt = imported.addedAt.coerceAtLeast(0L),
+                            )
+                            customListItemsAdded++
+                        }
+                    }
+                }
+
+                history.forEach { imported ->
+                    val parentId = watchHistoryId(imported.apiName, imported.showUrl, profileId = profileId)
+                    val episodeId = imported.episodeId.orEmpty()
+                    val existing = queries.selectWatchHistoryByEpisode(parentId, episodeId).executeAsOneOrNull()
+                    if (existing != null && existing.updateTime >= imported.updateTime) {
+                        historyUnchanged++
+                        return@forEach
+                    }
+
+                    val duration = imported.duration.coerceAtLeast(0)
+                    val position = if (duration > 0) imported.position.coerceIn(0, duration) else imported.position.coerceAtLeast(0)
+                    queries.insertWatchHistory(
+                        parentId = parentId,
+                        episodeId = episodeId,
+                        showName = imported.showName,
+                        showUrl = imported.showUrl,
+                        apiName = imported.apiName,
+                        posterUrl = imported.posterUrl,
+                        episodeThumbnailUrl = imported.episodeThumbnailUrl ?: existing?.episodeThumbnailUrl,
+                        screenshotUrl = existing?.screenshotUrl,
+                        episode = imported.episode?.toLong(),
+                        season = imported.season?.toLong(),
+                        position = position,
+                        duration = duration,
+                        updateTime = imported.updateTime,
+                        episodeName = imported.episodeName,
+                        episodeDescription = imported.episodeDescription,
+                    )
+                    if (existing == null) historyAdded++ else historyUpdated++
+                    if (duration > 0 && position.toDouble() / duration >= 0.9 &&
+                        imported.season != null && imported.episode != null && episodeId.isNotBlank()
+                    ) {
+                        legacyCompletedMarks += EpisodeWatchMark(
+                            profileId = profileId,
+                            providerName = imported.apiName,
+                            showUrl = imported.showUrl,
+                            episodeKey = "s${imported.season}:e${imported.episode}",
+                            episodeId = episodeId,
+                            showName = imported.showName,
+                            seasonNumber = imported.season,
+                            episodeNumber = imported.episode,
+                            watchedAt = imported.updateTime,
                         )
-                        customListItemsAdded++
+                    }
+                }
+
+                val existingFollowedKeys = getFollowedShows(profileId)
+                    .mapTo(mutableSetOf()) { "${it.providerName}\u0000${it.showUrl}" }
+                followedShows.forEach { imported ->
+                    val key = "${imported.providerName}\u0000${imported.showUrl}"
+                    if (!existingFollowedKeys.add(key)) {
+                        followedShowsSkipped++
+                    } else {
+                        queries.upsertFollowedShow(
+                            profileId = profileId.toLong(),
+                            providerName = imported.providerName,
+                            showUrl = imported.showUrl,
+                            showName = imported.showName,
+                            posterUrl = imported.posterUrl,
+                            tmdbId = imported.tmdbId?.toLong(),
+                            addedAt = imported.addedAt,
+                            lastRefreshAt = 0L,
+                            lastRefreshError = null,
+                        )
+                        followedShowsAdded++
+                    }
+                }
+
+                val existingMarkKeys = getEpisodeWatchMarks(profileId)
+                    .mapTo(mutableSetOf()) { "${it.providerName}\u0000${it.showUrl}\u0000${it.episodeKey}" }
+                (episodeWatchMarks + legacyCompletedMarks).forEach { imported ->
+                    val key = "${imported.providerName}\u0000${imported.showUrl}\u0000${imported.episodeKey}"
+                    if (!existingMarkKeys.add(key)) {
+                        episodeWatchMarksSkipped++
+                    } else {
+                        queries.upsertEpisodeWatchMark(
+                            profileId = profileId.toLong(),
+                            providerName = imported.providerName,
+                            showUrl = imported.showUrl,
+                            episodeKey = imported.episodeKey,
+                            episodeId = imported.episodeId,
+                            showName = imported.showName,
+                            seasonNumber = imported.seasonNumber.toLong(),
+                            episodeNumber = imported.episodeNumber.toLong(),
+                            watchedAt = imported.watchedAt,
+                        )
+                        episodeWatchMarksAdded++
                     }
                 }
             }
 
-            history.forEach { imported ->
-                val parentId = watchHistoryId(imported.apiName, imported.showUrl, profileId = profileId)
-                val episodeId = imported.episodeId.orEmpty()
-                val existing = queries.selectWatchHistoryByEpisode(parentId, episodeId).executeAsOneOrNull()
-                if (existing != null && existing.updateTime >= imported.updateTime) {
-                    historyUnchanged++
-                    return@forEach
-                }
-
-                val duration = imported.duration.coerceAtLeast(0)
-                val position = if (duration > 0) imported.position.coerceIn(0, duration) else imported.position.coerceAtLeast(0)
-                queries.insertWatchHistory(
-                    parentId = parentId,
-                    episodeId = episodeId,
-                    showName = imported.showName,
-                    showUrl = imported.showUrl,
-                    apiName = imported.apiName,
-                    posterUrl = imported.posterUrl,
-                    episodeThumbnailUrl = imported.episodeThumbnailUrl ?: existing?.episodeThumbnailUrl,
-                    screenshotUrl = existing?.screenshotUrl,
-                    episode = imported.episode?.toLong(),
-                    season = imported.season?.toLong(),
-                    position = position,
-                    duration = duration,
-                    updateTime = imported.updateTime,
-                    episodeName = imported.episodeName,
-                    episodeDescription = imported.episodeDescription,
-                )
-                if (existing == null) historyAdded++ else historyUpdated++
-                if (duration > 0 && position.toDouble() / duration >= 0.9 &&
-                    imported.season != null && imported.episode != null && episodeId.isNotBlank()
-                ) {
-                    legacyCompletedMarks += EpisodeWatchMark(
-                        profileId = profileId,
-                        providerName = imported.apiName,
-                        showUrl = imported.showUrl,
-                        episodeKey = "s${imported.season}:e${imported.episode}",
-                        episodeId = episodeId,
-                        showName = imported.showName,
-                        seasonNumber = imported.season,
-                        episodeNumber = imported.episode,
-                        watchedAt = imported.updateTime,
-                    )
-                }
-            }
-
-            val existingFollowedKeys = getFollowedShows(profileId)
-                .mapTo(mutableSetOf()) { "${it.providerName}\u0000${it.showUrl}" }
-            followedShows.forEach { imported ->
-                val key = "${imported.providerName}\u0000${imported.showUrl}"
-                if (!existingFollowedKeys.add(key)) {
-                    followedShowsSkipped++
-                } else {
-                    queries.upsertFollowedShow(
-                        profileId = profileId.toLong(),
-                        providerName = imported.providerName,
-                        showUrl = imported.showUrl,
-                        showName = imported.showName,
-                        posterUrl = imported.posterUrl,
-                        tmdbId = imported.tmdbId?.toLong(),
-                        addedAt = imported.addedAt,
-                        lastRefreshAt = 0L,
-                        lastRefreshError = null,
-                    )
-                    followedShowsAdded++
-                }
-            }
-
-            val existingMarkKeys = getEpisodeWatchMarks(profileId)
-                .mapTo(mutableSetOf()) { "${it.providerName}\u0000${it.showUrl}\u0000${it.episodeKey}" }
-            (episodeWatchMarks + legacyCompletedMarks).forEach { imported ->
-                val key = "${imported.providerName}\u0000${imported.showUrl}\u0000${imported.episodeKey}"
-                if (!existingMarkKeys.add(key)) {
-                    episodeWatchMarksSkipped++
-                } else {
-                    queries.upsertEpisodeWatchMark(
-                        profileId = profileId.toLong(),
-                        providerName = imported.providerName,
-                        showUrl = imported.showUrl,
-                        episodeKey = imported.episodeKey,
-                        episodeId = imported.episodeId,
-                        showName = imported.showName,
-                        seasonNumber = imported.seasonNumber.toLong(),
-                        episodeNumber = imported.episodeNumber.toLong(),
-                        watchedAt = imported.watchedAt,
-                    )
-                    episodeWatchMarksAdded++
-                }
-            }
+            if (historyAdded > 0 || historyUpdated > 0) notifyHistoryChanged(force = true)
+            if (followedShowsAdded > 0 || episodeWatchMarksAdded > 0) notifyEpisodeTrackingChanged()
+            if (customListsAdded > 0 || customListItemsAdded > 0) notifyCustomListsChanged()
+            return ProfileLibraryMergeResult(
+                bookmarksAdded = bookmarksAdded,
+                bookmarksSkipped = bookmarksSkipped,
+                historyAdded = historyAdded,
+                historyUpdated = historyUpdated,
+                historyUnchanged = historyUnchanged,
+                followedShowsAdded = followedShowsAdded,
+                followedShowsSkipped = followedShowsSkipped,
+                episodeWatchMarksAdded = episodeWatchMarksAdded,
+                episodeWatchMarksSkipped = episodeWatchMarksSkipped,
+                customListsAdded = customListsAdded,
+                customListsMerged = customListsMerged,
+                customListItemsAdded = customListItemsAdded,
+                customListItemsSkipped = customListItemsSkipped,
+            )
         }
-
-        if (historyAdded > 0 || historyUpdated > 0) notifyHistoryChanged(force = true)
-        if (followedShowsAdded > 0 || episodeWatchMarksAdded > 0) notifyEpisodeTrackingChanged()
-        if (customListsAdded > 0 || customListItemsAdded > 0) notifyCustomListsChanged()
-        return ProfileLibraryMergeResult(
-            bookmarksAdded = bookmarksAdded,
-            bookmarksSkipped = bookmarksSkipped,
-            historyAdded = historyAdded,
-            historyUpdated = historyUpdated,
-            historyUnchanged = historyUnchanged,
-            followedShowsAdded = followedShowsAdded,
-            followedShowsSkipped = followedShowsSkipped,
-            episodeWatchMarksAdded = episodeWatchMarksAdded,
-            episodeWatchMarksSkipped = episodeWatchMarksSkipped,
-            customListsAdded = customListsAdded,
-            customListsMerged = customListsMerged,
-            customListItemsAdded = customListItemsAdded,
-            customListItemsSkipped = customListItemsSkipped,
-        )
     }
 
     fun getFollowedShows(profileId: Int = activeProfileId): List<FollowedShow> =
@@ -625,19 +694,21 @@ object DesktopDataStore {
 
     @Synchronized
     fun followShow(show: FollowedShow) {
-        if (isProfileDeleted(show.profileId)) return
-        DatabaseFactory.database.cloudstreamDBQueries.upsertFollowedShow(
-            profileId = show.profileId.toLong(),
-            providerName = show.providerName,
-            showUrl = show.showUrl,
-            showName = show.showName,
-            posterUrl = show.posterUrl,
-            tmdbId = show.tmdbId?.toLong(),
-            addedAt = show.addedAt,
-            lastRefreshAt = show.lastRefreshAt,
-            lastRefreshError = show.lastRefreshError,
-        )
-        notifyEpisodeTrackingChanged()
+        return profileMutation {
+            if (isProfileDeleted(show.profileId)) return
+            DatabaseFactory.database.cloudstreamDBQueries.upsertFollowedShow(
+                profileId = show.profileId.toLong(),
+                providerName = show.providerName,
+                showUrl = show.showUrl,
+                showName = show.showName,
+                posterUrl = show.posterUrl,
+                tmdbId = show.tmdbId?.toLong(),
+                addedAt = show.addedAt,
+                lastRefreshAt = show.lastRefreshAt,
+                lastRefreshError = show.lastRefreshError,
+            )
+            notifyEpisodeTrackingChanged()
+        }
     }
 
     @Synchronized
@@ -723,47 +794,49 @@ object DesktopDataStore {
 
     @Synchronized
     fun setEpisodeWatchMarks(marks: List<EpisodeWatchMark>, watched: Boolean) {
-        if (marks.isEmpty()) return
-        val queries = DatabaseFactory.database.cloudstreamDBQueries
-        queries.transaction {
-            marks.forEach { mark ->
-                if (watched) {
-                    if (isProfileDeleted(mark.profileId)) return@forEach
-                    if (mark.hasStableEpisodeCoordinates()) {
-                        queries.deleteEpisodeWatchMarksByEpisode(
-                            mark.profileId.toLong(),
-                            mark.providerName,
-                            mark.showUrl,
-                            mark.seasonNumber.toLong(),
-                            mark.episodeNumber.toLong(),
+        return profileMutation {
+            if (marks.isEmpty()) return
+            val queries = DatabaseFactory.database.cloudstreamDBQueries
+            queries.transaction {
+                marks.forEach { mark ->
+                    if (watched) {
+                        if (isProfileDeleted(mark.profileId)) return@forEach
+                        if (mark.hasStableEpisodeCoordinates()) {
+                            queries.deleteEpisodeWatchMarksByEpisode(
+                                mark.profileId.toLong(),
+                                mark.providerName,
+                                mark.showUrl,
+                                mark.seasonNumber.toLong(),
+                                mark.episodeNumber.toLong(),
+                            )
+                        }
+                        queries.upsertEpisodeWatchMark(
+                            profileId = mark.profileId.toLong(),
+                            providerName = mark.providerName,
+                            showUrl = mark.showUrl,
+                            episodeKey = mark.episodeKey,
+                            episodeId = mark.episodeId,
+                            showName = mark.showName,
+                            seasonNumber = mark.seasonNumber.toLong(),
+                            episodeNumber = mark.episodeNumber.toLong(),
+                            watchedAt = mark.watchedAt,
                         )
-                    }
-                    queries.upsertEpisodeWatchMark(
-                        profileId = mark.profileId.toLong(),
-                        providerName = mark.providerName,
-                        showUrl = mark.showUrl,
-                        episodeKey = mark.episodeKey,
-                        episodeId = mark.episodeId,
-                        showName = mark.showName,
-                        seasonNumber = mark.seasonNumber.toLong(),
-                        episodeNumber = mark.episodeNumber.toLong(),
-                        watchedAt = mark.watchedAt,
-                    )
-                } else {
-                    queries.deleteEpisodeWatchMark(mark.profileId.toLong(), mark.providerName, mark.showUrl, mark.episodeKey)
-                    if (mark.hasStableEpisodeCoordinates()) {
-                        queries.deleteEpisodeWatchMarksByEpisode(
-                            mark.profileId.toLong(),
-                            mark.providerName,
-                            mark.showUrl,
-                            mark.seasonNumber.toLong(),
-                            mark.episodeNumber.toLong(),
-                        )
+                    } else {
+                        queries.deleteEpisodeWatchMark(mark.profileId.toLong(), mark.providerName, mark.showUrl, mark.episodeKey)
+                        if (mark.hasStableEpisodeCoordinates()) {
+                            queries.deleteEpisodeWatchMarksByEpisode(
+                                mark.profileId.toLong(),
+                                mark.providerName,
+                                mark.showUrl,
+                                mark.seasonNumber.toLong(),
+                                mark.episodeNumber.toLong(),
+                            )
+                        }
                     }
                 }
             }
+            notifyEpisodeTrackingChanged()
         }
-        notifyEpisodeTrackingChanged()
     }
 
     fun markEpisodeWatchedFromHistory(history: WatchHistory) {
@@ -847,97 +920,107 @@ object DesktopDataStore {
 
     @Synchronized
     fun createCustomList(name: String, profileId: Int = activeProfileId): DesktopCustomList {
-        check(!isProfileDeleted(profileId)) { "This profile no longer exists" }
-        val safeName = validateCustomListName(name)
-        val normalizedName = normalizeCustomListName(safeName)
-        require(getCustomLists(profileId).none { normalizeCustomListName(it.name) == normalizedName }) {
-            "A list with this name already exists"
+        return profileMutation {
+            check(!isProfileDeleted(profileId)) { "This profile no longer exists" }
+            val safeName = validateCustomListName(name)
+            val normalizedName = normalizeCustomListName(safeName)
+            require(getCustomLists(profileId).none { normalizeCustomListName(it.name) == normalizedName }) {
+                "A list with this name already exists"
+            }
+            val lists = getCustomLists(profileId)
+            val list = DesktopCustomList(
+                id = UUID.randomUUID().toString(),
+                name = safeName,
+                sortOrder = lists.size,
+                createdAt = System.currentTimeMillis(),
+                showOnHome = false,
+            )
+            DatabaseFactory.database.cloudstreamDBQueries.insertCustomList(
+                profileId = profileId.toLong(),
+                id = list.id,
+                name = list.name,
+                normalizedName = normalizedName,
+                sortOrder = list.sortOrder.toLong(),
+                createdAt = list.createdAt,
+                showOnHome = 0L,
+            )
+            notifyCustomListsChanged()
+            return list
         }
-        val lists = getCustomLists(profileId)
-        val list = DesktopCustomList(
-            id = UUID.randomUUID().toString(),
-            name = safeName,
-            sortOrder = lists.size,
-            createdAt = System.currentTimeMillis(),
-            showOnHome = false,
-        )
-        DatabaseFactory.database.cloudstreamDBQueries.insertCustomList(
-            profileId = profileId.toLong(),
-            id = list.id,
-            name = list.name,
-            normalizedName = normalizedName,
-            sortOrder = list.sortOrder.toLong(),
-            createdAt = list.createdAt,
-            showOnHome = 0L,
-        )
-        notifyCustomListsChanged()
-        return list
     }
 
     @Synchronized
     fun renameCustomList(listId: String, name: String, profileId: Int = activeProfileId): Boolean {
-        if (isProfileDeleted(profileId)) return false
-        val safeName = validateCustomListName(name)
-        val normalizedName = normalizeCustomListName(safeName)
-        val lists = getCustomLists(profileId)
-        if (lists.none { it.id == listId } || lists.any { it.id != listId && normalizeCustomListName(it.name) == normalizedName }) {
-            return false
+        return profileMutation {
+            if (isProfileDeleted(profileId)) return false
+            val safeName = validateCustomListName(name)
+            val normalizedName = normalizeCustomListName(safeName)
+            val lists = getCustomLists(profileId)
+            if (lists.none { it.id == listId } || lists.any { it.id != listId && normalizeCustomListName(it.name) == normalizedName }) {
+                return false
+            }
+            DatabaseFactory.database.cloudstreamDBQueries.updateCustomListName(
+                name = safeName,
+                normalizedName = normalizedName,
+                profileId = profileId.toLong(),
+                id = listId,
+            )
+            notifyCustomListsChanged()
+            return true
         }
-        DatabaseFactory.database.cloudstreamDBQueries.updateCustomListName(
-            name = safeName,
-            normalizedName = normalizedName,
-            profileId = profileId.toLong(),
-            id = listId,
-        )
-        notifyCustomListsChanged()
-        return true
     }
 
     @Synchronized
     fun reorderCustomLists(listIds: List<String>, profileId: Int = activeProfileId): Boolean {
-        if (isProfileDeleted(profileId)) return false
-        val lists = getCustomLists(profileId)
-        if (listIds.size != lists.size || listIds.toSet().size != listIds.size || listIds.toSet() != lists.map { it.id }.toSet()) {
-            return false
-        }
-        DatabaseFactory.database.cloudstreamDBQueries.transaction {
-            listIds.forEachIndexed { index, listId ->
-                DatabaseFactory.database.cloudstreamDBQueries.updateCustomListSortOrder(
-                    sortOrder = index.toLong(),
-                    profileId = profileId.toLong(),
-                    id = listId,
-                )
+        return profileMutation {
+            if (isProfileDeleted(profileId)) return false
+            val lists = getCustomLists(profileId)
+            if (listIds.size != lists.size || listIds.toSet().size != listIds.size || listIds.toSet() != lists.map { it.id }.toSet()) {
+                return false
             }
+            DatabaseFactory.database.cloudstreamDBQueries.transaction {
+                listIds.forEachIndexed { index, listId ->
+                    DatabaseFactory.database.cloudstreamDBQueries.updateCustomListSortOrder(
+                        sortOrder = index.toLong(),
+                        profileId = profileId.toLong(),
+                        id = listId,
+                    )
+                }
+            }
+            notifyCustomListsChanged()
+            return true
         }
-        notifyCustomListsChanged()
-        return true
     }
 
     @Synchronized
     fun setCustomListShownOnHome(listId: String, showOnHome: Boolean, profileId: Int = activeProfileId): Boolean {
-        if (isProfileDeleted(profileId)) return false
-        val queries = DatabaseFactory.database.cloudstreamDBQueries
-        if (queries.selectCustomListById(profileId.toLong(), listId).executeAsOneOrNull() == null) return false
-        queries.updateCustomListShowOnHome(
-            showOnHome = if (showOnHome) 1L else 0L,
-            profileId = profileId.toLong(),
-            id = listId,
-        )
-        notifyCustomListsChanged()
-        return true
+        return profileMutation {
+            if (isProfileDeleted(profileId)) return false
+            val queries = DatabaseFactory.database.cloudstreamDBQueries
+            if (queries.selectCustomListById(profileId.toLong(), listId).executeAsOneOrNull() == null) return false
+            queries.updateCustomListShowOnHome(
+                showOnHome = if (showOnHome) 1L else 0L,
+                profileId = profileId.toLong(),
+                id = listId,
+            )
+            notifyCustomListsChanged()
+            return true
+        }
     }
 
     @Synchronized
     fun deleteCustomList(listId: String, profileId: Int = activeProfileId): Boolean {
-        if (isProfileDeleted(profileId)) return false
-        val queries = DatabaseFactory.database.cloudstreamDBQueries
-        if (queries.selectCustomListById(profileId.toLong(), listId).executeAsOneOrNull() == null) return false
-        queries.transaction {
-            queries.deleteCustomListItemsForList(profileId.toLong(), listId)
-            queries.deleteCustomList(profileId.toLong(), listId)
+        return profileMutation {
+            if (isProfileDeleted(profileId)) return false
+            val queries = DatabaseFactory.database.cloudstreamDBQueries
+            if (queries.selectCustomListById(profileId.toLong(), listId).executeAsOneOrNull() == null) return false
+            queries.transaction {
+                queries.deleteCustomListItemsForList(profileId.toLong(), listId)
+                queries.deleteCustomList(profileId.toLong(), listId)
+            }
+            notifyCustomListsChanged()
+            return true
         }
-        notifyCustomListsChanged()
-        return true
     }
 
     @Synchronized
@@ -947,17 +1030,19 @@ object DesktopDataStore {
         included: Boolean,
         profileId: Int = activeProfileId,
     ): Boolean {
-        if (isProfileDeleted(profileId)) return false
-        val queries = DatabaseFactory.database.cloudstreamDBQueries
-        if (queries.selectCustomListById(profileId.toLong(), listId).executeAsOneOrNull() == null) return false
-        if (included) {
-            if (getBookmarks(profileId).none { it.id == bookmarkId }) return false
-            queries.insertCustomListItem(profileId.toLong(), listId, bookmarkId, System.currentTimeMillis())
-        } else {
-            queries.deleteCustomListItem(profileId.toLong(), listId, bookmarkId)
+        return profileMutation {
+            if (isProfileDeleted(profileId)) return false
+            val queries = DatabaseFactory.database.cloudstreamDBQueries
+            if (queries.selectCustomListById(profileId.toLong(), listId).executeAsOneOrNull() == null) return false
+            if (included) {
+                if (getBookmarks(profileId).none { it.id == bookmarkId }) return false
+                queries.insertCustomListItem(profileId.toLong(), listId, bookmarkId, System.currentTimeMillis())
+            } else {
+                queries.deleteCustomListItem(profileId.toLong(), listId, bookmarkId)
+            }
+            notifyCustomListsChanged()
+            return true
         }
-        notifyCustomListsChanged()
-        return true
     }
 
     fun notifyCustomListsChanged() {
@@ -987,17 +1072,19 @@ object DesktopDataStore {
 
     @Synchronized
     fun addBookmark(bookmark: DesktopBookmark, profileId: Int = activeProfileId) {
-        if (isProfileDeleted(profileId)) return
-        val resolvedId = "p${profileId}_${bookmark.id}"
-        DatabaseFactory.database.cloudstreamDBQueries.insertBookmark(
-            resolvedId,
-            bookmark.name,
-            bookmark.url,
-            bookmark.apiName,
-            bookmark.posterUrl,
-            bookmark.watchType.toLong(),
-            bookmark.dateAdded,
-        )
+        return profileMutation {
+            if (isProfileDeleted(profileId)) return
+            val resolvedId = "p${profileId}_${bookmark.id}"
+            DatabaseFactory.database.cloudstreamDBQueries.insertBookmark(
+                resolvedId,
+                bookmark.name,
+                bookmark.url,
+                bookmark.apiName,
+                bookmark.posterUrl,
+                bookmark.watchType.toLong(),
+                bookmark.dateAdded,
+            )
+        }
     }
 
     fun removeBookmark(id: String, profileId: Int = activeProfileId) {
@@ -1164,67 +1251,71 @@ object DesktopDataStore {
 
     @Synchronized
     fun setLastWatched(history: WatchHistory, forceNotify: Boolean = false) {
-        if (isHistoryOwnerDeleted(history.parentId)) return
-        val normalizedDuration = history.duration.coerceAtLeast(0)
-        val normalizedPosition = if (normalizedDuration > 0) {
-            history.position.coerceIn(0, normalizedDuration)
-        } else {
-            history.position.coerceAtLeast(0)
-        }
+        return profileMutation {
+            if (isHistoryOwnerDeleted(history.parentId)) return
+            val normalizedDuration = history.duration.coerceAtLeast(0)
+            val normalizedPosition = if (normalizedDuration > 0) {
+                history.position.coerceIn(0, normalizedDuration)
+            } else {
+                history.position.coerceAtLeast(0)
+            }
 
-        DatabaseFactory.database.cloudstreamDBQueries.insertWatchHistory(
-            parentId = history.parentId,
-            episodeId = history.episodeId ?: "",
-            showName = history.showName,
-            showUrl = history.showUrl,
-            apiName = history.apiName,
-            posterUrl = history.posterUrl,
-            episodeThumbnailUrl = history.episodeThumbnailUrl,
-            screenshotUrl = history.screenshotUrl,
-            episode = history.episode?.toLong(),
-            season = history.season?.toLong(),
-            position = normalizedPosition,
-            duration = normalizedDuration,
-            updateTime = history.updateTime.takeIf { it > 0 } ?: System.currentTimeMillis(),
-            episodeName = history.episodeName,
-            episodeDescription = history.episodeDescription,
-        )
-        notifyHistoryChanged(force = forceNotify)
+            DatabaseFactory.database.cloudstreamDBQueries.insertWatchHistory(
+                parentId = history.parentId,
+                episodeId = history.episodeId ?: "",
+                showName = history.showName,
+                showUrl = history.showUrl,
+                apiName = history.apiName,
+                posterUrl = history.posterUrl,
+                episodeThumbnailUrl = history.episodeThumbnailUrl,
+                screenshotUrl = history.screenshotUrl,
+                episode = history.episode?.toLong(),
+                season = history.season?.toLong(),
+                position = normalizedPosition,
+                duration = normalizedDuration,
+                updateTime = history.updateTime.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                episodeName = history.episodeName,
+                episodeDescription = history.episodeDescription,
+            )
+            notifyHistoryChanged(force = forceNotify)
+        }
     }
 
     @Synchronized
     fun setMultipleLastWatched(histories: List<WatchHistory>) {
-        if (histories.isEmpty()) return
-        DatabaseFactory.database.cloudstreamDBQueries.transaction {
-            histories.forEach { history ->
-                if (isHistoryOwnerDeleted(history.parentId)) return@forEach
-                val normalizedDuration = history.duration.coerceAtLeast(0)
-                val normalizedPosition = if (normalizedDuration > 0) {
-                    history.position.coerceIn(0, normalizedDuration)
-                } else {
-                    history.position.coerceAtLeast(0)
-                }
+        return profileMutation {
+            if (histories.isEmpty()) return
+            DatabaseFactory.database.cloudstreamDBQueries.transaction {
+                histories.forEach { history ->
+                    if (isHistoryOwnerDeleted(history.parentId)) return@forEach
+                    val normalizedDuration = history.duration.coerceAtLeast(0)
+                    val normalizedPosition = if (normalizedDuration > 0) {
+                        history.position.coerceIn(0, normalizedDuration)
+                    } else {
+                        history.position.coerceAtLeast(0)
+                    }
 
-                DatabaseFactory.database.cloudstreamDBQueries.insertWatchHistory(
-                    parentId = history.parentId,
-                    episodeId = history.episodeId ?: "",
-                    showName = history.showName,
-                    showUrl = history.showUrl,
-                    apiName = history.apiName,
-                    posterUrl = history.posterUrl,
-                    episodeThumbnailUrl = history.episodeThumbnailUrl,
-                    screenshotUrl = history.screenshotUrl,
-                    episode = history.episode?.toLong(),
-                    season = history.season?.toLong(),
-                    position = normalizedPosition,
-                    duration = normalizedDuration,
-                    updateTime = history.updateTime.takeIf { it > 0 } ?: System.currentTimeMillis(),
-                    episodeName = history.episodeName,
-                    episodeDescription = history.episodeDescription,
-                )
+                    DatabaseFactory.database.cloudstreamDBQueries.insertWatchHistory(
+                        parentId = history.parentId,
+                        episodeId = history.episodeId ?: "",
+                        showName = history.showName,
+                        showUrl = history.showUrl,
+                        apiName = history.apiName,
+                        posterUrl = history.posterUrl,
+                        episodeThumbnailUrl = history.episodeThumbnailUrl,
+                        screenshotUrl = history.screenshotUrl,
+                        episode = history.episode?.toLong(),
+                        season = history.season?.toLong(),
+                        position = normalizedPosition,
+                        duration = normalizedDuration,
+                        updateTime = history.updateTime.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                        episodeName = history.episodeName,
+                        episodeDescription = history.episodeDescription,
+                    )
+                }
             }
+            notifyHistoryChanged(force = true)
         }
-        notifyHistoryChanged(force = true)
     }
 
     fun getLastWatched(parentId: String): WatchHistory? {
@@ -1395,7 +1486,7 @@ object DesktopDataStore {
     private const val TRUSTED_PLUGINS_KEY = "trusted_plugins_set"
 
     fun getTrustedPlugins(): Set<String> {
-        val json = rawKeyCache[TRUSTED_PLUGINS_KEY] ?: DatabaseFactory.database.cloudstreamDBQueries.selectKeyValue(TRUSTED_PLUGINS_KEY).executeAsOneOrNull() ?: return emptySet()
+        val json = readSharedKey(TRUSTED_PLUGINS_KEY) ?: return emptySet()
         return try {
             val list: List<String> = mapper.readValue(json, object : TypeReference<List<String>>() {})
             list.map { it.lowercase().trim() }.toSet()
@@ -1416,17 +1507,19 @@ object DesktopDataStore {
     }
 
     fun setPluginTrusted(internalName: String, trusted: Boolean) {
-        val cleanName = internalName.removeSuffix("-jvm").lowercase().trim()
-        val current = getTrustedPlugins().toMutableSet()
-        if (trusted) {
-            current.add(cleanName)
-            current.add(internalName.lowercase().trim())
-        } else {
-            current.remove(cleanName)
-            current.remove(internalName.lowercase().trim())
+        return profileMutation {
+            val cleanName = internalName.removeSuffix("-jvm").lowercase().trim()
+            val current = getTrustedPlugins().toMutableSet()
+            if (trusted) {
+                current.add(cleanName)
+                current.add(internalName.lowercase().trim())
+            } else {
+                current.remove(cleanName)
+                current.remove(internalName.lowercase().trim())
+            }
+            // Keep memory and disk aligned: setKeys commits before updating the cache and propagates
+            // SQLite errors so callers cannot treat a failed trust change as successful.
+            setKey(TRUSTED_PLUGINS_KEY, current.toList())
         }
-        // Keep memory and disk aligned: setKeys commits before updating the cache and propagates
-        // SQLite errors so callers cannot treat a failed trust change as successful.
-        setKey(TRUSTED_PLUGINS_KEY, current.toList())
     }
 }

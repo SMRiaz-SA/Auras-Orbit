@@ -64,3 +64,17 @@ tasks.register<JavaExec>("runFetcher") {
         args(project.property("args") as String)
     }
 }
+
+/** Offline static compatibility laboratory: no plugin execution or provider network requests. */
+tasks.register<JavaExec>("runCompatibilityLab") {
+    group = "verification"
+    description = "Assesses local plugin packages and writes a static compatibility JSON report."
+    mainClass.set("CompatibilityLabKt")
+    classpath = sourceSets["main"].runtimeClasspath
+    val inputsFile = providers.gradleProperty("compatibilityInputs")
+    val report = layout.buildDirectory.file("reports/plugin-compatibility/report.json")
+    doFirst {
+        require(inputsFile.isPresent) { "Set -PcompatibilityInputs to a UTF-8 file of absolute package paths, one per line." }
+        args(file(inputsFile.get()).absolutePath, report.get().asFile.absolutePath)
+    }
+}

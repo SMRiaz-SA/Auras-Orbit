@@ -180,7 +180,7 @@ object DesktopRepositoryManager {
     )
 
     suspend fun initialize() = withContext(Dispatchers.IO) {
-        refreshSavedRepositoriesFromDisk()
+        PluginMutationLock.own(getExtensionsDir()) { refreshSavedRepositoriesFromDisk() }
         loadCachesFromDisk()
     }
 
@@ -208,8 +208,8 @@ object DesktopRepositoryManager {
     private fun saveCachesToDisk() {
         try {
             repoCacheFile.parentFile?.mkdirs()
-            PluginNetworkClient.mapper.writeValue(repoCacheFile, HashMap(repoCache))
-            PluginNetworkClient.mapper.writeValue(pluginsCacheFile, HashMap(pluginsCache))
+            PluginFileUtils.writeAtomicBytes(repoCacheFile, PluginNetworkClient.mapper.writeValueAsBytes(HashMap(repoCache)))
+            PluginFileUtils.writeAtomicBytes(pluginsCacheFile, PluginNetworkClient.mapper.writeValueAsBytes(HashMap(pluginsCache)))
         } catch (e: Exception) {
             AppLogger.e("Failed to save repository caches to disk", e)
         }
@@ -236,7 +236,7 @@ object DesktopRepositoryManager {
         if (!reposFile.exists()) return emptyList()
         return try {
             val root = PluginNetworkClient.mapper.readTree(reposFile.readText())
-            if (!root.isArray) return emptyList()
+            require(root.isArray) { "Invalid repository metadata" }
             if (root.size() > 0 && root[0].isTextual) {
                 val urls = PluginNetworkClient.mapper.readValue(root.toString(), object : TypeReference<List<String>>() {})
                 val migrated = urls.map { url -> RepositoryData(name = url, url = url) }
@@ -255,14 +255,13 @@ object DesktopRepositoryManager {
                 normalized
             }
         } catch (e: Exception) {
-            AppLogger.i("Failed to read repos.json: ${e.message}")
-            emptyList()
+            throw java.io.IOException("Repository metadata is unreadable; existing file preserved", e)
         }
     }
 
     private fun writeRepositoriesToDisk(repos: List<RepositoryData>) {
         reposFile.parentFile?.mkdirs()
-        PluginNetworkClient.mapper.writeValue(reposFile, repos)
+        PluginFileUtils.writeAtomicBytes(reposFile, PluginNetworkClient.mapper.writeValueAsBytes(repos))
         _savedRepositories.value = repos
     }
 
@@ -273,51 +272,81 @@ object DesktopRepositoryManager {
     }
 
     suspend fun saveRepository(repository: RepositoryData) = syncMutex.withLock {
-        val incoming = normalizeRepositoryData(repository)
-        val current = readRepositoriesFromDisk().toMutableList()
-        val index = current.indexOfFirst { it.url == incoming.url }
-        val existing = current.getOrNull(index)
-        val requestedName = if (existing != null && incoming.name == incoming.url) existing.name else incoming.name
-        val displayName = uniqueRepositoryDisplayName(requestedName, incoming.url, current)
-        if (index >= 0) {
-            requireNotNull(existing)
-            current[index] = existing.copy(
-                name = displayName,
-                iconUrl = incoming.iconUrl ?: existing.iconUrl,
-            ).also { it.storageName = existing.storageName }
-        } else {
-            current.add(
-                incoming.copy(name = displayName).also {
-                    it.storageName = uniqueRepositoryStorageName(incoming.storageName, incoming.url, current)
-                },
-            )
+        PluginMutationLock.own(getExtensionsDir()) {
+            PluginRecoveryJournal.requireNoPendingRecovery(getExtensionsDir())
+            val incoming = normalizeRepositoryData(repository)
+            val current = readRepositoriesFromDisk().toMutableList()
+            val index = current.indexOfFirst { it.url == incoming.url }
+            val existing = current.getOrNull(index)
+            val requestedName = if (existing != null && incoming.name == incoming.url) existing.name else incoming.name
+            val displayName = uniqueRepositoryDisplayName(requestedName, incoming.url, current)
+            if (index >= 0) {
+                requireNotNull(existing)
+                current[index] = existing.copy(
+                    name = displayName,
+                    iconUrl = incoming.iconUrl ?: existing.iconUrl,
+                ).also { it.storageName = existing.storageName }
+            } else {
+                current.add(
+                    incoming.copy(name = displayName).also {
+                        it.storageName = uniqueRepositoryStorageName(incoming.storageName, incoming.url, current)
+                    },
+                )
+            }
+            writeRepositoriesToDisk(current.distinctBy { it.url })
         }
-        writeRepositoriesToDisk(current.distinctBy { it.url })
     }
 
     suspend fun removeRepository(url: String) = syncMutex.withLock {
-        val currentList = readRepositoriesFromDisk()
-        val repoToRemove = currentList.find { it.url == url }
+        PluginMutationLock.own(getExtensionsDir()) {
+            PluginRecoveryJournal.requireNoPendingRecovery(getExtensionsDir())
+            val currentList = readRepositoriesFromDisk()
+            val repoToRemove = currentList.find { it.url == url }
 
-        val current = currentList.filter { it.url != url }
-        writeRepositoriesToDisk(current)
-
-        val repo = repoCache.remove(url)
-        if (repo != null) {
-            for (listUrl in repo.pluginLists) {
-                pluginsCache.remove(listUrl)
+            val current = currentList.filter { it.url != url }
+            val nameToUse = repoToRemove?.storageName
+            val folder = nameToUse?.let { name ->
+                val folderKey = PluginFileUtils.repositoryDirectoryCollisionKey(name)
+                if (current.none { PluginFileUtils.repositoryDirectoryCollisionKey(it.storageName) == folderKey }) {
+                    val root = getExtensionsDir().canonicalFile
+                    val candidate = root.resolve(PluginFileUtils.safeDirectoryName(name))
+                    require(candidate.canonicalFile == candidate && candidate.parentFile == root)
+                    candidate
+                } else {
+                    null
+                }
             }
-        }
-        saveCachesToDisk()
-
-        val nameToUse = repoToRemove?.storageName ?: repo?.name
-        if (!nameToUse.isNullOrBlank()) {
-            val folderKey = PluginFileUtils.repositoryDirectoryCollisionKey(nameToUse)
-            if (current.none { PluginFileUtils.repositoryDirectoryCollisionKey(it.storageName) == folderKey }) {
-                PluginFileUtils.deleteRepositoryDirectory(nameToUse)
+            val artifacts = if (folder?.exists() == true) {
+                require(java.nio.file.Files.isDirectory(folder.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                // Only known plugin artifacts are removed. Preserve unrelated files.
+                folder.listFiles()?.filter { it.isFile && it.name.matches(Regex("(?i).+\\.(jar|cs3|dex)(\\.identity)?")) }
+                    ?: error("Cannot enumerate repository artifacts")
             } else {
-                AppLogger.w("Keeping shared plugin folder for a repository that still uses '$nameToUse'.")
+                emptyList()
             }
+            val active = artifacts.filter {
+                PluginArchiveFilter.isLoadablePluginArchive(it) &&
+                    ExtensionLoader.getLoadedPluginPath(readPluginManifest(it)?.get("internalName") as? String ?: "")?.canonicalFile == it.canonicalFile
+            }
+            PluginFileUtils.removeOwnedArtifacts(
+                root = getExtensionsDir(),
+                files = artifacts,
+                before = { active.forEach { ExtensionLoader.unloadPlugin(it.absolutePath) } },
+                afterRestore = { active.filter(File::isFile).forEach { ExtensionLoader.loadAndInit(it) } },
+                repositoryMetadata = PluginNetworkClient.mapper.writeValueAsBytes(current),
+            )
+            _savedRepositories.value = current
+            if (folder?.isDirectory == true && folder.list()?.isEmpty() == true) folder.delete()
+
+            val repo = repoCache.remove(url)
+            if (repo != null) {
+                for (listUrl in repo.pluginLists) {
+                    pluginsCache.remove(listUrl)
+                }
+            }
+            saveCachesToDisk()
+
+            // Shared folders and unrelated files are intentionally retained.
         }
     }
 
@@ -448,11 +477,39 @@ object DesktopRepositoryManager {
             AppLogger.w("Blocked plugin install from '$repoName' because its folder is shared by another repository.")
             null
         } else {
-            PluginFileUtils.downloadPlugin(repoName, plugin)
+            PluginMutationLock.own(getExtensionsDir()) {
+                PluginRecoveryJournal.requireNoPendingRecovery(getExtensionsDir())
+                PluginFileUtils.downloadPlugin(repoName, plugin)
+            }
         }
 
     private fun hasRepositoryFolderCollision(repoName: String): Boolean {
         return PluginFileUtils.hasRepositoryFolderCollision(getSavedRepositories(), repoName)
+    }
+
+    suspend fun installCandidate(repoName: String, plugin: SitePlugin, currentJar: File?): File? {
+        require(!hasRepositoryFolderCollision(repoName)) { "Repository folder collision" }
+        val target = PluginFileUtils.pluginFile(repoName, plugin.internalName, ".jar")
+        val alternateUrls = PluginFileUtils.alternatePluginUrls(plugin, getAllPlugins())
+        return PluginCandidateTransaction.install(
+            destination = target,
+            current = { ExtensionLoader.getLoadedPluginPath(plugin.internalName) ?: currentJar },
+            stagingRoot = com.lagradost.common.platform.PlatformPaths.appDataDir.resolve("plugin-candidates"),
+            rollbackRoot = getExtensionsDir(),
+            download = { candidate, stage ->
+                PluginFileUtils.downloadPlugin(
+                    plugin,
+                    candidate,
+                    (listOf(plugin.url) + alternateUrls).distinct(),
+                    PluginNetworkClient.pluginDownloadClient,
+                    backupRoot = stage,
+                )
+            },
+            validate = com.lagradost.cloudstream3.desktop.pluginworker.PluginProviderWorkerRegistry::validateCandidate,
+            unload = { ExtensionLoader.unloadPlugin(it.absolutePath) },
+            activate = { ExtensionLoader.loadAndInit(it) },
+            afterActivation = { markUpdatedPluginArchivePreferred(it, newestDuplicatePluginArchiveTimestamp(plugin.internalName, it)) },
+        )
     }
 
     private suspend fun installPluginUpdateWithRollback(
@@ -460,29 +517,8 @@ object DesktopRepositoryManager {
         plugin: SitePlugin,
         currentJar: File,
     ): File {
-        val primaryJar = PluginFileUtils.pluginFile(repoName, plugin.internalName, ".jar")
-        var replacement: File? = null
-
-        return PluginFileUtils.withFileRollback(
-            files = PluginFileUtils.pluginArtifactFiles(primaryJar),
-            onBeforeRestore = {
-                replacement?.let { com.lagradost.runtime.loader.ExtensionLoader.unloadPlugin(it.absolutePath) }
-            },
-            onAfterRestore = {
-                com.lagradost.runtime.loader.ExtensionLoader.loadAndInit(currentJar)
-            },
-        ) {
-            com.lagradost.runtime.loader.ExtensionLoader.unloadPlugin(currentJar.absolutePath)
-            val downloaded = downloadPlugin(repoName, plugin)
-                ?: throw java.io.IOException("Plugin update download failed")
-            replacement = downloaded
-            com.lagradost.runtime.loader.ExtensionLoader.loadAndInit(downloaded)
-            markUpdatedPluginArchivePreferred(
-                downloaded,
-                newestDuplicatePluginArchiveTimestamp(plugin.internalName, downloaded),
-            )
-            downloaded
-        }
+        return installCandidate(repoName, plugin, currentJar)
+            ?: throw java.io.IOException("Plugin update download failed")
     }
 
     private fun newestDuplicatePluginArchiveTimestamp(internalName: String, updatedFile: File): Long? {
@@ -617,7 +653,7 @@ object DesktopRepositoryManager {
             }.awaitAll()
         }
         if (updates.isNotEmpty()) {
-            synchronized(this@DesktopRepositoryManager) {
+            PluginMutationLock.own(getExtensionsDir()) {
                 val current = readRepositoriesFromDisk().toMutableList()
                 for ((url, pair) in updates) {
                     val (iconUrl, name) = pair

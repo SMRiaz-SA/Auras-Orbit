@@ -200,10 +200,8 @@ public final class HomeCardSizingInstrumentationTest {
                     addRail.invoke(activity, page, Collections.singletonList(progress), true,
                             profileId);
 
-                    HorizontalScrollView rail = (HorizontalScrollView) page.getChildAt(0);
-                    LinearLayout cards = (LinearLayout) rail.getChildAt(0);
-                    View card = cards.getChildAt(0);
-                    int actualWidthPx = card.getLayoutParams().width;
+                    View card = boundTelevisionContinueCard(page);
+                    int actualWidthPx = ((View) card.getParent()).getLayoutParams().width;
                     cardWidthsPx[index] = actualWidthPx;
                     focusableCards[index] = card.isFocusable();
                     progressIndicators[index] = findTagged(card,
@@ -307,7 +305,7 @@ public final class HomeCardSizingInstrumentationTest {
         assertEquals("legacy rows have no episode resume reference", "",
                 artworkRef.get(savedLegacy));
 
-        JSONObject archive = library.exportArchiveState();
+        JSONObject archive = exportFixtureProfileArchive();
         JSONObject archiveRow = findArchiveProgress(archive, "cw-artwork-series-fixture");
         assertTrue("archives must omit device-local resume image refs",
                 !archiveRow.has("resumeArtworkRef"));
@@ -505,9 +503,7 @@ public final class HomeCardSizingInstrumentationTest {
                         boolean.class, String.class);
                 addRail.setAccessible(true);
                 addRail.invoke(activity, page, Collections.singletonList(progress), true, profileId);
-                measureAndLayout(page);
-                HorizontalScrollView rail = (HorizontalScrollView) page.getChildAt(0);
-                card.set(((LinearLayout) rail.getChildAt(0)).getChildAt(0));
+                card.set(boundTelevisionContinueCard(page));
             } catch (Throwable error) {
                 throw new AssertionError("Could not build TV Continue Watching fallback card", error);
             }
@@ -556,9 +552,7 @@ public final class HomeCardSizingInstrumentationTest {
                         boolean.class, String.class);
                 addRail.setAccessible(true);
                 addRail.invoke(activity, page, Collections.singletonList(progress), true, profileId);
-                measureAndLayout(page);
-                HorizontalScrollView rail = (HorizontalScrollView) page.getChildAt(0);
-                card.set(((LinearLayout) rail.getChildAt(0)).getChildAt(0));
+                card.set(boundTelevisionContinueCard(page));
             } catch (Throwable error) {
                 throw new AssertionError("Could not build legacy-poster TV Continue Watching card",
                         error);
@@ -611,6 +605,8 @@ public final class HomeCardSizingInstrumentationTest {
         } finally {
             library.removeContinueWatching(otherProfile, stableId);
             library.removeSavedTitle(otherProfile, stableId);
+            library.getWritableDatabase().delete("episode_watch_states",
+                    "profile_id=? AND title_stable_id=?", new String[]{otherProfile, stableId});
             library.removeContinueWatching(profileId, stableId);
             library.removeSavedTitle(profileId, stableId);
         }
@@ -937,11 +933,17 @@ public final class HomeCardSizingInstrumentationTest {
     private View createProviderActorCreditCard(boolean television) throws Exception {
         ActorMetadata.Credit credit = new ActorMetadata.Credit(
                 "Fixture Actor Credit", "2025", "MOVIE", "Fixture role");
+        Method policy = OrbitShellActivity.class.getDeclaredMethod("newTvHomePosterCardSizingPolicy");
+        policy.setAccessible(true);
+        Object sizing = policy.invoke(activity);
+        Method width = sizing.getClass().getDeclaredMethod("getCardWidthPx");
+        width.setAccessible(true);
         Method create = OrbitShellActivity.class.getDeclaredMethod(
                 "createProviderActorCreditCard", ActorMetadata.Credit.class,
-                int.class, boolean.class);
+                int.class, boolean.class, int.class);
         create.setAccessible(true);
-        return (View) create.invoke(activity, credit, 0, television);
+        return (View) create.invoke(activity, credit, 0, television,
+                television ? (Integer) width.invoke(sizing) : 0);
     }
 
     private void assertPosterCaption(View card, boolean television, String expectedKind,
@@ -1254,6 +1256,34 @@ public final class HomeCardSizingInstrumentationTest {
         for (byte value : profileBytes) profileHash.append(String.format(java.util.Locale.ROOT,
                 "%02x", value & 0xff));
         return "orbit-library-artwork:" + profileHash + ":" + repeated(digestChar, 64);
+    }
+
+    /** Scope the merge test to the profile it owns, not rows from unrelated test classes. */
+    private JSONObject exportFixtureProfileArchive() throws Exception {
+        JSONObject state = library.exportArchiveState();
+        for (String table : new String[] {"savedTitles", "playbackProgress", "collections",
+                "collectionMemberships", "episodeWatchStates"}) {
+            JSONArray rows = state.getJSONArray(table);
+            JSONArray scoped = new JSONArray();
+            for (int index = 0; index < rows.length(); index++) {
+                JSONObject row = rows.getJSONObject(index);
+                if (profileId.equals(row.getString("profileId"))) scoped.put(row);
+            }
+            state.put(table, scoped);
+        }
+        return state;
+    }
+
+    private View boundTelevisionContinueCard(LinearLayout page) {
+        measureAndLayout(page);
+        assertTrue("TV Continue Watching uses a virtualized rail",
+                page.getChildAt(0) instanceof RecyclerView);
+        RecyclerView rail = (RecyclerView) page.getChildAt(0);
+        RecyclerView.ViewHolder holder = rail.findViewHolderForAdapterPosition(0);
+        assertNotNull("first TV card is bound by RecyclerView layout", holder);
+        View card = ((ViewGroup) holder.itemView).getChildAt(0);
+        assertNotNull("first TV holder contains its real card", card);
+        return card;
     }
 
     private Set<String> knownProfileIds() {

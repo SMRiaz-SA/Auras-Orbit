@@ -161,6 +161,11 @@ jobs:
       shell: pwsh
       run: .\gradlew.bat test :library:jvmTest --no-daemon --console=plain --stacktrace --info --max-workers=2
 
+    - name: Verify desktop plugin runtime
+      timeout-minutes: 20
+      shell: pwsh
+      run: .\gradlew.bat :desktop-app:verifyDesktopRuntime --no-daemon --console=plain --stacktrace --max-workers=2
+
     - name: Run native tests
       timeout-minutes: 10
       shell: pwsh
@@ -270,12 +275,17 @@ jobs:
         $archive = Join-Path $env:GITHUB_WORKSPACE "desktop-app/build/outputs/Auras-Orbit-Portable-$version.zip"
         [System.IO.Compression.ZipFile]::CreateFromDirectory($package, $archive, [System.IO.Compression.CompressionLevel]::Optimal, $true)
 
+    - name: Create curated source archive
+      shell: pwsh
+      run: .\.github\scripts\build-local-deliverables.ps1 -SourceArchiveOnly -ForceArchives
+
     - name: Publish Release
       uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
       with:
         files: |
           desktop-app/build/outputs/Auras-Orbit-Setup.exe
           desktop-app/build/outputs/Auras-Orbit-Portable-*.zip
+          desktop-app/build/outputs/Auras-Orbit-Source-*.zip
           desktop-app/build/outputs/*.apk
         generate_release_notes: true
         prerelease: false

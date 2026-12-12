@@ -53,6 +53,19 @@ class PluginSecurityVerifierTest {
     }
 
     @Test
+    fun `Windows absolute and drive relative archive paths are rejected`() {
+        for ((index, name) in listOf("/outside.class", "\\outside.class", "C:/outside.class", "C:outside.class", "dir\\..\\outside.class").withIndex()) {
+            val archive = File(tempDir, "unsafe-windows-$index.jar")
+            ZipOutputStream(archive.outputStream()).use { zip ->
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(byteArrayOf(1))
+                zip.closeEntry()
+            }
+            assertFailsWith<IllegalArgumentException> { PluginSecurityVerifier.verifyJar(archive, "unsafe") }
+        }
+    }
+
+    @Test
     fun `structurally invalid archive paths are still rejected`() {
         val jar = File(tempDir, "unsafe.jar")
         ZipOutputStream(jar.outputStream()).use { zip ->

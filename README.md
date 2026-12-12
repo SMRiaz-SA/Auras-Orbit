@@ -4,7 +4,7 @@
 
 Auras Orbit brings the extensions you choose into one place to discover titles, play streams, and keep your own library and watch progress. It is an independent client: Orbit does not host media or curate provider catalogs, and what you can browse depends on the extensions and add-ons you install.
 
-**Current public release:** [1.0.0.17](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.17)<br>
+**Latest release:** [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases)<br>
 **Platforms:** Windows 10 or 11 (64-bit), Android phones, and Android TV<br>
 **Downloads:** [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases)
 
@@ -24,7 +24,7 @@ What is available depends on your selected providers. Some extensions require th
 
 ![Auras Orbit profile selector with the active profile and profile management options](assets/auras-orbit-profile-picker.jpg)
 
-![Auras Orbit Explore dashboard with Catalogs, Torrent Search, Genres, and Providers](assets/auras-orbit-explore.jpg)
+![Auras Orbit for Windows Explore dashboard with Catalogs, Torrent Search, Genres, and Providers](assets/auras-orbit-explore.jpg)
 
 ### Android phone
 
@@ -62,7 +62,9 @@ Install only repositories and extensions you trust. Orbit does not host or verif
 
 Orbit keeps profiles, settings, bookmarks, history, and playback progress in local app data. There is no Auras watch-tracking account or cross-device sync. Exported `.orbitlib` files contain saved titles, provider URLs, statuses, and progress; keep them private.
 
-Catalog requests go to the selected extensions or add-ons. Torrent Search sends title queries to the Magnetz service. Optional peer-to-peer torrent streaming is off by default; when enabled, other peers in the swarm can see your public IP address. Only access content you are authorized to watch.
+Windows diagnostic logs are stored with app data and can include search terms or title names. Review them before sharing a support report.
+
+Catalog requests go to the selected extensions or add-ons. Windows' Explore screen includes Torrent Search, which sends title queries to the Magnetz service; Android search uses the extensions and add-ons you select. Optional peer-to-peer torrent streaming is off by default; when enabled, other peers in the swarm can see your public IP address. Only access content you are authorized to watch.
 
 ## Useful links
 

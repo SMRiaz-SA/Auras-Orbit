@@ -143,10 +143,35 @@ public final class OrbitLibraryTransferFixtureInstrumentationTest {
         }
     }
 
+    @Test public void prepareEmptyArchiveRecoveryProfile() {
+        Context target = requireInstrumentedOrbitContext();
+        assertEquals("preparation is permitted only in the dedicated archive fixture",
+                "com.auras.orbit.archivefixture", target.getPackageName());
+        LocalProfileStore profiles = new LocalProfileStore(target);
+        LocalLibraryStore library = new LocalLibraryStore(target);
+        try {
+            assertTrue("a new fixture must start without profiles", profiles.getProfiles().isEmpty());
+            assertNull(profiles.readArchiveImportJournal());
+            JSONObject state = library.exportArchiveState();
+            for (String table : new String[]{"savedTitles", "playbackProgress", "collections",
+                    "collectionMemberships", "episodeWatchStates"}) {
+                assertEquals("new fixture table must be empty: " + table,
+                        0, state.optJSONArray(table).length());
+            }
+            LocalProfileStore.Profile profile = profiles.createProfile("My Profile");
+            assertNotNull(profile);
+            profiles.selectProfile(profile.id);
+            flushProfilePreferences(target);
+        } finally {
+            library.close();
+        }
+    }
+
     private static Context requireInstrumentedOrbitContext() {
         Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        assertEquals("the fixture must seed Orbit's credential-protected package", "com.auras.orbit",
-                target.getPackageName());
+        assertTrue("the fixture must seed an approved credential-protected acceptance package",
+                "com.auras.orbit".equals(target.getPackageName())
+                || "com.auras.orbit.archivefixture".equals(target.getPackageName()));
         assertEquals("the isolated test runner must keep OrbitApplication.onCreate from running",
                 Application.class.getName(), target.getApplicationContext().getClass().getName());
         return target;

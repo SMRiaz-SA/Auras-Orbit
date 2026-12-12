@@ -338,6 +338,51 @@ class PluginDownloadIntegrationTest {
         }
     }
 
+    @Test
+    fun invalidDexCandidateNeverReplacesInstalledPluginOrCache() = runBlocking {
+        val pluginBytes = ByteArrayOutputStream().use { buffer ->
+            ZipOutputStream(buffer).use { zip ->
+                zip.putNextEntry(ZipEntry("manifest.json"))
+                zip.write("""{"name":"Fixture","internalName":"Fixture","version":2}""".toByteArray())
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write("not a valid DEX".toByteArray())
+                zip.closeEntry()
+            }
+            buffer.toByteArray()
+        }
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/candidate.cs3") { exchange ->
+            exchange.sendResponseHeaders(HttpURLConnection.HTTP_OK, pluginBytes.size.toLong())
+            exchange.responseBody.use { it.write(pluginBytes) }
+        }
+        server.start()
+        val directory = Files.createTempDirectory("orbit-staged-invalid-dex-").toFile()
+        val client = OkHttpClient.Builder().callTimeout(10, TimeUnit.SECONDS).build()
+        try {
+            val source = File(directory, "Fixture.jar").apply { writeText("old source") }
+            val sidecar = File(directory, "Fixture-jvm.jar").apply { writeText("old cache") }
+            val marker = File(sidecar.path + ".identity").apply { writeText("old identity") }
+            val plugin = SitePlugin(
+                name = "Fixture",
+                internalName = "Fixture",
+                url = "http://127.0.0.1:" + server.address.port + "/candidate.cs3",
+                version = 2,
+                fileHash = hash(pluginBytes),
+            )
+            assertEquals(null, PluginFileUtils.downloadPlugin(plugin, source, listOf(plugin.url), client))
+            assertEquals("old source", source.readText())
+            assertEquals("old cache", sidecar.readText())
+            assertEquals("old identity", marker.readText())
+            assertFalse(directory.listFiles().orEmpty().any { it.name.endsWith(".tmp") })
+        } finally {
+            client.dispatcher.executorService.shutdownNow()
+            client.connectionPool.evictAll()
+            server.stop(0)
+            directory.deleteRecursively()
+        }
+    }
+
     private fun testPluginArchive(): ByteArray = ByteArrayOutputStream().use { output ->
         ZipOutputStream(output).use { zip ->
             zip.putNextEntry(ZipEntry("manifest.json"))

@@ -58,9 +58,16 @@ import java.awt.Toolkit
  * Single unified entry point for Auras Orbit.
  */
 fun main(args: Array<String> = emptyArray()) {
+    if (args.firstOrNull() == "--auras-dex-conversion-worker") {
+        com.lagradost.runtime.loader.DexConversionWorker.main(args.drop(1).toTypedArray())
+        return
+    }
+
     if (args.firstOrNull() == "--auras-plugin-worker") {
         com.lagradost.cloudstream3.desktop.pluginworker.PluginProviderWorkerMain.run(args.drop(1).toTypedArray())
-        return
+        // Worker RPC and owned browser cleanup are finished. Do not let
+        // abandoned plugin-owned non-daemon threads hold the child alive.
+        kotlin.system.exitProcess(0)
     }
 
     System.setProperty("auras.logs.dir", PlatformPaths.logsDir.absolutePath.replace('\\', '/'))

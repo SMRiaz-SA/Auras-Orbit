@@ -285,6 +285,51 @@ public final class OrbitLibraryArchiveRecoveryInstrumentationTest {
         }
     }
 
+    @Test public void independentEpisodeResumeSurvivesArchiveAndCompletion() throws Exception {
+        Context context = isolatedStorage("episode_history");
+        clearNamespace(context);
+        Stores stores = new Stores(context);
+        try {
+            LocalProfileStore.Profile profile = stores.profiles.createProfile("Episode history");
+            stores.profiles.selectProfile(profile.id);
+            LocalLibraryStore.SavedTitle series = new LocalLibraryStore.SavedTitle(
+                    "series", "fixture", "Series", "SERIES", "", "", "", "");
+            stores.library.recordPlaybackProgress(profile.id, series, 23000L, 100000L,
+                    "e1", "First", 1, 1, "");
+            stores.library.recordPlaybackProgress(profile.id, series, 37000L, 100000L,
+                    "e2", "Second", 1, 2, "");
+            assertEquals(23000L, stores.library.getEpisodeResumePosition(
+                    profile.id, "series", "fixture", "e1"));
+            assertEquals(37000L, stores.library.getEpisodeResumePosition(
+                    profile.id, "series", "fixture", "e2"));
+            assertEquals(0L, stores.library.getEpisodeResumePosition(
+                    profile.id, "series", "other", "e1"));
+            stores.library.recordPlaybackCompletion(profile.id, series, 90000L, 100000L,
+                    "e2", "Second", 1, 2, "e3", "Third", 2, 1, "");
+            assertEquals(0L, stores.library.getEpisodeResumePosition(
+                    profile.id, "series", "fixture", "e2"));
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            stores.archive.exportEncrypted(output, PASSWORD.toCharArray());
+            byte[] bytes = output.toByteArray();
+            stores.close();
+            clearNamespace(context);
+            stores = new Stores(context);
+            stores.archive.applyImport(stores.archive.prepareImport(
+                    new ByteArrayInputStream(bytes), PASSWORD.toCharArray()));
+            assertEquals(23000L, stores.library.getEpisodeResumePosition(
+                    profile.id, "series", "fixture", "e1"));
+            assertTrue(stores.library.isEpisodeWatched(profile.id, "series", "e2"));
+            assertEquals("e3", stores.library.getPlaybackProgress(profile.id, "series").resumeEpisodeId);
+            assertTrue(stores.library.getPlaybackProgress(profile.id, "series").isNextEpisode());
+            stores.library.setEpisodeWatched(profile.id, "series", "e1", false);
+            assertEquals(0L, stores.library.getEpisodeResumePosition(
+                    profile.id, "series", "fixture", "e1"));
+        } finally {
+            stores.close();
+            clearNamespace(context);
+        }
+    }
+
     private static Context isolatedStorage(String namespace) {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         Context target = instrumentation.getTargetContext();
@@ -295,8 +340,10 @@ public final class OrbitLibraryArchiveRecoveryInstrumentationTest {
                 Build.VERSION.SDK_INT >= 24);
         Context deviceProtected = target.createDeviceProtectedStorageContext();
         assertTrue(deviceProtected.isDeviceProtectedStorage());
-        assertEquals("com.auras.orbit", target.getPackageName());
-        assertEquals("com.auras.orbit", deviceProtected.getPackageName());
+        assertTrue("only the original acceptance package or dedicated archive fixture is permitted",
+                "com.auras.orbit".equals(target.getPackageName())
+                || "com.auras.orbit.archivefixture".equals(target.getPackageName()));
+        assertEquals(target.getPackageName(), deviceProtected.getPackageName());
 
         NamespacedDeviceProtectedContext isolated =
                 new NamespacedDeviceProtectedContext(deviceProtected, namespace);

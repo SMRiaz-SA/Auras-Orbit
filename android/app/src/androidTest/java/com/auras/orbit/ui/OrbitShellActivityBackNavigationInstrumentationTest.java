@@ -146,7 +146,64 @@ public final class OrbitShellActivityBackNavigationInstrumentationTest {
                 activity.isFinishing());
         assertEquals("Back from Search must select the Home route", ShellRoute.HOME, currentRoute());
         assertNotNull("Home navigation must be present after Back", findTag("nav_HOME"));
-        assertTvFocusReturnsTo("home_provider_selector");
+        assertTvFocusReturnsTo("home_header_sources");
+    }
+
+    @Test public void pendingHomeFocusSurvivesProviderRekeyButExpiresWhenItsContextChanges() {
+        Assume.assumeTrue("pending Home focus applies on Android TV", isTelevision());
+        String focusTag = "home_header_sources";
+        String selectedProfileId = readStringField("selectedProfileId");
+        String originalBatchKey = readStringField("homeProviderBatchKey");
+        String originalPendingFocusTag = readStringField("pendingFocusTag");
+        String originalPendingTvFocusTag = readStringField("pendingTvHomeFocusTag");
+        String originalPendingProfileId = readStringField("pendingTvHomeFocusProfileId");
+        ShellState shellState = readObjectField("shellState", ShellState.class);
+        ShellRoute originalRoute = shellState.getRoute();
+        try {
+            setStringField("pendingFocusTag", focusTag);
+            setStringField("pendingTvHomeFocusTag", focusTag);
+            setStringField("pendingTvHomeFocusProfileId", selectedProfileId);
+            setStringField("homeProviderBatchKey", "before-provider-refresh");
+            assertTrue("the pending Home focus starts in its current route and profile",
+                    invokePendingTvHomeFocusCurrent(focusTag));
+
+            setStringField("homeProviderBatchKey", "after-provider-refresh");
+            assertTrue("a Home provider re-key must not discard the current focus intent",
+                    invokePendingTvHomeFocusCurrent(focusTag));
+
+            setStringField("pendingFocusTag", "home_header_search");
+            assertFalse("a newer user focus intent must supersede the pending Home target",
+                    invokePendingTvHomeFocusCurrent(focusTag));
+            assertNull("superseded Home focus must be cleared",
+                    readStringField("pendingTvHomeFocusTag"));
+
+            setStringField("pendingFocusTag", focusTag);
+            setStringField("pendingTvHomeFocusTag", focusTag);
+            setStringField("pendingTvHomeFocusProfileId", selectedProfileId + "-changed");
+            assertFalse("pending Home focus must expire when its profile changes",
+                    invokePendingTvHomeFocusCurrent(focusTag));
+
+            setStringField("pendingTvHomeFocusTag", "home_target_not_present");
+            setStringField("pendingTvHomeFocusProfileId", selectedProfileId);
+            setStringField("pendingFocusTag", "home_target_not_present");
+            setStringField("homeProviderBatchKey", originalBatchKey);
+            invokeRetryPendingTvHomeFocus();
+            assertNull("focus must clear when its target is absent and no provider is loading",
+                    readStringField("pendingTvHomeFocusTag"));
+
+            setStringField("pendingFocusTag", focusTag);
+            setStringField("pendingTvHomeFocusTag", focusTag);
+            setStringField("pendingTvHomeFocusProfileId", selectedProfileId);
+            navigateShellStateTo(shellState, ShellRoute.SEARCH);
+            assertFalse("pending Home focus must expire after leaving Home",
+                    invokePendingTvHomeFocusCurrent(focusTag));
+        } finally {
+            navigateShellStateTo(shellState, originalRoute);
+            setStringField("homeProviderBatchKey", originalBatchKey);
+            setStringField("pendingFocusTag", originalPendingFocusTag);
+            setStringField("pendingTvHomeFocusTag", originalPendingTvFocusTag);
+            setStringField("pendingTvHomeFocusProfileId", originalPendingProfileId);
+        }
     }
 
     @Test public void systemBackClosesSeededHomeQuickSearchAndReturnsTvFocus() {
@@ -320,7 +377,24 @@ public final class OrbitShellActivityBackNavigationInstrumentationTest {
 
     @Test public void continueWatchingEmptyStateHasNoCardBackground() {
         String copy = "Nothing to continue yet. Partially watched titles will appear here after a supported player records progress.";
-        View message = findText(copy);
+        AtomicReference<View> rendered = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            android.widget.LinearLayout host = new android.widget.LinearLayout(activity);
+            try {
+                Method method = OrbitShellActivity.class.getDeclaredMethod(
+                        "addHomeContinueWatchingEmptyState", android.widget.LinearLayout.class,
+                        boolean.class, String.class);
+                method.setAccessible(true);
+                method.invoke(activity, host, isTelevision(), copy);
+                ViewGroup state = (ViewGroup) host.getChildAt(0);
+                rendered.set(state.getChildAt(0));
+            } catch (ReflectiveOperationException error) {
+                throw new AssertionError("Could not render the actual Continue Watching empty state", error);
+            }
+        });
+        View message = rendered.get();
+        assertTrue("the renderer displays the full empty-state copy", message instanceof TextView);
+        assertEquals(copy, ((TextView) message).getText().toString());
         assertNotNull("Home must retain the Continue Watching empty-state copy", message);
         View container = (View) message.getParent();
         assertTrue("Continue Watching empty state must have no visible card fill or outline",
@@ -525,6 +599,88 @@ public final class OrbitShellActivityBackNavigationInstrumentationTest {
             } catch (ReflectiveOperationException error) {
                 throw new AssertionError("Could not seed Orbit state " + name, error);
             }
+        });
+    }
+
+    private String readStringField(String name) {
+        AtomicReference<String> value = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            try {
+                Field field = OrbitShellActivity.class.getDeclaredField(name);
+                field.setAccessible(true);
+                value.set((String) field.get(activity));
+            } catch (ReflectiveOperationException error) {
+                throw new AssertionError("Could not inspect Orbit state " + name, error);
+            }
+        });
+        return value.get();
+    }
+
+    private void setStringField(String name, String value) {
+        instrumentation.runOnMainSync(() -> {
+            try {
+                Field field = OrbitShellActivity.class.getDeclaredField(name);
+                field.setAccessible(true);
+                field.set(activity, value);
+            } catch (ReflectiveOperationException error) {
+                throw new AssertionError("Could not seed Orbit state " + name, error);
+            }
+        });
+    }
+
+    private <T> T readObjectField(String name, Class<T> type) {
+        AtomicReference<T> value = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            try {
+                Field field = OrbitShellActivity.class.getDeclaredField(name);
+                field.setAccessible(true);
+                value.set(type.cast(field.get(activity)));
+            } catch (ReflectiveOperationException error) {
+                throw new AssertionError("Could not inspect Orbit state " + name, error);
+            }
+        });
+        return value.get();
+    }
+
+    private void navigateShellStateTo(ShellState shellState, ShellRoute route) {
+        instrumentation.runOnMainSync(() -> shellState.navigateTo(route));
+    }
+
+    private boolean invokePendingTvHomeFocusCurrent(String focusTag) {
+        AtomicReference<Boolean> current = new AtomicReference<>(false);
+        instrumentation.runOnMainSync(() -> {
+            try {
+                Method method = OrbitShellActivity.class.getDeclaredMethod(
+                        "isPendingTvHomeFocusCurrent", String.class);
+                method.setAccessible(true);
+                current.set((Boolean) method.invoke(activity, focusTag));
+            } catch (ReflectiveOperationException error) {
+                throw new AssertionError("Could not validate pending Home focus", error);
+            }
+        });
+        return current.get();
+    }
+
+    private void invokeRetryPendingTvHomeFocus() {
+        Object viewport = readObjectField("homeFeedRowsViewport", Object.class);
+        Object adapter = readObjectField("homeFeedRowsAdapter", Object.class);
+        assertNotNull("TV Home must expose its rows viewport", viewport);
+        assertNotNull("TV Home must expose its rows adapter", adapter);
+        instrumentation.runOnMainSync(() -> {
+            for (Method method : OrbitShellActivity.class.getDeclaredMethods()) {
+                Class<?>[] parameters = method.getParameterTypes();
+                if (!"retryPendingTvHomeFocus".equals(method.getName())
+                        || parameters.length != 2 || !parameters[0].isInstance(viewport)
+                        || !parameters[1].isInstance(adapter)) continue;
+                try {
+                    method.setAccessible(true);
+                    method.invoke(activity, viewport, adapter);
+                    return;
+                } catch (ReflectiveOperationException error) {
+                    throw new AssertionError("Could not retry the pending TV Home focus", error);
+                }
+            }
+            throw new AssertionError("Could not find the TV Home focus retry method");
         });
     }
 

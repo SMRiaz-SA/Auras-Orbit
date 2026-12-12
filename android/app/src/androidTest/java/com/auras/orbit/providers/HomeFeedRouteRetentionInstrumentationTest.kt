@@ -378,7 +378,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
             "${OrbitShellActivity::class.java.name}\$ProviderMediaRailAdapter")
         val railAdapter = railAdapterClass.declaredConstructors.single()
             .apply { isAccessible = true }
-            .newInstance(activity, railItems, 0, 1, true, false, 94, false, state)
+            .newInstance(activity, readField(state, "profileId"), railItems, 0, 1, true, false, 94, false, state)
             as RecyclerView.Adapter<*>
         rail.adapter = railAdapter
         section.addView(rail, LinearLayout.LayoutParams(100, 100))
@@ -825,21 +825,31 @@ class HomeFeedRouteRetentionInstrumentationTest {
             ?: throw AssertionError("TV Home exposes its row adapter")
         await("the long provider shelf row enters the Home model; " +
                 "requests=${fixtureApi.homeRequests.toList()}") {
-            val rows = readField(homeRowsAdapter, "rows") as? List<*>
-                ?: return@await false
-            rows.any { row -> row != null && readField(row, "title") == LONG_SHELF_TITLE }
+            onMainValue {
+                val rows = readField(homeRowsAdapter, "rows") as? List<*>
+                    ?: return@onMainValue false
+                rows.any { row -> row != null && readField(row, "title") == LONG_SHELF_TITLE }
+            }
         }
-        val homeRows = readField(homeRowsAdapter, "rows") as? List<*>
-            ?: throw AssertionError("the Home row adapter exposes its row model")
-        val targetRowPosition = homeRows.indexOfFirst { row ->
-            row != null && readField(row, "title") == LONG_SHELF_TITLE
-        }
-        assertTrue("the long provider shelf has a vertical row position", targetRowPosition >= 0)
-        onMain {
+        // Keep the row snapshot and the explicit navigation request on the UI
+        // thread. An unchanged publication must not enqueue an old viewport
+        // anchor that overrides the explicit scroll in this same main-loop turn.
+        val targetRowPosition = onMainValue {
+            val homeRows = ArrayList(readField(homeRowsAdapter, "rows") as List<*>)
+            val position = homeRows.indexOfFirst { row ->
+                row != null && readField(row, "title") == LONG_SHELF_TITLE
+            }
+            assertTrue("the long provider shelf has a vertical row position", position >= 0)
+            val submitRows = homeRowsAdapter.javaClass
+                .getDeclaredMethod("submitRows", ArrayList::class.java)
+                .apply { isAccessible = true }
+            assertTrue("the Home viewport is still attached", homeViewport.isAttachedToWindow)
+            submitRows.invoke(homeRowsAdapter, homeRows)
             (homeViewport.layoutManager as LinearLayoutManager)
-                .scrollToPositionWithOffset(targetRowPosition, 0)
+                .scrollToPositionWithOffset(position, 0)
+            position
         }
-        await("the long provider shelf row attaches in the vertical Home viewport") {
+        await("the long provider shelf row attaches in the vertical Home viewport after an unchanged publication") {
             onMainValue {
                 val holder = homeViewport.findViewHolderForAdapterPosition(targetRowPosition)
                     ?: return@onMainValue false
@@ -1080,15 +1090,88 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 treeObserver.addOnGlobalFocusChangeListener(listener)
             }
         }
+        val frameTimesNs = java.util.Collections.synchronizedList(ArrayList<Long>())
+        val stageIds = intArrayOf(android.view.FrameMetrics.UNKNOWN_DELAY_DURATION,
+            android.view.FrameMetrics.INPUT_HANDLING_DURATION, android.view.FrameMetrics.ANIMATION_DURATION,
+            android.view.FrameMetrics.LAYOUT_MEASURE_DURATION, android.view.FrameMetrics.DRAW_DURATION,
+            android.view.FrameMetrics.SYNC_DURATION, android.view.FrameMetrics.COMMAND_ISSUE_DURATION,
+            android.view.FrameMetrics.SWAP_BUFFERS_DURATION)
+        val stageNames = arrayOf("unknown", "input", "animation", "layout", "draw", "sync", "commands", "swap")
+        val stages = stageIds.map { java.util.Collections.synchronizedList(ArrayList<Long>()) }
+        val gpuTimes = java.util.Collections.synchronizedList(ArrayList<Long>())
+        val deadlineMisses = AtomicInteger()
+        val deadlineSamples = AtomicInteger()
+        val lostCallbacks = AtomicInteger()
+        val frameThread = android.os.HandlerThread("orbit-benchmark-frames")
+        val frameListener = if (android.os.Build.VERSION.SDK_INT >= 24) {
+            android.view.Window.OnFrameMetricsAvailableListener { _, metrics, dropped ->
+                lostCallbacks.addAndGet(dropped)
+                if (metrics.getMetric(android.view.FrameMetrics.FIRST_DRAW_FRAME) == 1L)
+                    return@OnFrameMetricsAvailableListener
+                val duration = metrics.getMetric(android.view.FrameMetrics.TOTAL_DURATION)
+                if (duration <= 0L) return@OnFrameMetricsAvailableListener
+                frameTimesNs.add(duration)
+                stageIds.forEachIndexed { index, id ->
+                    val time = metrics.getMetric(id)
+                    if (time >= 0L) stages[index].add(time)
+                }
+                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    val gpu = metrics.getMetric(android.view.FrameMetrics.GPU_DURATION)
+                    if (gpu >= 0L) gpuTimes.add(gpu)
+                }
+                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    val deadline = metrics.getMetric(android.view.FrameMetrics.DEADLINE)
+                    if (deadline > 0L) {
+                        deadlineSamples.incrementAndGet()
+                        if (duration > deadline) deadlineMisses.incrementAndGet()
+                    }
+                }
+            }
+        } else null
+        if (frameListener != null && android.os.Build.VERSION.SDK_INT >= 24) {
+            frameThread.start()
+            onMain {
+                activity.window.addOnFrameMetricsAvailableListener(frameListener,
+                    android.os.Handler(frameThread.looper))
+            }
+        }
         val startedAtMs = SystemClock.elapsedRealtime()
+        var elapsedMs: Long
         try {
             repeat(count) { instrumentation.sendKeyDownUpSync(keyCode) }
+            elapsedMs = SystemClock.elapsedRealtime() - startedAtMs
         } finally {
             onMain {
                 if (observer.isAlive) observer.removeOnGlobalFocusChangeListener(listener)
             }
+            if (frameListener != null && android.os.Build.VERSION.SDK_INT >= 24) {
+                // Include the final submitted render; keep this wait outside key-burst timing.
+                SystemClock.sleep(120L)
+                onMain { activity.window.removeOnFrameMetricsAvailableListener(frameListener) }
+                frameThread.quitSafely()
+                frameThread.join(2_000L)
+            }
         }
-        return Pair(SystemClock.elapsedRealtime() - startedAtMs, cpuPerFocusChangeMs)
+        val frames = synchronized(frameTimesNs) { frameTimesNs.toList().sorted() }
+        if (frames.isNotEmpty()) {
+            val p95 = frames[(kotlin.math.ceil(frames.size * 0.95).toInt() - 1).coerceAtLeast(0)]
+            fun p95Ms(values: List<Long>): Double {
+                val ordered = synchronized(values) { values.toList().sorted() }
+                if (ordered.isEmpty()) return -1.0
+                return ordered[(kotlin.math.ceil(ordered.size * 0.95).toInt() - 1).coerceAtLeast(0)] / 1_000_000.0
+            }
+            Log.i("OrbitTvFrameBenchmark", "stages key=" + keyCode + " " +
+                stageNames.indices.joinToString(" ") { stageNames[it] + "=" + p95Ms(stages[it]) } +
+                " gpu=" + p95Ms(gpuTimes))
+            val memory = Debug.MemoryInfo()
+            Debug.getMemoryInfo(memory)
+            Log.i("OrbitTvFrameBenchmark", "key=" + keyCode + " frames=" + frames.size +
+                " p95Ms=" + p95 / 1_000_000.0 + " maxMs=" + frames.last() / 1_000_000.0 +
+                " deadlineSamples=" + deadlineSamples.get() + " misses=" + deadlineMisses.get() +
+                " frozen=" + frames.count { it >= 700_000_000L } + " lostCallbacks=" + lostCallbacks.get() +
+                " pssKb=" + memory.totalPss)
+        }
+        return Pair(elapsedMs, cpuPerFocusChangeMs)
     }
 
     private fun assertSmoothRailFocusCpu(direction: String, samplesMs: List<Long>) {
@@ -1111,7 +1194,6 @@ class HomeFeedRouteRetentionInstrumentationTest {
         onMain {
             setField(shell!!, "pendingTvHomeFocusTag", staleTag)
             setField(shell!!, "pendingTvHomeFocusProfileId", "stale-profile-id")
-            setField(shell!!, "pendingTvHomeFocusSelectionKey", "stale-selection")
             setField(shell!!, "pendingFocusTag", newerTag)
 
             assertFalse("the callback for the superseded Home card is no longer current",
@@ -1122,17 +1204,13 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 readField(shell!!, "pendingTvHomeFocusTag"))
             assertNull("the stale TV profile guard is cleared",
                 readField(shell!!, "pendingTvHomeFocusProfileId"))
-            assertNull("the stale TV selection guard is cleared",
-                readField(shell!!, "pendingTvHomeFocusSelectionKey"))
             assertEquals("clearing the stale callback preserves the newer focus request",
                 newerTag, readField(shell!!, "pendingFocusTag"))
 
             val newerTvTag = "home_new_provider_item"
             val newerProfileId = "newer-profile-id"
-            val newerSelectionKey = "newer-selection"
             setField(shell!!, "pendingTvHomeFocusTag", newerTvTag)
             setField(shell!!, "pendingTvHomeFocusProfileId", newerProfileId)
-            setField(shell!!, "pendingTvHomeFocusSelectionKey", newerSelectionKey)
             setField(shell!!, "pendingFocusTag", newerTvTag)
 
             assertFalse("an old callback is not current after a newer TV restore replaces it",
@@ -1143,15 +1221,12 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 readField(shell!!, "pendingTvHomeFocusTag"))
             assertEquals("the newer TV profile guard remains intact", newerProfileId,
                 readField(shell!!, "pendingTvHomeFocusProfileId"))
-            assertEquals("the newer TV selection guard remains intact", newerSelectionKey,
-                readField(shell!!, "pendingTvHomeFocusSelectionKey"))
             assertEquals("the newer TV callback remains the active focus request", newerTvTag,
                 readField(shell!!, "pendingFocusTag"))
 
             setField(shell!!, "pendingFocusTag", null)
             setField(shell!!, "pendingTvHomeFocusTag", null)
             setField(shell!!, "pendingTvHomeFocusProfileId", null)
-            setField(shell!!, "pendingTvHomeFocusSelectionKey", null)
         }
     }
 
@@ -1483,14 +1558,12 @@ class HomeFeedRouteRetentionInstrumentationTest {
         val featuredHostBeforeResult = findTagged(shell!!, "home_featured_host")
             ?: throw AssertionError("the stable featured host must be mounted before provider results")
         onMain { homeViewportBeforeResult.scrollToPosition(0) }
-        await("the attached Home hero exposes its initial focus target") {
-            val target = findTagged(shell!!, "home_provider_selector")
-            target != null && target.isAttachedToWindow && target.isShown && target.isFocusable
-        }
-        val initialHeroFocus = findTagged(shell!!, "home_provider_selector")
-            ?: throw AssertionError("the Home hero must expose its initial focus target")
+        // A selected source now displays a noninteractive loading hero; focus
+        // the stable Home navigation control while the first page is pending.
+        val initialHeroFocus = findTagged(shell!!, "nav_HOME")
+            ?: throw AssertionError("Home navigation must remain available during loading")
         instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN)
-        onMain { assertTrue("the initial Home hero receives focus", initialHeroFocus.requestFocus()) }
+        onMain { assertTrue("Home navigation receives focus", initialHeroFocus.requestFocus()) }
         val initialHomeAnchor = onMainValue {
             val position = homeViewportLayoutBeforeResult.findFirstVisibleItemPosition()
             val child = homeViewportLayoutBeforeResult.findViewByPosition(position)
@@ -1530,14 +1603,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 viewport.adapter!!.getItemId(position) to
                     (layout.getDecoratedTop(child) - viewport.paddingTop)
             })
-        assertTrue("provider results retain focus within the same featured host",
-            onMainValue {
-                var current = shell!!.currentFocus
-                while (current != null && current !== featuredHostBeforeResult) {
-                    current = current.parent as? View
-                }
-                current === featuredHostBeforeResult
-            })
+        assertSame("provider results do not steal focus from the Home navigation control",
+            initialHeroFocus, onMainValue { shell!!.currentFocus })
         scrollHomeShelfIntoView(shell!!, SHELF_TITLE)
         await("the selected provider shelf is attached before its heading is inspected") {
             findText(shell!!, SHELF_TITLE) != null
@@ -2175,6 +2242,14 @@ class HomeFeedRouteRetentionInstrumentationTest {
         val startFocusCandidate = onMainValue { rtlFirstCard.focusSearch(View.FOCUS_RIGHT) }
         assertSame("DPAD_RIGHT at the RTL logical start exits to Home navigation",
             homeNavigationTarget, startFocusCandidate)
+        instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
+        await("actual DPAD_RIGHT at the RTL logical start focuses Home navigation") {
+            onMainValue { shell!!.currentFocus === homeNavigationTarget }
+        }
+        onMain {
+            assertTrue("the first RTL card remains focusable after returning to it",
+                rtlFirstCard.requestFocus())
+        }
         onMain {
             val viewAll = findHomeViewAllButton(shell!!, LONG_SHELF_TITLE)
                 ?: throw AssertionError("the target shelf View all action must be mounted")
@@ -2310,6 +2385,52 @@ class HomeFeedRouteRetentionInstrumentationTest {
             focusedSavedPoster!!.isAttachedToWindow && focusedSavedPoster.isFocused)
         assertEquals("the successful-save focus target keeps the originating poster tag",
             expandedPoster.tag, focusedSavedPoster.tag)
+        // An asynchronously loaded TV cue must display the exact saved favorite state.
+        val savedCue = onMainValue {
+            findView(focusedSavedPoster) {
+                it is Button && it.contentDescription?.toString()?.startsWith("Save or organize ") == true
+            } as Button
+        }
+        val refreshCue = focusedSavedPoster.javaClass.getDeclaredMethod("refreshSaveCueAfterDialog")
+            .apply { isAccessible = true }
+        val savedStore = homeLibraryStore as LocalLibraryStore
+        try {
+            assertTrue(savedStore.setFavorite(profileId, savedStableId, true))
+            // Force the bounded queue to reject the live binding, then release it.
+            // The existing card must recover without another bind or a synchronous DB read.
+            val cueExecutorField = OrbitShellActivity::class.java
+                .getDeclaredField("TV_SAVE_CUE_EXECUTOR").apply { isAccessible = true }
+            val cueExecutor = cueExecutorField.get(null) as com.auras.orbit.ui.BoundedTaskExecutor
+            val cueWorkerEntered = java.util.concurrent.CountDownLatch(1)
+            val cueWorkerRelease = java.util.concurrent.CountDownLatch(1)
+            assertTrue(cueExecutor.submit {
+                cueWorkerEntered.countDown()
+                cueWorkerRelease.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            })
+            try {
+                assertTrue(cueWorkerEntered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                var queued = 0
+                while (queued < 96 && cueExecutor.submit(Runnable {})) queued++
+                assertEquals(96, cueExecutor.queuedCount())
+                onMain { refreshCue.invoke(focusedSavedPoster) }
+                assertEquals(96, cueExecutor.queuedCount())
+                assertFalse(onMainValue {
+                    savedCue.contentDescription.toString().endsWith(", favorite")
+                })
+            } finally {
+                cueWorkerRelease.countDown()
+            }
+            await("TV favorite cue recovers from a saturated queue without rebind") {
+                onMainValue { savedCue.contentDescription.toString().endsWith(", favorite") }
+            }
+            assertTrue(savedStore.setFavorite(profileId, savedStableId, false))
+            onMain { refreshCue.invoke(focusedSavedPoster) }
+            await("TV favorite cue clears on rebind") {
+                onMainValue { !savedCue.contentDescription.toString().endsWith(", favorite") }
+            }
+        } finally {
+            savedStore.setFavorite(profileId, savedStableId, false)
+        }
         val expandedAdapterChanges = CopyOnWriteArrayList<String>()
         onMain {
             expandedAdapter.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
@@ -2633,14 +2754,16 @@ class HomeFeedRouteRetentionInstrumentationTest {
         assertEquals("metadata for another profile does not reload this Home feed", 3,
             fixtureApi.homeRequests.size)
 
+        // This fixture sends a notification without changing provider selection/configuration.
+        // The optimized Home must retain the current feed rather than restart it.
         invokeMetadataChanged(profileId)
-        await("a real provider metadata change must refresh Home") {
-            fixtureApi.homeRequests.size == 4 && findHomeText(shell!!, SHELF_TITLE) != null
+        await("the unchanged provider notification is processed") {
+            readField(shell!!, "providerMetadataUiRefreshScheduled") == false
         }
-        assertEquals("the metadata refresh starts one replacement request", 4,
+        assertEquals("unchanged provider metadata does not restart Home", 3,
             fixtureApi.homeRequests.size)
-        assertTrue("the metadata refresh replaces the old Home batch",
-            readField(shell!!, "homeProviderBatch") !== initialBatch)
+        assertTrue("the unchanged notification preserves the existing Home batch",
+            readField(shell!!, "homeProviderBatch") === initialBatch)
 
         scrollHomeShelfToTop(shell!!, LONG_SHELF_TITLE)
         val refreshedLongRail = findHomeRail(shell!!, LONG_SHELF_TITLE)

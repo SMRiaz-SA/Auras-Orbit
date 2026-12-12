@@ -6,6 +6,7 @@ import android.annotation.SuppressLint;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
@@ -83,6 +84,8 @@ import androidx.core.widget.NestedScrollView;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 
 import com.auras.orbit.OrbitApplication;
+import com.auras.orbit.performance.OrbitStartupDiagnostics;
+import com.auras.orbit.performance.TvPerformancePolicy;
 import com.auras.orbit.artwork.ArtworkRepository;
 import com.auras.orbit.artwork.VideoActionArtworkPriority;
 import com.auras.orbit.R;
@@ -127,6 +130,7 @@ import com.auras.orbit.stremio.StremioAddonRegistry;
 import com.auras.orbit.stremio.StremioAddonService;
 import com.auras.orbit.stremio.StremioMediaProvider;
 import com.auras.orbit.stremio.StremioModels;
+import com.auras.orbit.stremio.StremioProviderConfigurationFingerprint;
 import com.auras.orbit.update.OrbitAppUpdater;
 import com.auras.orbit.providers.AttributedHomeSection;
 import com.auras.orbit.providers.AttributedHomePage;
@@ -317,6 +321,131 @@ public final class OrbitShellActivity extends Activity implements
             return Math.max(1, value.getByteCount() / 1024);
         }
     };
+    // The token belongs to the binding, not the Activity or its view hierarchy.
+    private static final java.util.WeakHashMap<ImageView, java.util.concurrent.atomic.AtomicBoolean>
+            ARTWORK_BINDINGS = new java.util.WeakHashMap<>();
+    private static TvPerformancePolicy artworkPolicy;
+    private static int artworkBudgetPercent = 100;
+
+    private static synchronized void configureTvArtwork(TvPerformancePolicy policy) {
+        if (!policy.isTelevision()) return;
+        artworkPolicy = policy;
+        POSTER_EXECUTOR.setConcurrency(policy.artworkWorkers);
+        applyTvArtworkBudget(100);
+    }
+
+    private static synchronized void trimTvArtwork(int percent) {
+        // A weaker callback must never undo a more severe trim while backgrounded.
+        applyTvArtworkBudget(Math.min(artworkBudgetPercent, percent));
+    }
+
+    private static synchronized void applyTvArtworkBudget(int percent) {
+        if (artworkPolicy == null) return;
+        artworkBudgetPercent = percent;
+        int posters = artworkPolicy.trimmedKb(artworkPolicy.posterCacheKb, percent);
+        int jellyfin = artworkPolicy.trimmedKb(artworkPolicy.jellyfinCacheKb, percent);
+        if (POSTER_CACHE.maxSize() != posters) POSTER_CACHE.resize(posters);
+        if (JELLYFIN_POSTER_CACHE.maxSize() != jellyfin) JELLYFIN_POSTER_CACHE.resize(jellyfin);
+    }
+
+    private static java.util.concurrent.atomic.AtomicBoolean beginArtworkBinding(ImageView image) {
+        java.util.concurrent.atomic.AtomicBoolean token = new java.util.concurrent.atomic.AtomicBoolean(true);
+        synchronized (ARTWORK_BINDINGS) {
+            java.util.concurrent.atomic.AtomicBoolean previous = ARTWORK_BINDINGS.put(image, token);
+            if (previous != null) previous.set(false);
+        }
+        return token;
+    }
+
+    private static void invalidateArtworkBinding(ImageView image) {
+        synchronized (ARTWORK_BINDINGS) {
+            java.util.concurrent.atomic.AtomicBoolean previous = ARTWORK_BINDINGS.remove(image);
+            if (previous != null) previous.set(false);
+        }
+    }
+
+    private static final BoundedTaskExecutor TV_SAVE_CUE_EXECUTOR =
+            new BoundedTaskExecutor("orbit-tv-save-cue", 1, 96);
+    // Only the main thread owns these weak keys. Workers see only their token.
+    private final java.util.WeakHashMap<Button, TvSaveCueRequest>
+            tvSaveCueBindings = new java.util.WeakHashMap<>();
+
+    /** The main thread owns scheduling; the worker only reads the cancellation flag. */
+    private static final class TvSaveCueRequest {
+        final java.util.concurrent.atomic.AtomicBoolean active =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        volatile boolean started;
+        Runnable work;
+        Runnable retry;
+
+        void cancel() {
+            active.set(false);
+            if (!started && work != null) TV_SAVE_CUE_EXECUTOR.removeQueued(work);
+            if (retry != null) POSTER_MAIN_HANDLER.removeCallbacks(retry);
+        }
+    }
+
+    private void invalidateTvSaveCue(Button cue) {
+        TvSaveCueRequest prior = tvSaveCueBindings.remove(cue);
+        if (prior != null) prior.cancel();
+    }
+
+    private void requestTvSaveCue(Button cue, String profileId, String stableId,
+            String title, String focusTag) {
+        TvSaveCueRequest token = new TvSaveCueRequest();
+        tvSaveCueBindings.put(cue, token);
+        WeakReference<OrbitShellActivity> ownerRef = new WeakReference<>(this);
+        WeakReference<Button> cueRef = new WeakReference<>(cue);
+        LocalLibraryStore store = libraryStore;
+        token.work = () -> {
+            token.started = true;
+            if (!token.active.get()) return;
+            boolean favorite;
+            try {
+                SavedTitle saved = store.getSavedTitle(profileId, stableId);
+                favorite = saved != null && saved.favorite;
+            } catch (RuntimeException unavailable) {
+                return;
+            }
+            // Neutral is already rendered by binding; do not post redundant UI work.
+            if (!favorite || !token.active.get()) return;
+            POSTER_MAIN_HANDLER.post(() -> {
+                OrbitShellActivity owner = ownerRef.get();
+                Button target = cueRef.get();
+                if (!token.active.get() || owner == null || owner.isDestroyed() || owner.isFinishing()
+                        || target == null || owner.tvSaveCueBindings.get(target) != token
+                        || !focusTag.equals(target.getTag())
+                        || !owner.isCurrentProviderProfileScope(profileId)) return;
+                // The neutral plus is already rendered; only a positive result changes it.
+                owner.applyHomePosterFavoriteCue(target, title, true);
+            });
+        };
+        // Normal binding has already checked eligibility; reserve retries and
+        // their scope revalidation for the exceptional queue-rejection path.
+        if (TV_SAVE_CUE_EXECUTOR.submit(token.work)) return;
+        token.retry = new Runnable() {
+            @Override public void run() {
+                OrbitShellActivity owner = ownerRef.get();
+                Button target = cueRef.get();
+                if (!token.active.get() || owner == null || owner.isDestroyed()
+                        || owner.isFinishing() || target == null
+                        || owner.tvSaveCueBindings.get(target) != token
+                        || !focusTag.equals(target.getTag())
+                        || !owner.isCurrentProviderProfileScope(profileId)) {
+                    token.cancel();
+                    return;
+                }
+                // At most one delayed retry per live binding. No main-thread database fallback.
+                if (!TV_SAVE_CUE_EXECUTOR.submit(token.work)) {
+                    POSTER_MAIN_HANDLER.postDelayed(this, 100L);
+                } else {
+                    token.retry = null;
+                }
+            }
+        };
+        POSTER_MAIN_HANDLER.postDelayed(token.retry, 100L);
+    }
+
     private static final Object JELLYFIN_POSTER_LOCK = new Object();
     private static final Map<String, ArrayList<JellyfinPosterWaiter>> JELLYFIN_POSTER_WAITERS =
             new HashMap<>();
@@ -391,6 +520,15 @@ public final class OrbitShellActivity extends Activity implements
     private boolean downloadActionUiStarted;
     private boolean profileConfirmed;
     private boolean profileSwitchPending;
+    private OrbitStartupDiagnostics.AsyncToken profileConfirmToHomeTrace;
+    private boolean profileConfirmHomeRootDrawn;
+    private View profileConfirmHomeRootView;
+    private OrbitStartupDiagnostics.AsyncToken homeProviderBatchWaitTrace;
+    private OrbitStartupDiagnostics.AsyncToken homeFirstSuccessfulContentWaitTrace;
+    private boolean firstHomeProviderTerminalCaptured;
+    private boolean firstHomeSuccessfulContentCaptured;
+    private boolean firstHomePosterRequestTraceClaimed;
+    private boolean firstHomePosterArtworkVisibleCaptured;
     private boolean settingsDetailOpen;
     private boolean showingDownloadQueue;
     private static final int DOWNLOAD_PAGE_SIZE = 40;
@@ -473,6 +611,8 @@ public final class OrbitShellActivity extends Activity implements
     private int stremioProviderGeneration;
     private List<StremioAddonRegistry.InstalledAddon> stremioInstalledAddons = Collections.emptyList();
     private List<MediaProvider> stremioProviders = Collections.emptyList();
+    private String stremioProviderConfigurationFingerprint =
+            StremioProviderConfigurationFingerprint.EMPTY_FINGERPRINT;
     private final Map<String, Map<String, MediaProvider>> stremioProvidersByProfileId = new HashMap<>();
     private Map<String, StremioModels.Manifest> stremioManifestByInstallationId = Collections.emptyMap();
     private Map<String, String> stremioProviderErrors = Collections.emptyMap();
@@ -546,6 +686,17 @@ public final class OrbitShellActivity extends Activity implements
     private ViewTreeObserver shellRouteFocusObserver;
     private final ViewTreeObserver.OnGlobalFocusChangeListener shellRouteFocusListener =
             (oldFocus, newFocus) -> rememberShellRouteFocus(newFocus);
+    private final TvDirectionalFocusController tvDirectionalFocus = new TvDirectionalFocusController();
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (isTelevision && event.getAction() == KeyEvent.ACTION_DOWN
+                && tvDirectionalFocus.handle(event, getCurrentFocus())) {
+            if (hasPendingTvHomeFocus()) clearPendingTvHomeFocus(pendingTvHomeFocusTag);
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
     private final HomeRailFocusIndicatorDispatcher homeRailFocusIndicatorDispatcher =
             new HomeRailFocusIndicatorDispatcher();
     private ProviderBatch<AttributedHomePage> homeProviderBatch;
@@ -562,7 +713,6 @@ public final class OrbitShellActivity extends Activity implements
     private int homeTopRowAnchorOffset;
     private String pendingTvHomeFocusTag;
     private String pendingTvHomeFocusProfileId;
-    private String pendingTvHomeFocusSelectionKey;
     private String homeProviderFeedProfileId;
     private boolean homeProviderFeedTelevision;
     private final Map<String, LinearLayout> homeProviderFeedHosts = new LinkedHashMap<>();
@@ -611,6 +761,9 @@ public final class OrbitShellActivity extends Activity implements
     private final Set<String> providerCatalogCardPending = new HashSet<>();
     private String providerCatalogCardProfileId;
     private int providerCatalogCardRequestGeneration;
+    private ProviderCatalogCardRequestBatch providerCatalogCardBindBatch;
+    private final Runnable flushProviderCatalogCardBindBatch =
+            () -> flushProviderCatalogCardBindBatch();
     private ProviderBatch<List<AttributedSearchHit>> homeQuickSearchBatch;
     private List<ProviderOutcome<List<AttributedSearchHit>>> homeQuickSearchOutcomes = Collections.emptyList();
     private String homeQuickSearchBatchKey;
@@ -722,6 +875,7 @@ public final class OrbitShellActivity extends Activity implements
     private ActorMetadata providerActorMetadata;
     private String providerActorMetadataError;
     private int providerUiGeneration;
+    private boolean providerActivityStarted;
     private boolean providerUiWasStopped;
     private final DownloadQueueManager.Listener downloadQueueListener = items -> {
         downloadRecords = items == null ? Collections.emptyList() : items;
@@ -988,6 +1142,10 @@ public final class OrbitShellActivity extends Activity implements
         jellyfinUiExecutor = orbitApplication.getJellyfinUiExecutor();
         jellyfinArtworkExecutor = orbitApplication.getJellyfinArtworkExecutor();
         isTelevision = isTelevisionDevice();
+        if (isTelevision) {
+            configureTvArtwork(orbitApplication.getTvPerformancePolicy());
+            orbitApplication.setTvArtworkTrimmer(OrbitShellActivity::trimTvArtwork);
+        }
 
         Window window = getWindow();
         WindowCompat.enableEdgeToEdge(window);
@@ -1143,7 +1301,10 @@ public final class OrbitShellActivity extends Activity implements
 
     @Override protected void onStart() {
         super.onStart();
+        providerActivityStarted = true;
         if (archiveRecoveryScreenActive) return;
+        if (isTelevision) applyTvArtworkBudget(100);
+        scheduleProviderCatalogCardBindBatchFlush();
         if (isTelevision) {
             homeRailFocusIndicatorDispatcher.start(getWindow().getDecorView());
             startShellRouteFocusTracking();
@@ -1245,6 +1406,10 @@ public final class OrbitShellActivity extends Activity implements
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && profileConfirmToHomeTrace != null) {
+            OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                    .WINDOW_FOCUS_WHILE_PROFILE_TO_HOME_PENDING);
+        }
         if (homeFeaturedCarouselAutoAdvance != null) {
             homeFeaturedCarouselAutoAdvance.onFocusStateChanged();
         }
@@ -1269,6 +1434,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     @Override protected void onStop() {
+        providerActivityStarted = false;
         if (archiveRecoveryScreenActive) {
             super.onStop();
             return;
@@ -1299,11 +1465,17 @@ public final class OrbitShellActivity extends Activity implements
             cancelProviderBatchesPreservingTitleDetails();
         } else cancelProviderUiOperationsPreservingHomeFeed();
         providerUiHandler.removeCallbacksAndMessages(null);
+        if (providerCatalogCardBindBatch != null) {
+            providerCatalogCardBindBatch.markFlushCallbackCancelled();
+        }
         providerMetadataUiRefreshScheduled = false;
         super.onStop();
     }
 
     @Override protected void onDestroy() {
+        for (TvSaveCueRequest token : tvSaveCueBindings.values()) token.cancel();
+        tvSaveCueBindings.clear();
+        finishProfileConfirmToHomeTrace();
         cancelProviderActorCreditSearch();
         dismissProviderActorCreditDialog();
         if (archiveRecoveryScreenActive) {
@@ -1378,7 +1550,8 @@ public final class OrbitShellActivity extends Activity implements
         Profile active = profileStore == null ? null : profileStore.getActiveProfile();
         if (active == null || !active.id.equals(profileId)
                 || isFinishing() || isDestroyed() || shellState == null) return;
-        clearHomeProviderBatch();
+        OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                .HOME_PROVIDER_METADATA_UPDATED);
         if (!profileConfirmed) return;
         ShellRoute route = shellState.getRoute();
         boolean refreshHome = route == ShellRoute.HOME && !providerTitleDetailsOpen;
@@ -1719,6 +1892,7 @@ public final class OrbitShellActivity extends Activity implements
         if (Build.VERSION.SDK_INT < 30) {
             root.setFitsSystemWindows(true);
             setContentView(root);
+            scheduleProfileConfirmToHomeTrace(root);
             return;
         }
         final int initialLeft = root.getPaddingLeft();
@@ -1737,6 +1911,47 @@ public final class OrbitShellActivity extends Activity implements
         });
         setContentView(root);
         root.requestApplyInsets();
+        scheduleProfileConfirmToHomeTrace(root);
+    }
+
+    private void scheduleProfileConfirmToHomeTrace(View root) {
+        OrbitStartupDiagnostics.AsyncToken token = profileConfirmToHomeTrace;
+        if (token == null || root == null || !profileConfirmed || profileSwitchPending
+                || shellState == null || shellState.getRoute() != ShellRoute.HOME) return;
+        ViewTreeObserver observer = root.getViewTreeObserver();
+        if (!observer.isAlive()) return;
+        observer.addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                ViewTreeObserver currentObserver = root.getViewTreeObserver();
+                if (currentObserver.isAlive()) currentObserver.removeOnPreDrawListener(this);
+                if (profileConfirmToHomeTrace == token && root.isAttachedToWindow()
+                        && root.getWidth() > 0 && root.getHeight() > 0
+                        && profileConfirmed && !profileSwitchPending && shellState != null
+                        && shellState.getRoute() == ShellRoute.HOME) {
+                    profileConfirmHomeRootDrawn = true;
+                    profileConfirmHomeRootView = root;
+                    OrbitStartupDiagnostics.mark(
+                            OrbitStartupDiagnostics.InstantStage.HOME_ROOT_DRAWN);
+                    finishProfileConfirmToHomeIfUseful(root);
+                }
+                return true;
+            }
+        });
+    }
+
+    private void finishProfileConfirmToHomeIfUseful(View root) {
+        OrbitStartupDiagnostics.AsyncToken token = profileConfirmToHomeTrace;
+        if (token == null || !profileConfirmHomeRootDrawn || root == null
+                || root != profileConfirmHomeRootView || !root.isAttachedToWindow()
+                || !profileConfirmed || profileSwitchPending || shellState == null
+                || shellState.getRoute() != ShellRoute.HOME) return;
+        if (isTelevision) {
+            if (root.findFocus() == null) return;
+            OrbitStartupDiagnostics.mark(
+                    OrbitStartupDiagnostics.InstantStage.TV_HOME_FOCUS_READY);
+        }
+        OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage.HOME_USEFUL_READY);
+        finishProfileConfirmToHomeTrace();
     }
 
     private void render() {
@@ -1899,6 +2114,11 @@ public final class OrbitShellActivity extends Activity implements
     private void beginProfileSelection(String targetProfileId, Profile previousProfile,
             String focusTagOnSuccess) {
         if (targetProfileId == null || profileSwitchPending) return;
+        if (focusTagOnSuccess == null) {
+            finishProfileConfirmToHomeTrace();
+            profileConfirmToHomeTrace = OrbitStartupDiagnostics.beginAsync(
+                    OrbitStartupDiagnostics.AsyncStage.PROFILE_CONFIRM_TO_HOME);
+        }
         cancelProviderUiOperations();
         profileSwitchPending = true;
         profileSwitchStatus = "Switching profile…";
@@ -1914,6 +2134,7 @@ public final class OrbitShellActivity extends Activity implements
             }
 
             selectedProfileId = previousProfile == null ? targetProfileId : previousProfile.id;
+            finishProfileConfirmToHomeTrace();
             profileSwitchStatus = previousProfile == null
                     ? "Profile setup could not finish. Retry to continue."
                     : "Profile switch failed. The current profile was kept.";
@@ -2014,6 +2235,14 @@ public final class OrbitShellActivity extends Activity implements
         }
     }
 
+    private void finishProfileConfirmToHomeTrace() {
+        OrbitStartupDiagnostics.AsyncToken token = profileConfirmToHomeTrace;
+        profileConfirmToHomeTrace = null;
+        profileConfirmHomeRootDrawn = false;
+        profileConfirmHomeRootView = null;
+        if (token != null) token.finish();
+    }
+
     private void startShellRouteFocusTracking() {
         if (getWindow() == null) return;
         ViewTreeObserver observer = getWindow().getDecorView().getViewTreeObserver();
@@ -2032,6 +2261,9 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void rememberShellRouteFocus(View focused) {
+        if (isTelevision && shellState != null && shellState.getRoute() == ShellRoute.HOME) {
+            finishProfileConfirmToHomeIfUseful(profileConfirmHomeRootView);
+        }
         if (!isTelevision || shellState == null || focused == null
                 || !(focused.getTag() instanceof String)) return;
         try {
@@ -2154,13 +2386,17 @@ public final class OrbitShellActivity extends Activity implements
         root.addView(main, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         configureTelevisionRouteFocus(rail, root);
+        tvDirectionalFocus.mount(root, rail, main, scroll);
         setContentViewWithInsets(root);
         recordMountedShell(profile);
         if (scroll instanceof ScrollView) restoreTopLevelScrollIfRequested((ScrollView) scroll);
         else if (scroll instanceof RecyclerView) {
             restoreTvHomeAnchorIfRequested((RecyclerView) scroll);
         }
+        final long navigationGeneration = tvDirectionalFocus.generation();
         root.post(() -> {
+            if (navigationGeneration != tvDirectionalFocus.generation()
+                    || !root.isAttachedToWindow()) return;
             String requestedFocusTag = pendingFocusTag;
             View focusTarget;
             if (requestedFocusTag != null) {
@@ -2173,7 +2409,30 @@ public final class OrbitShellActivity extends Activity implements
                 focusTarget = findTaggedView(root, televisionRouteEntryFocusTag());
             }
             if (focusTarget == null) focusTarget = findFirstFocusable(rail);
+            boolean traceInitialTvHomeFocus = isTelevision && profileConfirmToHomeTrace != null
+                    && profileConfirmed && !profileSwitchPending && shellState != null
+                    && shellState.getRoute() == ShellRoute.HOME;
+            if (traceInitialTvHomeFocus) {
+                OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                        .TV_HOME_INITIAL_FOCUS_ATTEMPTED);
+                OrbitStartupDiagnostics.mark(root.hasWindowFocus()
+                        ? OrbitStartupDiagnostics.InstantStage.TV_HOME_INITIAL_FOCUS_WINDOW_FOCUSED
+                        : OrbitStartupDiagnostics.InstantStage.TV_HOME_INITIAL_FOCUS_WINDOW_UNFOCUSED);
+                if (focusTarget != null && focusTarget.isAttachedToWindow()) {
+                    OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                            .TV_HOME_INITIAL_FOCUS_TARGET_ATTACHED);
+                } else {
+                    OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                            .TV_HOME_INITIAL_FOCUS_TARGET_UNAVAILABLE);
+                }
+            }
             boolean focused = focusTarget != null && focusTarget.requestFocus();
+            if (traceInitialTvHomeFocus) {
+                OrbitStartupDiagnostics.mark(focused
+                        ? OrbitStartupDiagnostics.InstantStage.TV_HOME_INITIAL_FOCUS_SUCCEEDED
+                        : OrbitStartupDiagnostics.InstantStage.TV_HOME_INITIAL_FOCUS_FAILED);
+            }
+            if (focused) finishProfileConfirmToHomeIfUseful(root);
             if (focused && requestedFocusTag != null
                     && TextUtils.equals(pendingFocusTag, requestedFocusTag)) {
                 pendingFocusTag = null;
@@ -2210,7 +2469,7 @@ public final class OrbitShellActivity extends Activity implements
         viewport.setLayoutManager(new LinearLayoutManager(this, RecyclerView.VERTICAL, false));
         viewport.setItemAnimator(null);
         viewport.setHasFixedSize(false);
-        viewport.setItemViewCacheSize(3);
+        viewport.setItemViewCacheSize(orbitApplication.getTvPerformancePolicy().rowCacheViews);
         TvHomeRowsAdapter adapter = new TvHomeRowsAdapter();
         viewport.setAdapter(adapter);
         viewport.addOnScrollListener(new RecyclerView.OnScrollListener() {
@@ -2241,6 +2500,13 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private ArrayList<TvHomeRowSpec> buildTelevisionHomeRows(Profile profile) {
+        try (OrbitStartupDiagnostics.Section ignored = OrbitStartupDiagnostics.beginSection(
+                OrbitStartupDiagnostics.SectionStage.HOME_TV_ROWS_BUILD)) {
+            return buildTelevisionHomeRowsInternal(profile);
+        }
+    }
+
+    private ArrayList<TvHomeRowSpec> buildTelevisionHomeRowsInternal(Profile profile) {
         ArrayList<TvHomeRowSpec> rows = new ArrayList<>();
         if (profile == null) return rows;
         List<MediaProvider> selectedHomeSources = selectedHomeProviders(profile.id);
@@ -2526,6 +2792,13 @@ public final class OrbitShellActivity extends Activity implements
         }
 
         @Override public void onBindViewHolder(TvHomeRowHolder holder, int position) {
+            try (OrbitStartupDiagnostics.Section ignored = OrbitStartupDiagnostics.beginSection(
+                    OrbitStartupDiagnostics.SectionStage.HOME_TV_ROW_BIND)) {
+                bindHomeRow(holder, position);
+            }
+        }
+
+        private void bindHomeRow(TvHomeRowHolder holder, int position) {
             TvHomeRowSpec row = rows.get(position);
             ViewGroup.LayoutParams currentParams = holder.itemView.getLayoutParams();
             int desiredTopMargin = dp(row.topMarginDp);
@@ -2551,10 +2824,29 @@ public final class OrbitShellActivity extends Activity implements
             }
             cleanupTvHomeRow(holder);
             holder.contentHost.removeAllViews();
-            View content = row.factory == null ? null : row.factory.create();
+            View content = null;
+            if (row.factory != null) {
+                try (OrbitStartupDiagnostics.Section ignored = OrbitStartupDiagnostics.beginSection(
+                        OrbitStartupDiagnostics.SectionStage.HOME_TV_ROW_CONTENT_CREATE)) {
+                    try (OrbitStartupDiagnostics.Section rowKind =
+                            OrbitStartupDiagnostics.beginSection(tvHomeContentCreateStage(row))) {
+                        content = row.factory.create();
+                    }
+                }
+            }
             if (content != null) holder.contentHost.addView(content, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             holder.boundRow = row;
+        }
+
+        private OrbitStartupDiagnostics.SectionStage tvHomeContentCreateStage(TvHomeRowSpec row) {
+            if (row != null && "home:featured".equals(row.key)) {
+                return OrbitStartupDiagnostics.SectionStage.HOME_TV_FEATURED_ROW_CONTENT_CREATE;
+            }
+            if (row != null && "home:continue".equals(row.key)) {
+                return OrbitStartupDiagnostics.SectionStage.HOME_TV_CONTINUE_ROW_CONTENT_CREATE;
+            }
+            return OrbitStartupDiagnostics.SectionStage.HOME_TV_OTHER_ROW_CONTENT_CREATE;
         }
 
         @Override public void onViewRecycled(TvHomeRowHolder holder) {
@@ -2614,7 +2906,12 @@ public final class OrbitShellActivity extends Activity implements
             View focused = getCurrentFocus();
             String focusTag = focused != null && focused.getTag() instanceof String
                     ? (String) focused.getTag() : null;
-            DiffUtil.DiffResult changes = DiffUtil.calculateDiff(new DiffUtil.Callback() {
+            boolean sameRows = previous.size() == next.size();
+            for (int i = 0; sameRows && i < previous.size(); i++) {
+                TvHomeRowSpec before = previous.get(i), after = next.get(i);
+                sameRows = before.key.equals(after.key) && sameRowContent(before, after);
+            }
+            DiffUtil.DiffResult changes = sameRows ? null : DiffUtil.calculateDiff(new DiffUtil.Callback() {
                 @Override public int getOldListSize() { return previous.size(); }
                 @Override public int getNewListSize() { return next.size(); }
                 @Override public boolean areItemsTheSame(int oldPosition, int newPosition) {
@@ -2623,27 +2920,31 @@ public final class OrbitShellActivity extends Activity implements
                 @Override public boolean areContentsTheSame(int oldPosition, int newPosition) {
                     TvHomeRowSpec oldRow = previous.get(oldPosition);
                     TvHomeRowSpec newRow = next.get(newPosition);
-                    return oldRow.contentToken.equals(newRow.contentToken)
-                            && oldRow.title.equals(newRow.title);
+                    return sameRowContent(oldRow, newRow);
                 }
             }, true);
             rows.clear();
             rows.addAll(next);
-            changes.dispatchUpdatesTo(this);
+            if (changes != null) changes.dispatchUpdatesTo(this);
             // An explicit route restore owns the viewport until its saved row is available.
             // Reapplying the transient loading/Featured anchor here can race the saved anchor
             // scroll queued below when provider rows arrive.
-            if (pendingTopLevelScrollRestore != ShellRoute.HOME) {
+            if (!sameRows && pendingTopLevelScrollRestore != ShellRoute.HOME && !hasPendingTvHomeFocus()) {
                 restoreTvHomeAnchor(homeFeedRowsViewport, this, anchor);
             }
             if (hasPendingTvHomeFocus()) {
                 retryPendingTvHomeFocus(homeFeedRowsViewport, this);
-            } else if (!TextUtils.isEmpty(focusTag)) {
+            } else if (!sameRows && !TextUtils.isEmpty(focusTag)) {
                 restoreTvHomeFocusAfterUpdate(focusTag);
             }
             if (homeFeedRowsViewport != null) {
                 restoreTvHomeAnchorIfRequested(homeFeedRowsViewport);
             }
+        }
+
+        private boolean sameRowContent(TvHomeRowSpec a, TvHomeRowSpec b) {
+            return a.contentToken.equals(b.contentToken) && a.title.equals(b.title)
+                    && a.topMarginDp == b.topMarginDp && a.bottomMarginDp == b.bottomMarginDp;
         }
 
         int positionForAnchor(String key) {
@@ -2712,18 +3013,19 @@ public final class OrbitShellActivity extends Activity implements
 
     private void restoreTvHomeAnchor(RecyclerView viewport, TvHomeRowsAdapter adapter,
             TvHomeAnchor anchor) {
-        if (viewport == null || adapter == null || anchor == null) return;
-        viewport.post(() -> {
-            if (!viewport.isAttachedToWindow() || viewport.getAdapter() != adapter) return;
-            int position = adapter.positionForAnchor(anchor.key);
-            if (position == RecyclerView.NO_POSITION) {
-                position = Math.min(anchor.position, Math.max(0, adapter.getItemCount() - 1));
-            }
-            if (position >= 0) {
-                ((LinearLayoutManager) viewport.getLayoutManager())
-                        .scrollToPositionWithOffset(position, anchor.offset);
-            }
-        });
+        if (viewport == null || adapter == null || anchor == null
+                || !viewport.isAttachedToWindow() || viewport.getAdapter() != adapter
+                || !(viewport.getLayoutManager() instanceof LinearLayoutManager)
+                || adapter.getItemCount() == 0) return;
+        int position = adapter.positionForAnchor(anchor.key);
+        if (position == RecyclerView.NO_POSITION) {
+            position = Math.min(anchor.position, adapter.getItemCount() - 1);
+        }
+        // LinearLayoutManager records a pending scroll for the next layout. Set it
+        // now, in the same main-thread update as the diff, rather than posting a
+        // stale anchor that can supersede a later user/navigation scroll.
+        ((LinearLayoutManager) viewport.getLayoutManager())
+                .scrollToPositionWithOffset(position, anchor.offset);
     }
 
     private void restoreTvHomeAnchorIfRequested(RecyclerView viewport) {
@@ -2825,7 +3127,6 @@ public final class OrbitShellActivity extends Activity implements
         pendingFocusTag = focusTag;
         pendingTvHomeFocusTag = focusTag;
         pendingTvHomeFocusProfileId = active.id;
-        pendingTvHomeFocusSelectionKey = homeProviderBatchKey;
     }
 
     private boolean hasPendingTvHomeFocus() {
@@ -2842,8 +3143,7 @@ public final class OrbitShellActivity extends Activity implements
         Profile active = profileStore == null ? null : profileStore.getActiveProfile();
         if (shellState != null && shellState.getRoute() == ShellRoute.HOME
                 && active != null && TextUtils.equals(active.id, pendingTvHomeFocusProfileId)
-                && TextUtils.equals(active.id, selectedProfileId)
-                && TextUtils.equals(homeProviderBatchKey, pendingTvHomeFocusSelectionKey)) return true;
+                && TextUtils.equals(active.id, selectedProfileId)) return true;
         clearPendingTvHomeFocus(focusTag);
         return false;
     }
@@ -2854,7 +3154,6 @@ public final class OrbitShellActivity extends Activity implements
         if (TextUtils.equals(pendingFocusTag, pendingTvHomeFocusTag)) pendingFocusTag = null;
         pendingTvHomeFocusTag = null;
         pendingTvHomeFocusProfileId = null;
-        pendingTvHomeFocusSelectionKey = null;
     }
 
     private void retryPendingTvHomeFocus(RecyclerView viewport, TvHomeRowsAdapter adapter) {
@@ -2897,11 +3196,19 @@ public final class OrbitShellActivity extends Activity implements
         View target = findTaggedView(getWindow().getDecorView(), focusTag);
         if (target != null && target.isFocusable() && target.isEnabled() && target.requestFocus()) {
             clearPendingTvHomeFocus(focusTag);
+            finishProfileConfirmToHomeIfUseful(profileConfirmHomeRootView);
             return;
         }
         if (target == null) {
             int rowPosition = adapter.positionForFocusTag(focusTag);
             TvHomeRowSpec row = adapter.rowAt(rowPosition);
+            if (row != null && "home:continue".equals(row.key)) {
+                RecyclerView continueRail = scrollHomeContinueRailToFocusTag(viewport, focusTag);
+                if (continueRail != null) {
+                    schedulePendingTvHomeFocusLookup(viewport, adapter, focusTag);
+                    return;
+                }
+            }
             int itemPosition = row == null ? RecyclerView.NO_POSITION
                     : homeRailItemPositionForFocusTag(row.railState, focusTag);
             RecyclerView rail = row == null || row.railState == null ? null
@@ -2917,6 +3224,74 @@ public final class OrbitShellActivity extends Activity implements
         if (!isHomeFocusProviderLoading(pendingTvHomeFocusProfileId, focusTag)) {
             clearPendingTvHomeFocus(focusTag);
         }
+    }
+
+    private RecyclerView scrollHomeContinueRailToFocusTag(View root, String focusTag) {
+        if (root == null || TextUtils.isEmpty(focusTag)
+                || !focusTag.startsWith("home_continue_")) return null;
+        View taggedRail = findViewWithTag(root, "home_continue_rail");
+        if (!(taggedRail instanceof RecyclerView)) return null;
+        RecyclerView rail = (RecyclerView) taggedRail;
+        RecyclerView.Adapter<?> rawAdapter = rail.getAdapter();
+        if (!(rawAdapter instanceof HomeContinueWatchingAdapter)
+                || !rail.isAttachedToWindow()) return null;
+        int position = ((HomeContinueWatchingAdapter) rawAdapter)
+                .positionForFocusTag(focusTag);
+        if (position == RecyclerView.NO_POSITION || position >= rawAdapter.getItemCount()) {
+            return null;
+        }
+        rail.scrollToPosition(position);
+        return rail;
+    }
+
+    private static final int HOME_CONTINUE_FOCUS_FRAMES = 16;
+
+    private void scheduleHomeContinueFocusRestore(RecyclerView rail, String focusTag) {
+        if (rail == null || TextUtils.isEmpty(focusTag)) return;
+        final RecyclerView.Adapter<?> adapter = rail.getAdapter();
+        scheduleHomeContinueFocusRestore(rail, adapter, focusTag, HOME_CONTINUE_FOCUS_FRAMES);
+    }
+
+    private void scheduleHomeContinueFocusRestore(RecyclerView rail,
+            RecyclerView.Adapter<?> adapter, String focusTag, int remainingFrames) {
+        if (remainingFrames <= 0 || !rail.isAttachedToWindow() || rail.getAdapter() != adapter
+                || isFinishing() || isDestroyed()) return;
+        final long navigationGeneration = tvDirectionalFocus.generation();
+        rail.postOnAnimation(() -> {
+            if (navigationGeneration != tvDirectionalFocus.generation()
+                    || !rail.isAttachedToWindow() || rail.getAdapter() != adapter
+                    || isFinishing() || isDestroyed()) return;
+            View target = findTaggedView(rail, focusTag);
+            if (target != null && target.isShown() && target.requestFocus()) return;
+            scheduleHomeContinueFocusRestore(rail, adapter, focusTag, remainingFrames - 1);
+        });
+    }
+
+    private void scheduleHomeContinueFocusRestoreAfterRowLayout(RecyclerView viewport,
+            String focusTag) {
+        scheduleHomeContinueFocusRestoreAfterRowLayout(viewport,
+                viewport == null ? null : viewport.getAdapter(), focusTag,
+                HOME_CONTINUE_FOCUS_FRAMES);
+    }
+
+    private void scheduleHomeContinueFocusRestoreAfterRowLayout(RecyclerView viewport,
+            RecyclerView.Adapter<?> adapter, String focusTag, int remainingFrames) {
+        if (viewport == null || remainingFrames <= 0 || TextUtils.isEmpty(focusTag)
+                || !viewport.isAttachedToWindow() || viewport.getAdapter() != adapter
+                || isFinishing() || isDestroyed()) return;
+        final long navigationGeneration = tvDirectionalFocus.generation();
+        viewport.postOnAnimation(() -> {
+            if (navigationGeneration != tvDirectionalFocus.generation()
+                    || !viewport.isAttachedToWindow() || viewport.getAdapter() != adapter
+                    || isFinishing() || isDestroyed()) return;
+            RecyclerView rail = scrollHomeContinueRailToFocusTag(viewport, focusTag);
+            if (rail != null) {
+                scheduleHomeContinueFocusRestore(rail, focusTag);
+            } else {
+                scheduleHomeContinueFocusRestoreAfterRowLayout(viewport, adapter, focusTag,
+                        remainingFrames - 1);
+            }
+        });
     }
 
     private boolean requestTvHomeFocus(RecyclerView viewport, String focusTag) {
@@ -2936,8 +3311,11 @@ public final class OrbitShellActivity extends Activity implements
         if (viewport == null || adapter == null || !viewport.isAttachedToWindow()) return;
         int rowPosition = adapter.positionForFocusTag(focusTag);
         if (rowPosition == RecyclerView.NO_POSITION) return;
+        TvHomeRowSpec row = adapter.rowAt(rowPosition);
+        final long navigationGeneration = tvDirectionalFocus.generation();
         viewport.post(() -> {
-            if (viewport.getAdapter() != adapter) return;
+            if (navigationGeneration != tvDirectionalFocus.generation()
+                    || viewport.getAdapter() != adapter) return;
             View focused = getCurrentFocus();
             if (focused != null && TextUtils.equals(String.valueOf(focused.getTag()), focusTag)) return;
             View target = findTaggedView(getWindow().getDecorView(), focusTag);
@@ -2946,10 +3324,15 @@ public final class OrbitShellActivity extends Activity implements
             } else if (!isViewWithinFocusViewport(viewport, focusTag)) {
                 ((LinearLayoutManager) viewport.getLayoutManager())
                         .scrollToPositionWithOffset(rowPosition, 0);
-                viewport.post(() -> {
-                    View attachedTarget = findTaggedView(getWindow().getDecorView(), focusTag);
-                    if (attachedTarget != null) attachedTarget.requestFocus();
-                });
+                if (row != null && "home:continue".equals(row.key)) {
+                    scheduleHomeContinueFocusRestoreAfterRowLayout(viewport, focusTag);
+                } else {
+                    viewport.post(() -> {
+                        if (navigationGeneration != tvDirectionalFocus.generation()) return;
+                        View attachedTarget = findTaggedView(getWindow().getDecorView(), focusTag);
+                        if (attachedTarget != null) attachedTarget.requestFocus();
+                    });
+                }
             }
         });
     }
@@ -3075,6 +3458,7 @@ public final class OrbitShellActivity extends Activity implements
                     }));
         }
         if (continuation != null && (continuation.loading || continuation.failed
+                || continuation.terminalError
                 || !TextUtils.isEmpty(continuation.nextCursor))) {
             String continuationKey = "home:provider:" + providerId + ":continuation";
             String continuationToken = continuation.loading + ":" + continuation.failed + ":"
@@ -3720,7 +4104,7 @@ public final class OrbitShellActivity extends Activity implements
         if (providerTitleDetailsOpen) return providerActorFilmographyIndex >= 0
                 ? "provider_actor_back" : "provider_details_back";
         switch (shellState.getRoute()) {
-            case HOME: return "home_provider_selector";
+            case HOME: return "home_header_sources";
             case SEARCH: return "search_filter_All";
             case LIBRARY:
                 if (selectedSavedTitleId != null) return "saved_title_back";
@@ -3998,31 +4382,59 @@ public final class OrbitShellActivity extends Activity implements
             heroCopy.setPadding(dp(25), 0, dp(television ? 25 : 17), dp(television ? 24 : 17));
             heroCopy.addView(text("YOUR ORBIT", television ? 11 : 9, accentColor, true));
             addSpace(heroCopy, 5);
-            heroCopy.addView(text("Select sources to begin", television ? 26 : 22, textColor, true));
+            boolean homeFeedPending = hasHomeFeeds
+                    && isHomeFeedPending(selectionKey);
+            String heroTitle = !hasHomeFeeds ? "Select sources to begin"
+                    : homeFeedPending ? "Loading your Home" : "No featured titles yet";
+            heroCopy.addView(text(heroTitle, television ? 26 : 22, textColor, true));
             addSpace(heroCopy, 5);
+            String heroMessage = !hasHomeFeeds
+                    ? "Choose one or more sources from the menu beside search. Home will bring their catalogs together here."
+                    : homeFeedPending
+                            ? "Your selected sources are loading their catalogs. Your saved titles remain available below."
+                            : "Your selected sources did not return featured titles. Search, Library, and Downloads remain available.";
             TextView heroDescription = text(
-                    "Choose one or more sources from the menu beside search. Home will bring their catalogs together here.",
-                    television ? 8 : 11, textColor, false);
+                    heroMessage, television ? 8 : 11, textColor, false);
             heroDescription.setMaxLines(2);
             heroDescription.setEllipsize(TextUtils.TruncateAt.END);
             if (television && !compactTelevision) {
                 heroCopy.addView(heroDescription);
                 addSpace(heroCopy, television ? 12 : 8);
             }
-            Button chooseSources = actionButton("Choose sources", true, this::showHomeSourceSelector);
-            chooseSources.setTextSize(TypedValue.COMPLEX_UNIT_SP, television ? 14 : 12);
-            chooseSources.setTag("home_provider_selector");
-            chooseSources.setPadding(dp(11), dp(5), dp(11), dp(5));
-            heroCopy.addView(chooseSources, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(television ? 42 : 36)));
+            if (!hasHomeFeeds) {
+                Button chooseSources = actionButton("Choose sources", true,
+                        this::showHomeSourceSelector);
+                chooseSources.setTextSize(TypedValue.COMPLEX_UNIT_SP, television ? 14 : 12);
+                chooseSources.setTag("home_provider_selector");
+                chooseSources.setPadding(dp(11), dp(5), dp(11), dp(5));
+                heroCopy.addView(chooseSources, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(television ? 42 : 36)));
+            }
             hero.addView(heroCopy, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
         if (restoreFocus) {
             View target = TextUtils.isEmpty(focusTag) ? null : findTaggedView(hero, focusTag);
             if (target == null) target = findFirstFocusable(hero);
-            if (target != null) target.post(target::requestFocus);
+            if (target != null) {
+            final View restoreTarget = target;
+            final long navigationGeneration = tvDirectionalFocus.generation();
+            target.post(() -> {
+                if (navigationGeneration == tvDirectionalFocus.generation()
+                        && restoreTarget.isAttachedToWindow()) restoreTarget.requestFocus();
+            });
         }
+        }
+    }
+
+    private boolean isHomeFeedPending(String selectionKey) {
+        if (!TextUtils.equals(selectionKey, homeProviderBatchKey)) return true;
+        List<ProviderOutcome<AttributedHomePage>> outcomes = homeProviderOutcomes;
+        if (outcomes == null || outcomes.isEmpty()) return true;
+        for (ProviderOutcome<AttributedHomePage> outcome : outcomes) {
+            if (outcome == null || outcome.status == ProviderOutcome.Status.LOADING) return true;
+        }
+        return false;
     }
 
     private ArrayList<ProviderRailItem> homeFeaturedItems(String profileId, String selectionKey) {
@@ -5262,6 +5674,8 @@ public final class OrbitShellActivity extends Activity implements
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Done", (dialog, which) -> {
                     if (saveHomeProviderSelection(profileId, providers, checked)) {
+                        OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                                .HOME_PROVIDER_BATCH_CLEAR_EXPLICIT_HOME_INVALIDATION);
                         invalidateHomeProviderData();
                     }
                     render();
@@ -5269,6 +5683,8 @@ public final class OrbitShellActivity extends Activity implements
         if (providers.size() > 1) {
             builder.setNeutralButton("Edit order", (dialog, which) -> {
                 if (saveHomeProviderSelection(profileId, providers, checked)) {
+                    OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                            .HOME_PROVIDER_BATCH_CLEAR_EXPLICIT_HOME_INVALIDATION);
                     invalidateHomeProviderData();
                 }
                 showHomeProviderOrderPicker(profileId, providers, new ArrayList<>(providers));
@@ -5317,6 +5733,8 @@ public final class OrbitShellActivity extends Activity implements
                 .setOnCancelListener(dialog -> render())
                 .setPositiveButton("Save order", (dialog, which) -> {
                     if (saveHomeProviderOrder(profileId, providers, order)) {
+                        OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                                .HOME_PROVIDER_BATCH_CLEAR_EXPLICIT_HOME_INVALIDATION);
                         invalidateHomeProviderData();
                     }
                     render();
@@ -5649,6 +6067,12 @@ public final class OrbitShellActivity extends Activity implements
 
     private void clearHomeProviderBatch() {
         homeProviderBatchGeneration++;
+        if (homeProviderBatchWaitTrace != null
+                || homeFirstSuccessfulContentWaitTrace != null) {
+            OrbitStartupDiagnostics.mark(
+                    OrbitStartupDiagnostics.InstantStage.HOME_PROVIDER_BATCH_CANCELLED);
+        }
+        closeHomeProviderTraceTokens();
         cancelHomeFeaturedMetadataPrefetches();
         cancelHomeFeaturedAutoAdvance();
         homeFeaturedHeroViewState = null;
@@ -5810,6 +6234,7 @@ public final class OrbitShellActivity extends Activity implements
                     "This source has not returned any Home titles.");
         }
         if (continuation != null && (continuation.loading || continuation.failed
+                || continuation.terminalError
                 || !TextUtils.isEmpty(continuation.nextCursor))) {
             addHomeCatalogContinuationStatus(parent, television, continuation);
         }
@@ -5905,7 +6330,21 @@ public final class OrbitShellActivity extends Activity implements
     private void ensureHomeProviderBatch(String profileId, List<MediaProvider> providers) {
         String key = providerOperationKey(profileId, providers, "home");
         if (key.equals(homeProviderBatchKey)) return;
+        OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                .HOME_PROVIDER_BATCH_CLEAR_AGGREGATE_REKEY);
         clearHomeProviderBatch();
+        if (profileConfirmed && shellState != null
+                && shellState.getRoute() == ShellRoute.HOME) {
+            if (!firstHomeProviderTerminalCaptured && homeProviderBatchWaitTrace == null) {
+                homeProviderBatchWaitTrace = OrbitStartupDiagnostics.beginAsync(
+                        OrbitStartupDiagnostics.AsyncStage.HOME_PROVIDER_BATCH_WAIT);
+            }
+            if (!firstHomeSuccessfulContentCaptured
+                    && homeFirstSuccessfulContentWaitTrace == null) {
+                homeFirstSuccessfulContentWaitTrace = OrbitStartupDiagnostics.beginAsync(
+                        OrbitStartupDiagnostics.AsyncStage.HOME_FIRST_SUCCESSFUL_CONTENT_WAIT);
+            }
+        }
         homeProviderBatchKey = key;
         final int generation = homeProviderBatchGeneration;
         homeProviderBatch = providerOperationCoordinator.loadHomePages(providers,
@@ -5914,9 +6353,86 @@ public final class OrbitShellActivity extends Activity implements
                     if (!isCurrentHomeProviderBatch(generation, profileId, key)) return;
                     homeProviderOutcomes = outcomes == null
                             ? Collections.emptyList() : outcomes;
+                    recordHomeProviderTraceProgress(homeProviderOutcomes);
                     refreshHomeProviderContent(generation, profileId, key);
                 }));
         homeProviderOutcomes = homeProviderBatch.snapshot();
+    }
+
+    private void recordHomeProviderTraceProgress(
+            List<ProviderOutcome<AttributedHomePage>> outcomes) {
+        if (outcomes == null) return;
+        if (outcomes.isEmpty()) {
+            if (homeProviderBatch != null && homeProviderBatch.isComplete()) {
+                firstHomeProviderTerminalCaptured = true;
+                if (!firstHomeSuccessfulContentCaptured) {
+                    OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                            .HOME_PROVIDER_BATCH_TERMINAL_WITHOUT_CONTENT);
+                }
+                closeHomeProviderTraceTokens();
+            }
+            return;
+        }
+        for (ProviderOutcome<AttributedHomePage> outcome : outcomes) {
+            if (outcome == null || !outcome.isTerminal()) continue;
+            if (!firstHomeProviderTerminalCaptured) {
+                firstHomeProviderTerminalCaptured = true;
+                OrbitStartupDiagnostics.mark(
+                        OrbitStartupDiagnostics.InstantStage.HOME_PROVIDER_TERMINAL_RESULT);
+                closeHomeProviderBatchWaitTrace();
+            }
+            if (!firstHomeSuccessfulContentCaptured
+                    && outcome.status == ProviderOutcome.Status.SUCCESS
+                    && hasHomeContent(outcome.value)) {
+                firstHomeSuccessfulContentCaptured = true;
+                OrbitStartupDiagnostics.mark(
+                        OrbitStartupDiagnostics.InstantStage.HOME_FIRST_SUCCESSFUL_CONTENT);
+                closeHomeFirstSuccessfulContentWaitTrace();
+            }
+        }
+        if (!firstHomeSuccessfulContentCaptured
+                && homeFirstSuccessfulContentWaitTrace != null && !outcomes.isEmpty()) {
+            boolean batchTerminal = true;
+            for (ProviderOutcome<AttributedHomePage> outcome : outcomes) {
+                if (outcome == null || !outcome.isTerminal()) {
+                    batchTerminal = false;
+                    break;
+                }
+            }
+            if (batchTerminal) {
+                OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                        .HOME_PROVIDER_BATCH_TERMINAL_WITHOUT_CONTENT);
+                closeHomeFirstSuccessfulContentWaitTrace();
+            }
+        }
+    }
+
+    private static boolean hasHomeContent(AttributedHomePage page) {
+        if (page == null || page.sections == null) return false;
+        for (AttributedHomeSection attributed : page.sections) {
+            if (attributed != null && attributed.section != null
+                    && attributed.section.items != null && !attributed.section.items.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void closeHomeProviderBatchWaitTrace() {
+        OrbitStartupDiagnostics.AsyncToken token = homeProviderBatchWaitTrace;
+        homeProviderBatchWaitTrace = null;
+        if (token != null) token.finish();
+    }
+
+    private void closeHomeFirstSuccessfulContentWaitTrace() {
+        OrbitStartupDiagnostics.AsyncToken token = homeFirstSuccessfulContentWaitTrace;
+        homeFirstSuccessfulContentWaitTrace = null;
+        if (token != null) token.finish();
+    }
+
+    private void closeHomeProviderTraceTokens() {
+        closeHomeProviderBatchWaitTrace();
+        closeHomeFirstSuccessfulContentWaitTrace();
     }
 
     private HomeCatalogContinuationState homeCatalogContinuationState(String profileId,
@@ -5937,6 +6453,7 @@ public final class OrbitShellActivity extends Activity implements
             state.retryAvailable = page.retryAvailable;
             state.failed = page.retryAvailable;
             state.error = page.continuationError;
+            state.terminalError = isTerminalHomeCatalogError(page);
             for (AttributedHomeSection section : page.sections) {
                 if (section != null && section.section != null) {
                     state.sectionIds.add(section.section.id);
@@ -5945,6 +6462,12 @@ public final class OrbitShellActivity extends Activity implements
             if (TextUtils.isEmpty(state.nextCursor)) state.exhausted = true;
         }
         return state;
+    }
+
+    private static boolean isTerminalHomeCatalogError(AttributedHomePage page) {
+        return page != null && !TextUtils.isEmpty(page.continuationError)
+                && TextUtils.isEmpty(page.nextProviderCursor)
+                && !page.hasMoreProviderSections && !page.retryAvailable;
     }
 
     private static String homeCatalogContinuationKey(String profileId, String providerId) {
@@ -5979,6 +6502,15 @@ public final class OrbitShellActivity extends Activity implements
             row.addView(retry, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(television ? 30 : 34)));
             parent.addView(row, fullWidth());
+        } else if (state.terminalError) {
+            TextView message = text(TextUtils.isEmpty(state.error)
+                            ? "The Home catalog reached its section limit. Later catalogs were not loaded."
+                            : state.error,
+                    television ? 7 : 10, secondaryTextColor, false);
+            message.setMaxLines(2);
+            message.setEllipsize(TextUtils.TruncateAt.END);
+            message.setPadding(dp(3), dp(8), dp(3), dp(10));
+            parent.addView(message, fullWidth());
         } else if (state.hasMoreProviderSections && !TextUtils.isEmpty(state.error)) {
             TextView hint = text("Some catalogs could not load. More catalogs from "
                             + safeProviderDisplayName(state.provider.descriptor().name)
@@ -5995,6 +6527,22 @@ public final class OrbitShellActivity extends Activity implements
             hint.setPadding(dp(3), dp(8), dp(3), dp(10));
             hint.setMinHeight(dp(television ? 48 : 56));
             parent.addView(hint, fullWidth());
+        }
+        // The remote cannot initiate a captured finger drag. Give TV users
+        // an explicit continuation action without changing touch-scroll gates.
+        if (television && !state.loading && !state.failed && !state.retryAvailable
+                && !state.terminalError && !state.exhausted
+                && !TextUtils.isEmpty(state.nextCursor)) {
+            String providerName = safeProviderDisplayName(state.provider.descriptor().name);
+            Button more = actionButton("Load more catalogs", false,
+                    () -> requestHomeCatalogContinuation(state, homeScrollGestureId));
+            more.setTag("home_provider_continuation_" + state.provider.descriptor().id);
+            more.setContentDescription("Load more catalogs from " + providerName);
+            more.setFocusable(true);
+            more.setFocusableInTouchMode(true);
+            more.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            parent.addView(more, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
         }
     }
 
@@ -6170,6 +6718,7 @@ public final class OrbitShellActivity extends Activity implements
         state.loading = true;
         state.failed = false;
         state.retryAvailable = false;
+        state.terminalError = false;
         state.error = "";
         providerUiHandler.post(() -> {
             if (state.requestGeneration != requestGeneration || !state.loading
@@ -6226,6 +6775,22 @@ public final class OrbitShellActivity extends Activity implements
                         String returnedCursor = nextPage.nextProviderCursor;
                         state.hasMoreProviderSections = nextPage.hasMoreProviderSections;
                         state.retryAvailable = nextPage.retryAvailable;
+                        if (isTerminalHomeCatalogError(nextPage)) {
+                            state.nextCursor = "";
+                            state.hasMoreProviderSections = false;
+                            state.retryAvailable = false;
+                            state.failed = false;
+                            state.exhausted = true;
+                            state.terminalError = true;
+                            state.error = nextPage.continuationError;
+                            if (profileConfirmed && shellState != null
+                                    && shellState.getRoute() == ShellRoute.HOME
+                                    && !providerTitleDetailsOpen) {
+                                resetHomeScrollGestureTracking();
+                                renderProviderResultsPreservingViewport();
+                            }
+                            return;
+                        }
                         if (!TextUtils.isEmpty(nextPage.continuationError)
                                 || nextPage.retryAvailable) {
                             state.error = TextUtils.isEmpty(nextPage.continuationError)
@@ -6276,6 +6841,7 @@ public final class OrbitShellActivity extends Activity implements
                         }
                         state.failed = false;
                         state.retryAvailable = false;
+                        state.terminalError = false;
                         state.error = "";
                         state.hasMoreProviderSections = nextPage.hasMoreProviderSections;
                         if (profileConfirmed && shellState != null
@@ -6289,6 +6855,7 @@ public final class OrbitShellActivity extends Activity implements
             state.loading = false;
             state.failed = true;
             state.retryAvailable = true;
+            state.terminalError = false;
             state.error = error.getMessage() == null
                     ? "Could not load more catalogs." : error.getMessage();
             renderHomeContinuationStatusIfVisible();
@@ -6540,6 +7107,20 @@ public final class OrbitShellActivity extends Activity implements
         @Override public void onAttachedToWindow(RecyclerView view) {
             super.onAttachedToWindow(view);
             attachedRail = view;
+            // A cached outer Home row can reattach without a new bind. The
+            // nested layout manager recycled its children on detach, so an
+            // unchanged measured row must explicitly lay them out again.
+            if (homeRailState != null && getChildCount() == 0
+                    && view.getAdapter() != null && view.getAdapter().getItemCount() > 0) {
+                view.requestLayout();
+                view.post(() -> {
+                    if (attachedRail == view && view.isAttachedToWindow()
+                            && getChildCount() == 0 && view.getAdapter() != null
+                            && view.getAdapter().getItemCount() > 0) {
+                        view.requestLayout();
+                    }
+                });
+            }
         }
 
         @Override public void onDetachedFromWindow(RecyclerView view,
@@ -6713,7 +7294,14 @@ public final class OrbitShellActivity extends Activity implements
         View target = TextUtils.isEmpty(focusTag) ? null : findTaggedView(sectionHost, focusTag);
         if (target == null) target = findTaggedView(sectionHost, viewAllFocusTag(state));
         if (target == null) target = findFirstFocusable(sectionHost);
-        if (target != null) target.post(target::requestFocus);
+        if (target != null) {
+            final View restoreTarget = target;
+            final long navigationGeneration = tvDirectionalFocus.generation();
+            target.post(() -> {
+                if (navigationGeneration == tvDirectionalFocus.generation()
+                        && restoreTarget.isAttachedToWindow()) restoreTarget.requestFocus();
+            });
+        }
     }
 
     private void addHomeRailStatusHost(LinearLayout parent, boolean television,
@@ -6745,7 +7333,14 @@ public final class OrbitShellActivity extends Activity implements
                         ? (View) statusHost.getParent() : statusHost;
                 target = findTaggedView(section, viewAllFocusTag(state));
             }
-            if (target != null) target.post(target::requestFocus);
+            if (target != null) {
+            final View restoreTarget = target;
+            final long navigationGeneration = tvDirectionalFocus.generation();
+            target.post(() -> {
+                if (navigationGeneration == tvDirectionalFocus.generation()
+                        && restoreTarget.isAttachedToWindow()) restoreTarget.requestFocus();
+            });
+        }
         }
     }
 
@@ -7139,6 +7734,7 @@ public final class OrbitShellActivity extends Activity implements
         String error = "";
         boolean hasMoreProviderSections;
         boolean retryAvailable;
+        boolean terminalError;
         boolean seeded;
         boolean loading;
         boolean failed;
@@ -7213,11 +7809,6 @@ public final class OrbitShellActivity extends Activity implements
     private void addProviderMediaRailItems(LinearLayout parent, List<ProviderRailItem> items,
             boolean television, boolean showSourceAttribution, HomeRailState homeRailState) {
         ShellRoute route = shellState.getRoute();
-        Profile activeProfile = profileStore == null ? null : profileStore.getActiveProfile();
-        if (activeProfile != null) {
-            requestCachedProviderCardCatalogs(activeProfile.id, route,
-                    providerCatalogSeeds(items));
-        }
         boolean homePosterStyle = route == ShellRoute.HOME || route == ShellRoute.SEARCH;
         int width = television ? 94 : homePosterStyle ? 114 : 93;
         String railOrigin = items.isEmpty() || items.get(0) == null
@@ -7246,14 +7837,15 @@ public final class OrbitShellActivity extends Activity implements
         scroll.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         scroll.setItemAnimator(null);
         // Only viewport children plus this small offscreen cache retain card views.
-        scroll.setItemViewCacheSize(2);
+        scroll.setItemViewCacheSize(television ? orbitApplication.getTvPerformancePolicy().railCacheViews : 2);
         String railViewTag = "provider_rail_view_" + Integer.toHexString(railKey.hashCode());
         scroll.setTag(railViewTag);
         LinearLayoutManager layoutManager = new ProviderHomeRailLayoutManager(
                 television && route == ShellRoute.HOME ? homeRailState : null);
         layoutManager.setRecycleChildrenOnDetach(true);
         scroll.setLayoutManager(layoutManager);
-        ProviderMediaRailAdapter adapter = new ProviderMediaRailAdapter(items,
+        String profileId = railProfile == null ? "" : railProfile.id;
+        ProviderMediaRailAdapter adapter = new ProviderMediaRailAdapter(profileId, items,
                 railWindow.start, railWindow.end, television, showSourceAttribution, width,
                 fitSixCardsAcross, homeRailState);
         scroll.setAdapter(adapter);
@@ -7328,17 +7920,94 @@ public final class OrbitShellActivity extends Activity implements
         }
     }
 
-    private ArrayList<OrbitApplication.ProviderCatalogCardSeed> providerCatalogSeeds(
-            List<ProviderRailItem> items) {
-        ArrayList<OrbitApplication.ProviderCatalogCardSeed> seeds = new ArrayList<>();
-        if (items == null) return seeds;
-        for (ProviderRailItem railItem : items) {
-            if (railItem == null || railItem.provider == null || railItem.item == null
-                    || railItem.provider.descriptor() == null) continue;
-            seeds.add(new OrbitApplication.ProviderCatalogCardSeed(
-                    railItem.provider.descriptor().id, railItem.item));
+    private void queueProviderCatalogCardForBoundItem(String profileId,
+            ProviderRailItem railItem) {
+        if (TextUtils.isEmpty(profileId) || railItem == null || railItem.provider == null
+                || railItem.item == null || railItem.provider.descriptor() == null) return;
+        ShellRoute route = shellState == null ? null : shellState.getRoute();
+        if (route == null) return;
+        OrbitApplication.ProviderCatalogCardSeed seed = new OrbitApplication.ProviderCatalogCardSeed(
+                railItem.provider.descriptor().id, railItem.item);
+        if (providerCatalogCardBindBatch != null
+                && !providerCatalogCardBindBatch.matches(profileId, route)) {
+            providerUiHandler.removeCallbacks(flushProviderCatalogCardBindBatch);
+            flushProviderCatalogCardBindBatch();
         }
-        return seeds;
+        if (providerCatalogCardBindBatch == null) {
+            providerCatalogCardBindBatch = new ProviderCatalogCardRequestBatch(profileId, route);
+        }
+        providerCatalogCardBindBatch.add(seed);
+        scheduleProviderCatalogCardBindBatchFlush();
+    }
+
+    private void scheduleProviderCatalogCardBindBatchFlush() {
+        if (providerCatalogCardBindBatch == null
+                || !providerCatalogCardBindBatch.markFlushScheduled()) return;
+        providerUiHandler.post(flushProviderCatalogCardBindBatch);
+    }
+
+    private void flushProviderCatalogCardBindBatch() {
+        if (providerCatalogCardBindBatch == null) return;
+        ProviderCatalogCardRequestBatch batch = providerCatalogCardBindBatch;
+        providerCatalogCardBindBatch = null;
+        requestCachedProviderCardCatalogs(batch.profileId, batch.route, batch.drain());
+    }
+
+    static final class ProviderCatalogCardRequestBatch {
+        final String profileId;
+        final ShellRoute route;
+        private final LinkedHashMap<String, OrbitApplication.ProviderCatalogCardSeed> seeds =
+                new LinkedHashMap<>();
+        private boolean flushScheduled;
+
+        ProviderCatalogCardRequestBatch(String profileId, ShellRoute route) {
+            this.profileId = profileId == null ? "" : profileId;
+            this.route = route;
+        }
+
+        boolean matches(String profileId, ShellRoute route) {
+            return (profileId == null ? this.profileId.isEmpty()
+                    : this.profileId.equals(profileId)) && this.route == route;
+        }
+
+        boolean markFlushScheduled() {
+            if (flushScheduled || seeds.isEmpty()) return false;
+            flushScheduled = true;
+            return true;
+        }
+
+        void markFlushCallbackCancelled() {
+            flushScheduled = false;
+        }
+
+        void add(OrbitApplication.ProviderCatalogCardSeed seed) {
+            if (seed == null || seed.item == null || seed.providerId.isEmpty()
+                    || seed.item.stableId.isEmpty()) return;
+            String key = OrbitApplication.providerCatalogDisplayKey(
+                    profileId, seed.providerId, seed.item.stableId);
+            seeds.putIfAbsent(key, seed);
+        }
+
+        static String providerCatalogCardPendingKey(ShellRoute route, String displayKey) {
+            return (route == null ? "" : route.name()) + "\u001f"
+                    + (displayKey == null ? "" : displayKey);
+        }
+
+        static boolean canRefreshProviderCardsFor(ShellRoute requestedRoute,
+                ShellRoute currentRoute, boolean currentProfile, boolean activityStarted,
+                boolean titleDetailsOpen) {
+            return requestedRoute != null && currentProfile && activityStarted
+                    && !titleDetailsOpen && currentRoute != null
+                    && currentRoute != ShellRoute.HELP && currentRoute != ShellRoute.SETTINGS;
+        }
+
+        ArrayList<OrbitApplication.ProviderCatalogCardSeed> drain() {
+            ArrayList<OrbitApplication.ProviderCatalogCardSeed> result =
+                    new ArrayList<>(seeds.values());
+            seeds.clear();
+            flushScheduled = false;
+            return result;
+        }
     }
 
     private void requestCachedProviderCardCatalogs(String profileId, ShellRoute route,
@@ -7359,34 +8028,61 @@ public final class OrbitShellActivity extends Activity implements
                     || TextUtils.isEmpty(seed.item.stableId)) continue;
             String key = OrbitApplication.providerCatalogDisplayKey(profileId, seed.providerId,
                     seed.item.stableId);
-            if (providerCatalogCardChecks.contains(key) || providerCatalogCardPending.contains(key)) {
+            String pendingKey = ProviderCatalogCardRequestBatch.providerCatalogCardPendingKey(
+                    route, key);
+            if (providerCatalogCardChecks.contains(key)
+                    || providerCatalogCardPending.contains(pendingKey)) {
                 continue;
             }
-            providerCatalogCardPending.add(key);
+            providerCatalogCardPending.add(pendingKey);
             requestKeys.add(key);
             requested.add(seed);
         }
         if (requested.isEmpty()) return;
         final int requestGeneration = providerCatalogCardRequestGeneration;
-        final int uiGeneration = providerUiGeneration;
-        orbitApplication.readCachedProviderCardDisplays(profileId, requested, records -> {
+        orbitApplication.readCachedProviderCardDisplays(profileId, requested, update -> {
             if (requestGeneration != providerCatalogCardRequestGeneration
                     || !TextUtils.equals(providerCatalogCardProfileId, profileId)) return;
             boolean changed = false;
-            for (String key : requestKeys) {
-                providerCatalogCardPending.remove(key);
-                providerCatalogCardChecks.add(key);
-                OrbitApplication.ProviderCatalogCardDisplay record = records == null
-                        ? null : records.get(key);
-                if (record != null && providerCatalogCardRecords.get(key) != record) {
-                    providerCatalogCardRecords.put(key, record);
-                    changed = true;
+            if (update != null) {
+                for (String key : update.completedKeys) {
+                    if (!requestKeys.contains(key)) continue;
+                    providerCatalogCardPending.remove(
+                            ProviderCatalogCardRequestBatch.providerCatalogCardPendingKey(
+                                    route, key));
+                    providerCatalogCardChecks.add(key);
+                }
+                for (Map.Entry<String, OrbitApplication.ProviderCatalogCardDisplay> entry
+                        : update.records.entrySet()) {
+                    String key = entry.getKey();
+                    if (!requestKeys.contains(key)) continue;
+                    OrbitApplication.ProviderCatalogCardDisplay record = entry.getValue();
+                    if (record != null && providerCatalogCardRecords.get(key) != record) {
+                        providerCatalogCardRecords.put(key, record);
+                        changed = true;
+                    }
+                }
+                if (update.complete) {
+                    for (String key : requestKeys) {
+                        providerCatalogCardPending.remove(
+                                ProviderCatalogCardRequestBatch.providerCatalogCardPendingKey(
+                                        route, key));
+                        providerCatalogCardChecks.add(key);
+                    }
+                }
+            } else {
+                for (String key : requestKeys) {
+                    providerCatalogCardPending.remove(
+                            ProviderCatalogCardRequestBatch.providerCatalogCardPendingKey(
+                                    route, key));
+                    providerCatalogCardChecks.add(key);
                 }
             }
-            if (changed && uiGeneration == providerUiGeneration
-                    && isCurrentProviderProfileScope(profileId)
-                    && shellState != null && shellState.getRoute() == route
-                    && !providerTitleDetailsOpen && !isFinishing() && !isDestroyed()) {
+            if (changed && shellState != null
+                    && ProviderCatalogCardRequestBatch.canRefreshProviderCardsFor(route,
+                            shellState.getRoute(), isCurrentProviderProfileScope(profileId),
+                            providerActivityStarted, providerTitleDetailsOpen)
+                    && !isFinishing() && !isDestroyed()) {
                 renderProviderResultsPreservingViewport();
             }
         });
@@ -7618,7 +8314,7 @@ public final class OrbitShellActivity extends Activity implements
             tile.saveAction = addHomePosterSaveAction(art, railItem, television);
         }
         tile.boundRailItem = railItem;
-        tile.bindHomePosterInteraction(railItem);
+        tile.bindHomePosterInteraction(railItem, isEligibleHomePosterSaveAction(railItem));
         View focusUnderline = tvHomePoster || tvSearchPoster ? addFocusUnderline(art) : null;
         if (focusUnderline != null) {
             focusUnderline.setTag("home_rail_focus_indicator");
@@ -7808,6 +8504,7 @@ public final class OrbitShellActivity extends Activity implements
             MediaProvider provider = railItem.provider;
             com.auras.orbit.providers.MediaItem item = railItem.item;
             boundRailItem = railItem;
+            boolean saveEligible = isEligibleHomePosterSaveAction(railItem);
             String profileId = provider == null ? "" : provider.profileScopeId();
             String providerId = provider == null || provider.descriptor() == null
                     ? "" : provider.descriptor().id;
@@ -7830,7 +8527,7 @@ public final class OrbitShellActivity extends Activity implements
                     accessibilityLabel.append(", rating ").append(score).append(" out of 10");
                 }
                 if (television && showSourceAttribution
-                        && isEligibleHomePosterSaveAction(railItem)) {
+                        && saveEligible) {
                     accessibilityLabel.append(", Hold Select to save with Save & organize");
                 }
                 setContentDescription(accessibilityLabel.toString());
@@ -7842,7 +8539,7 @@ public final class OrbitShellActivity extends Activity implements
                 String accessibilityLabel = displayTitle + ", from "
                         + (provider == null ? "provider" : provider.descriptor().name);
                 if (television && showSourceAttribution
-                        && isEligibleHomePosterSaveAction(railItem)) {
+                        && saveEligible) {
                     accessibilityLabel += ", Hold Select to save with Save & organize";
                 }
                 setContentDescription(accessibilityLabel);
@@ -7896,18 +8593,18 @@ public final class OrbitShellActivity extends Activity implements
                 metadataView.setText(metadata);
             }
             bindProviderRailArtwork(provider, item);
-            bindHomePosterSaveAction(saveAction, railItem, television);
-            bindHomePosterInteraction(railItem);
+            bindHomePosterSaveAction(saveAction, railItem, television, saveEligible);
+            bindHomePosterInteraction(railItem, saveEligible);
             registerHomeFocusIndicator();
         }
 
-        void bindHomePosterInteraction(ProviderRailItem railItem) {
+        void bindHomePosterInteraction(ProviderRailItem railItem, boolean saveEligible) {
             clearHomePosterAccessibilityAction();
             setOnLongClickListener(null);
             setLongClickable(false);
             boundRailItem = railItem;
             if (!television || !homePoster || !showSourceAttribution
-                    || !isEligibleHomePosterSaveAction(railItem)) return;
+                    || !saveEligible) return;
             setLongClickable(true);
             setOnLongClickListener(view -> {
                 ProviderRailItem current = boundRailItem;
@@ -7998,6 +8695,7 @@ public final class OrbitShellActivity extends Activity implements
             setTag(null);
             setContentDescription(null);
             if (saveAction != null) {
+                invalidateTvSaveCue(saveAction);
                 saveAction.setOnClickListener(null);
                 saveAction.setFocusable(false);
                 saveAction.setFocusableInTouchMode(false);
@@ -8048,6 +8746,7 @@ public final class OrbitShellActivity extends Activity implements
 
     private final class ProviderMediaRailAdapter
             extends RecyclerView.Adapter<ProviderMediaRailViewHolder> {
+        private final String profileId;
         private final List<ProviderRailItem> items;
         private final int start;
         private final int end;
@@ -8058,9 +8757,10 @@ public final class OrbitShellActivity extends Activity implements
         private final TvHomeRailCardSizingPolicy tvHomeRailCardSizingPolicy;
         private final HomeRailState homeRailState;
 
-        ProviderMediaRailAdapter(List<ProviderRailItem> items, int start, int end,
-                boolean television, boolean showSourceAttribution, int width,
+        ProviderMediaRailAdapter(String profileId, List<ProviderRailItem> items,
+                int start, int end, boolean television, boolean showSourceAttribution, int width,
                 boolean fitSixCardsAcross, HomeRailState homeRailState) {
+            this.profileId = profileId == null ? "" : profileId;
             this.items = items;
             this.start = start;
             this.end = end;
@@ -8098,6 +8798,7 @@ public final class OrbitShellActivity extends Activity implements
                 holder.content.setVisibility(View.INVISIBLE);
                 return;
             }
+            queueProviderCatalogCardForBoundItem(profileId, railItem);
             holder.content.setVisibility(View.VISIBLE);
             if (holder.tile == null) {
                 holder.tile = createProviderMediaRailTile(
@@ -8223,6 +8924,8 @@ public final class OrbitShellActivity extends Activity implements
         @Override public void onBindViewHolder(ProviderMediaRailViewHolder holder, int position) {
             holder.content.removeAllViews();
             if (position < state.items.size()) {
+                queueProviderCatalogCardForBoundItem(state.profileId,
+                        state.items.get(position));
                 FrameLayout tile = createProviderMediaRailTile(
                         state.items.get(position), television, true, true);
                 holder.content.addView(tile, new FrameLayout.LayoutParams(
@@ -8370,6 +9073,14 @@ public final class OrbitShellActivity extends Activity implements
     private void bindHomePosterSaveAction(Button organize, ProviderRailItem railItem,
             boolean television) {
         if (organize == null) return;
+        bindHomePosterSaveAction(organize, railItem, television,
+                isEligibleHomePosterSaveAction(railItem));
+    }
+
+    private void bindHomePosterSaveAction(Button organize, ProviderRailItem railItem,
+            boolean television, boolean saveEligible) {
+        if (organize == null) return;
+        invalidateTvSaveCue(organize);
         organize.setFocusable(!television);
         if (television) organize.setFocusableInTouchMode(false);
         organize.setClickable(!television);
@@ -8392,7 +9103,7 @@ public final class OrbitShellActivity extends Activity implements
         String providerProfileId = provider == null ? null : provider.profileScopeId();
         if (provider == null || provider.descriptor() == null || active == null
                 || (providerProfileId != null && !TextUtils.equals(providerProfileId, active.id))
-                || !isEligibleHomePosterSaveAction(railItem)) {
+                || !saveEligible) {
             organize.setVisibility(View.GONE);
             organize.setOnClickListener(null);
             organize.setClickable(!television);
@@ -8401,15 +9112,29 @@ public final class OrbitShellActivity extends Activity implements
             return;
         }
 
-        SavedTitle saved = libraryStore.getSavedTitle(active.id, stableId);
+        // TV card binding must not query SQLite on the UI thread.
+        SavedTitle saved = television ? null : libraryStore.getSavedTitle(active.id, stableId);
         boolean favorite = saved != null && saved.favorite;
         organize.setVisibility(View.VISIBLE);
-        organize.setText(favorite ? "♥" : "+");
-        organize.setTextColor(favorite ? Color.rgb(6, 17, 15) : Color.WHITE);
         String returnFocusTag = railItem.tagPrefix + "_save_" + safeExtensionTag(stableId)
                 + "_" + Integer.toHexString(stableId.hashCode());
         organize.setTag(returnFocusTag);
-        organize.setContentDescription("Save or organize " + item.title
+        applyHomePosterFavoriteCue(organize, item.title, favorite);
+        if (television) requestTvSaveCue(organize, active.id, stableId, item.title, returnFocusTag);
+        if (television) {
+            organize.setOnClickListener(null);
+            organize.setClickable(false);
+        } else {
+            organize.setOnClickListener(view -> showHomeProviderMyListDialog(
+                    provider, item, returnFocusTag, view));
+            organize.setClickable(true);
+        }
+    }
+
+    private void applyHomePosterFavoriteCue(Button organize, String title, boolean favorite) {
+        organize.setText(favorite ? "♥" : "+");
+        organize.setTextColor(favorite ? Color.rgb(6, 17, 15) : Color.WHITE);
+        organize.setContentDescription("Save or organize " + title
                 + (favorite ? ", favorite" : ""));
         GradientDrawable normal = new GradientDrawable();
         normal.setShape(GradientDrawable.OVAL);
@@ -8422,14 +9147,6 @@ public final class OrbitShellActivity extends Activity implements
         background.addState(new int[] { android.R.attr.state_pressed }, focused);
         background.addState(new int[] {}, normal);
         organize.setBackground(background);
-        if (television) {
-            organize.setOnClickListener(null);
-            organize.setClickable(false);
-        } else {
-            organize.setOnClickListener(view -> showHomeProviderMyListDialog(
-                    provider, item, returnFocusTag, view));
-            organize.setClickable(true);
-        }
     }
 
     private boolean isEligibleHomePosterSaveAction(ProviderRailItem railItem) {
@@ -8646,7 +9363,11 @@ public final class OrbitShellActivity extends Activity implements
         homeFeaturedHeroViewState = null;
         clearHomeFeaturedDetailsState(true);
         homeFeaturedSelectionGeneration++;
-        if (clearHomeFeed) clearHomeProviderBatch();
+        if (clearHomeFeed) {
+            OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                    .HOME_PROVIDER_BATCH_CLEAR_UI_OPERATION_CANCELLATION);
+            clearHomeProviderBatch();
+        }
         if (titleSearchBatch != null) titleSearchBatch.close();
         closeProviderTitleDetails(false);
         clearHomeQuickSearchState();
@@ -9914,9 +10635,55 @@ public final class OrbitShellActivity extends Activity implements
                 provider.owningPluginId(), current.owningPluginId());
     }
 
+    private SavedTitle reconcileProviderContinuation(MediaProvider provider,
+            com.auras.orbit.providers.MediaItem item, SavedTitle saved) {
+        if (saved == null || provider == null || item == null || libraryStore == null
+                || !TextUtils.equals(saved.stableId, item.stableId)
+                || !TextUtils.equals(saved.sourceId, provider.descriptor().id)
+                || !isCurrentProviderProfileScope(providerDetailsProfileId)
+                || LocalLibraryStore.CONTINUATION_NEXT_EPISODE.equals(saved.continuationState)) return saved;
+        boolean caughtUp = LocalLibraryStore.CONTINUATION_CAUGHT_UP.equals(saved.continuationState);
+        boolean legacy = !caughtUp && com.auras.orbit.player.PlaybackCompletionPolicy
+                .reachesThreshold(saved.progressMs, saved.durationMs);
+        if (!legacy && !caughtUp) return saved;
+        if (item.kind == MediaKind.MOVIE && legacy) {
+            return libraryStore.reconcileCompletedPlayback(providerDetailsProfileId, saved, "", "", -1, -1);
+        }
+        if (item.kind != MediaKind.SERIES || TextUtils.isEmpty(saved.resumeEpisodeId)) return saved;
+        com.auras.orbit.providers.MediaItem.EpisodeItem completed = null;
+        for (com.auras.orbit.providers.MediaItem.EpisodeItem episode : item.episodes) {
+            if (saved.resumeEpisodeId.equals(episode.stableId)) { completed = episode; break; }
+        }
+        if (completed == null) return saved; // never guess a different variant by coordinates
+        final String variant = completed.variant == null ? "" : completed.variant.trim();
+        ArrayList<com.auras.orbit.providers.MediaItem.EpisodeItem> ordered = new ArrayList<>();
+        for (com.auras.orbit.providers.MediaItem.EpisodeItem episode : item.episodes) {
+            if (TextUtils.equals(variant, episode.variant == null ? "" : episode.variant.trim())) ordered.add(episode);
+        }
+        ordered.sort(Comparator.<com.auras.orbit.providers.MediaItem.EpisodeItem>comparingInt(
+                ep -> ep.season < 0 ? Integer.MAX_VALUE : ep.season).thenComparingInt(
+                ep -> ep.number < 0 ? Integer.MAX_VALUE : ep.number));
+        int index = ordered.indexOf(completed);
+        for (int i = index + 1; index >= 0 && i < ordered.size(); i++) {
+            com.auras.orbit.providers.MediaItem.EpisodeItem next = ordered.get(i);
+            if (TextUtils.isEmpty(next.stableId) || next.stableId.equals(completed.stableId)
+                    || TextUtils.isEmpty(next.providerData)) continue;
+            return libraryStore.reconcileCompletedPlayback(providerDetailsProfileId, saved,
+                    next.stableId, next.title, next.season, next.number);
+        }
+        return legacy ? libraryStore.reconcileCompletedPlayback(providerDetailsProfileId, saved,
+                "", "", -1, -1) : saved;
+    }
+
     private void applySavedProviderTitlePlaybackSelection(
             com.auras.orbit.providers.MediaItem item) {
-        SavedTitle saved = providerDetailsSavedPlaybackProgress;
+        SavedTitle saved = reconcileProviderContinuation(providerDetailsProvider, item,
+                providerDetailsSavedPlaybackProgress);
+        providerDetailsSavedPlaybackProgress = saved;
+        if (saved != null && item != null && libraryStore != null) {
+            providerDetailsWatchedEpisodeIds = libraryStore.getWatchedEpisodeIds(
+                    providerDetailsProfileId, item.stableId);
+        }
         ProviderTitlePlaybackState.Progress progress =
                 ProviderTitlePlaybackState.Progress.fromSavedTitle(saved);
         if (item == null || item.kind != MediaKind.SERIES) return;
@@ -10160,6 +10927,10 @@ public final class OrbitShellActivity extends Activity implements
         com.auras.orbit.providers.MediaItem item = providerDetailsItem;
         if (!providerTitleDetailsOpen || provider == null || item == null) return;
         if (rehydrateStaleCs3Actions()) return;
+        if (forceRefresh && providerOperationCoordinator != null) {
+            providerOperationCoordinator.playbackLinkCache().invalidate(provider,
+                    providerDetailsProfileId, item.providerData);
+        }
         if (item.kind == MediaKind.MOVIE && !forceRefresh && !providerMovieDownloadPending
                 && provider.descriptor().playback && provider.descriptor().links
                 && shouldStartOrbitPlayerBeforeLinkResolution(
@@ -11010,6 +11781,10 @@ public final class OrbitShellActivity extends Activity implements
                 || parent.kind != MediaKind.SERIES || !isSelectedProviderEpisode(episode)
                 || providerDetailsLinksLoading || providerLinksBatch != null) return;
         if (rehydrateStaleCs3Actions()) return;
+        if (forceRefresh && providerOperationCoordinator != null) {
+            providerOperationCoordinator.playbackLinkCache().invalidate(provider,
+                    providerDetailsProfileId, episode.providerData);
+        }
         boolean pendingDownload = episode.stableId.equals(providerEpisodeDownloadPendingId);
         if (!forceRefresh && !pendingDownload && provider.descriptor().playback && provider.descriptor().links
                 && shouldStartOrbitPlayerBeforeLinkResolution(
@@ -20207,6 +20982,167 @@ public final class OrbitShellActivity extends Activity implements
         return hasHttpArtworkUrl(value);
     }
 
+    /** Captures the first Home poster request; RecyclerView may request it before viewport attachment. */
+    private boolean claimFirstHomePosterRequestTrace() {
+        if (firstHomePosterRequestTraceClaimed || !profileConfirmed || shellState == null
+                || shellState.getRoute() != ShellRoute.HOME) return false;
+        firstHomePosterRequestTraceClaimed = true;
+        return true;
+    }
+
+    private OrbitStartupDiagnostics.AsyncToken beginFirstHomePosterRequestQueueTrace() {
+        return claimFirstHomePosterRequestTrace()
+                ? OrbitStartupDiagnostics.beginAsync(
+                        OrbitStartupDiagnostics.AsyncStage.FIRST_HOME_POSTER_REQUEST_QUEUE_WAIT)
+                : null;
+    }
+
+    private void markFirstHomePosterMemoryCacheHit() {
+        if (claimFirstHomePosterRequestTrace()) {
+            OrbitStartupDiagnostics.mark(
+                    OrbitStartupDiagnostics.InstantStage
+                            .FIRST_HOME_POSTER_REQUEST_MEMORY_CACHE_HIT);
+        }
+    }
+
+    private void maybeMarkFirstVisibleHomePosterArtwork(ImageView image, String bitmapKey) {
+        if (image == null || firstHomePosterArtworkVisibleCaptured || !profileConfirmed
+                || shellState == null || shellState.getRoute() != ShellRoute.HOME) return;
+        new PendingHomePosterArtworkVisibility(this, image, bitmapKey).start();
+    }
+
+    static OrbitShellActivity activityForPosterArtworkView(ImageView image) {
+        if (image == null) return null;
+        View root = image.getRootView();
+        OrbitShellActivity activity = activityFromContext(root == null ? null : root.getContext());
+        return activity != null ? activity : activityFromContext(image.getContext());
+    }
+
+    private static OrbitShellActivity activityFromContext(Context context) {
+        Context current = context;
+        while (current != null) {
+            if (current instanceof OrbitShellActivity) return (OrbitShellActivity) current;
+            if (!(current instanceof ContextWrapper)) return null;
+            Context base = ((ContextWrapper) current).getBaseContext();
+            if (base == current) return null;
+            current = base;
+        }
+        return null;
+    }
+
+    private boolean isHomeRailPoster(ImageView image) {
+        if (!profileConfirmed || shellState == null || shellState.getRoute() != ShellRoute.HOME) {
+            return false;
+        }
+        boolean homeTilePoster = false;
+        boolean homeRailAdapter = false;
+        View current = image;
+        while (current != null) {
+            if (current instanceof ProviderMediaRailTile) {
+                ProviderMediaRailTile tile = (ProviderMediaRailTile) current;
+                if (!tile.homePoster || tile.poster != image) return false;
+                homeTilePoster = true;
+            }
+            if (current instanceof RecyclerView) {
+                RecyclerView.Adapter<?> adapter = ((RecyclerView) current).getAdapter();
+                if (adapter instanceof ProviderMediaRailAdapter) homeRailAdapter = true;
+            }
+            Object parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+        }
+        return homeTilePoster && homeRailAdapter;
+    }
+
+    private boolean isActuallyVisibleHomeRailPoster(ImageView image) {
+        if (!isHomeRailPoster(image) || !image.isAttachedToWindow()
+                || image.getWindowVisibility() != View.VISIBLE || !image.isShown()
+                || !hasWindowFocus() || image.getWidth() <= 0 || image.getHeight() <= 0) {
+            return false;
+        }
+        Rect visibleBounds = new Rect();
+        if (!image.getGlobalVisibleRect(visibleBounds)) return false;
+        long visibleArea = (long) visibleBounds.width() * visibleBounds.height();
+        long posterArea = (long) image.getWidth() * image.getHeight();
+        // Ignore a narrow RecyclerView edge sliver; count a poster once a meaningful part is drawn.
+        return posterArea > 0 && visibleArea * 4 >= posterArea;
+    }
+
+    private static final class PendingHomePosterArtworkVisibility
+            implements ViewTreeObserver.OnPreDrawListener, View.OnAttachStateChangeListener {
+        private final WeakReference<OrbitShellActivity> activityRef;
+        private final WeakReference<ImageView> imageRef;
+        private final String bitmapKey;
+        private ViewTreeObserver observedTree;
+        private boolean finished;
+
+        PendingHomePosterArtworkVisibility(OrbitShellActivity activity, ImageView image,
+                String bitmapKey) {
+            activityRef = new WeakReference<>(activity);
+            imageRef = new WeakReference<>(image);
+            this.bitmapKey = bitmapKey;
+        }
+
+        void start() {
+            ImageView image = imageRef.get();
+            if (image == null) {
+                finish();
+                return;
+            }
+            image.addOnAttachStateChangeListener(this);
+            if (image.isAttachedToWindow()) observeNextDraw(image);
+        }
+
+        private void observeNextDraw(ImageView image) {
+            ViewTreeObserver tree = image.getViewTreeObserver();
+            if (!tree.isAlive() || observedTree == tree) return;
+            stopObservingDraw();
+            observedTree = tree;
+            tree.addOnPreDrawListener(this);
+        }
+
+        private void stopObservingDraw() {
+            if (observedTree != null && observedTree.isAlive()) {
+                observedTree.removeOnPreDrawListener(this);
+            }
+            observedTree = null;
+        }
+
+        private void finish() {
+            if (finished) return;
+            finished = true;
+            stopObservingDraw();
+            ImageView image = imageRef.get();
+            if (image != null) image.removeOnAttachStateChangeListener(this);
+        }
+
+        @Override public boolean onPreDraw() {
+            OrbitShellActivity activity = activityRef.get();
+            ImageView image = imageRef.get();
+            if (activity == null || image == null || activity.isDestroyed()
+                    || activity.firstHomePosterArtworkVisibleCaptured
+                    || !bitmapKey.equals(image.getTag()) || image.getDrawable() == null
+                    || !activity.isHomeRailPoster(image)) {
+                finish();
+                return true;
+            }
+            if (activity.isActuallyVisibleHomeRailPoster(image)) {
+                activity.firstHomePosterArtworkVisibleCaptured = true;
+                OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                        .FIRST_HOME_POSTER_ARTWORK_VISIBLE);
+                finish();
+            }
+            return true;
+        }
+
+        @Override public void onViewAttachedToWindow(View view) {
+            if (view instanceof ImageView) observeNextDraw((ImageView) view);
+        }
+
+        @Override public void onViewDetachedFromWindow(View view) {
+            stopObservingDraw();
+        }
+    }
+
     private void requestPosterImage(ImageView image, String posterUrl) {
         requestPosterImage(image, posterUrl, true);
     }
@@ -20228,54 +21164,70 @@ public final class OrbitShellActivity extends Activity implements
         image.setTag(bitmapKey);
         Bitmap cached = POSTER_CACHE.get(bitmapKey);
         if (cached != null) {
+            markFirstHomePosterMemoryCacheHit();
             image.setImageBitmap(cached);
+            maybeMarkFirstVisibleHomePosterArtwork(image, bitmapKey);
             return;
         }
         if (!allowNetwork) {
             Bitmap cachedVariant = findCachedArtworkVariant(sizedSourceKey);
-            if (cachedVariant != null) image.setImageBitmap(cachedVariant);
+            if (cachedVariant != null) {
+                markFirstHomePosterMemoryCacheHit();
+                image.setImageBitmap(cachedVariant);
+                maybeMarkFirstVisibleHomePosterArtwork(image, bitmapKey);
+            }
             if (!isAnyProviderArtworkReference(sizedSourceKey)) return;
         }
         // A static queue must not keep a destroyed Activity and its entire view tree alive.
+        final java.util.concurrent.atomic.AtomicBoolean binding = beginArtworkBinding(image);
         WeakReference<OrbitShellActivity> ownerRef = new WeakReference<>(this);
         WeakReference<ImageView> imageRef = new WeakReference<>(image);
-        POSTER_EXECUTOR.submit(() -> {
-            OrbitShellActivity owner = ownerRef.get();
-            if (owner == null || owner.isDestroyed() || owner.isFinishing()) return;
-            Bitmap loaded;
+        OrbitStartupDiagnostics.AsyncToken posterQueueTrace =
+                beginFirstHomePosterRequestQueueTrace();
+        boolean accepted = POSTER_EXECUTOR.submit(() -> {
+            if (posterQueueTrace != null) posterQueueTrace.finish();
+            OrbitStartupDiagnostics.Section posterSection = posterQueueTrace == null ? null
+                    : OrbitStartupDiagnostics.beginSection(
+                            OrbitStartupDiagnostics.SectionStage.POSTER_REQUEST_FETCH_AND_DECODE);
             try {
-                loaded = owner.isAnyProviderArtworkReference(sizedSourceKey)
-                        ? owner.loadProviderArtworkBitmap(sizedSourceKey, targetWidth, targetHeight)
-                        : allowNetwork
-                                ? owner.downloadPosterBitmap(sizedSourceKey, targetWidth, targetHeight)
-                                : null;
-                if (loaded == null && allowNetwork) {
-                    String namedFallback = owner.tmdbArtworkLargestNamedRenditionUrl(
-                            sizedSourceKey, targetWidth, targetHeight, false);
-                    if (!TextUtils.equals(namedFallback, sizedSourceKey)) {
-                        loaded = owner.downloadPosterBitmap(namedFallback, targetWidth, targetHeight);
+                OrbitShellActivity owner = ownerRef.get();
+                if (!binding.get() || owner == null || owner.isDestroyed() || owner.isFinishing()) return;
+                Bitmap loaded = POSTER_CACHE.get(bitmapKey);
+                try {
+                    if (loaded == null) loaded = owner.isAnyProviderArtworkReference(sizedSourceKey)
+                            ? owner.loadProviderArtworkBitmap(sizedSourceKey, targetWidth, targetHeight)
+                            : allowNetwork
+                                    ? owner.downloadPosterBitmap(sizedSourceKey, targetWidth, targetHeight)
+                                    : null;
+                    if (loaded == null && allowNetwork) {
+                        String namedFallback = owner.tmdbArtworkLargestNamedRenditionUrl(
+                                sizedSourceKey, targetWidth, targetHeight, false);
+                        if (!TextUtils.equals(namedFallback, sizedSourceKey)) {
+                            loaded = owner.downloadPosterBitmap(namedFallback, targetWidth, targetHeight);
+                        }
                     }
+
+                } catch (RuntimeException invalidArtwork) {
+                    return;
                 }
-                if (loaded == null) {
-                    String namedFallback = owner.tmdbArtworkLargestNamedRenditionUrl(
-                            sizedSourceKey, targetWidth, targetHeight, false);
-                    if (!TextUtils.equals(namedFallback, sizedSourceKey)) {
-                        loaded = owner.downloadPosterBitmap(namedFallback, targetWidth, targetHeight);
+                if (loaded == null) return;
+                final Bitmap result = loaded;
+                POSTER_CACHE.put(bitmapKey, result);
+                POSTER_MAIN_HANDLER.post(() -> {
+                    ImageView target = imageRef.get();
+                    if (binding.get() && target != null && bitmapKey.equals(target.getTag())) {
+                        target.setImageBitmap(result);
+                        OrbitShellActivity callbackOwner = ownerRef.get();
+                        if (callbackOwner != null) {
+                            callbackOwner.maybeMarkFirstVisibleHomePosterArtwork(target, bitmapKey);
+                        }
                     }
-                }
-            } catch (RuntimeException invalidArtwork) {
-                return;
+                });
+            } finally {
+                if (posterSection != null) posterSection.close();
             }
-            if (loaded == null) return;
-            final Bitmap result = loaded;
-            POSTER_CACHE.put(bitmapKey, result);
-            POSTER_MAIN_HANDLER.post(() -> {
-                ImageView target = imageRef.get();
-                if (target != null && bitmapKey.equals(target.getTag())) {
-                    target.setImageBitmap(result);
-                }
-            });
         });
+        if (!accepted && posterQueueTrace != null) posterQueueTrace.finish();
     }
 
     private void requestProviderArtworkImage(ImageView image, String profileId, String providerId,
@@ -20330,7 +21282,9 @@ public final class OrbitShellActivity extends Activity implements
         setPendingProviderArtworkResult(image, bitmapKey, resultListener);
         Bitmap cached = POSTER_CACHE.get(bitmapKey);
         if (cached != null) {
+            markFirstHomePosterMemoryCacheHit();
             image.setImageBitmap(cached);
+            maybeMarkFirstVisibleHomePosterArtwork(image, bitmapKey);
             completePendingProviderArtworkResult(image, bitmapKey, true);
             return;
         }
@@ -20342,41 +21296,58 @@ public final class OrbitShellActivity extends Activity implements
             return;
         }
         WeakReference<OrbitShellActivity> activityRef = new WeakReference<>(this);
+        OrbitStartupDiagnostics.AsyncToken posterQueueTrace =
+                beginFirstHomePosterRequestQueueTrace();
         boolean accepted = POSTER_EXECUTOR.submit(() -> {
-            Bitmap loaded = null;
+            if (posterQueueTrace != null) posterQueueTrace.finish();
+            OrbitStartupDiagnostics.Section posterSection = posterQueueTrace == null ? null
+                    : OrbitStartupDiagnostics.beginSection(
+                            OrbitStartupDiagnostics.SectionStage.POSTER_REQUEST_FETCH_AND_DECODE);
             try {
-                OrbitShellActivity activity = activityRef.get();
-                if (activity != null && !activity.isDestroyed() && !activity.isFinishing()) {
-                    String cachedReference = activity.cacheProviderArtworkFromUrl(profileId, providerId,
-                            sizedArtworkUrl, headerOriginUrl, headers);
-                    if (TextUtils.isEmpty(cachedReference)) {
-                        String namedFallback = activity.tmdbArtworkLargestNamedRenditionUrl(
-                                sizedArtworkUrl, targetWidth, targetHeight, tmdbBackdrop);
-                        if (!TextUtils.equals(namedFallback, sizedArtworkUrl)) {
-                            cachedReference = activity.cacheProviderArtworkFromUrl(profileId,
-                                    providerId, namedFallback, headerOriginUrl, headers);
+                Bitmap loaded = null;
+                try {
+                    OrbitShellActivity activity = activityRef.get();
+                    if (activity != null && !activity.isDestroyed() && !activity.isFinishing()) {
+                        String cachedReference = activity.cacheProviderArtworkFromUrl(profileId, providerId,
+                                sizedArtworkUrl, headerOriginUrl, headers);
+                        if (TextUtils.isEmpty(cachedReference)) {
+                            String namedFallback = activity.tmdbArtworkLargestNamedRenditionUrl(
+                                    sizedArtworkUrl, targetWidth, targetHeight, tmdbBackdrop);
+                            if (!TextUtils.equals(namedFallback, sizedArtworkUrl)) {
+                                cachedReference = activity.cacheProviderArtworkFromUrl(profileId,
+                                        providerId, namedFallback, headerOriginUrl, headers);
+                            }
                         }
+                        loaded = TextUtils.isEmpty(cachedReference)
+                                ? null : activity.loadProviderArtworkBitmap(
+                                        cachedReference, targetWidth, targetHeight);
+                        if (loaded != null) POSTER_CACHE.put(bitmapKey, loaded);
                     }
-                    loaded = TextUtils.isEmpty(cachedReference)
-                            ? null : activity.loadProviderArtworkBitmap(
-                                    cachedReference, targetWidth, targetHeight);
-                    if (loaded != null) POSTER_CACHE.put(bitmapKey, loaded);
+                } catch (RuntimeException ignored) {
+                    // A bad provider image is never allowed to permanently block its pending key.
+                } finally {
+                    final Bitmap result = loaded;
+                    POSTER_MAIN_HANDLER.post(() -> {
+                        List<ImageView> waiters = PROVIDER_ARTWORK_WAITERS.complete(bitmapKey);
+                        for (ImageView target : waiters) {
+                            if (!bitmapKey.equals(target.getTag())) continue;
+                            if (result != null) {
+                                target.setImageBitmap(result);
+                                OrbitShellActivity owner = activityForPosterArtworkView(target);
+                                if (owner != null) {
+                                    owner.maybeMarkFirstVisibleHomePosterArtwork(target, bitmapKey);
+                                }
+                            }
+                            completePendingProviderArtworkResult(target, bitmapKey, result != null);
+                        }
+                    });
                 }
-            } catch (RuntimeException ignored) {
-                // A bad provider image is never allowed to permanently block its pending key.
             } finally {
-                final Bitmap result = loaded;
-                POSTER_MAIN_HANDLER.post(() -> {
-                    List<ImageView> waiters = PROVIDER_ARTWORK_WAITERS.complete(bitmapKey);
-                    for (ImageView target : waiters) {
-                        if (!bitmapKey.equals(target.getTag())) continue;
-                        if (result != null) target.setImageBitmap(result);
-                        completePendingProviderArtworkResult(target, bitmapKey, result != null);
-                    }
-                });
+                if (posterSection != null) posterSection.close();
             }
         });
         if (!accepted) {
+            if (posterQueueTrace != null) posterQueueTrace.finish();
             // A rejected request cannot remain pending; the next screen render may retry it.
             List<ImageView> waiters = PROVIDER_ARTWORK_WAITERS.complete(bitmapKey);
             for (ImageView target : waiters) {
@@ -20435,6 +21406,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void cancelDeferredArtworkRequest(ImageView image) {
+        invalidateArtworkBinding(image);
         Object currentTag = image.getTag();
         if (currentTag instanceof DeferredArtworkLayoutRequest) {
             image.removeOnLayoutChangeListener((DeferredArtworkLayoutRequest) currentTag);
@@ -23726,6 +24698,12 @@ public final class OrbitShellActivity extends Activity implements
                 if (!isTelevision) sectionHeading(page, "Playback", "Choose the default player for this profile's provider streams.");
                 settingsManageRow(page, "▶", "Default player", defaultPlayerPreferenceLabel(profile),
                         "settings_default_player", () -> showDefaultPlayerDialog(profile));
+                settingsManageRow(page, "HD", "Preferred source quality",
+                        sourceQualityPreferenceLabel(profile), "settings_source_quality",
+                        () -> showSourceQualityDialog(profile));
+                settingsManageRow(page, "S", "Preferred source server",
+                        sourceServerPreferenceLabel(profile), "settings_source_server",
+                        () -> showSourceServerDialog(profile));
                 settingsManageRow(page, "CC", "Subtitle defaults", subtitlePreferenceSummary(profile),
                         "settings_subtitle_defaults", () -> showSubtitlePreferencesDialog(profile));
                 if (!isTelevision) {
@@ -25447,6 +26425,7 @@ public final class OrbitShellActivity extends Activity implements
         final Map<String, StremioModels.Manifest> manifests;
         final Map<String, String> errors;
         final String registryError;
+        final String providerConfigurationFingerprint;
 
         StremioProviderSnapshot(List<StremioAddonRegistry.InstalledAddon> installed,
                 List<MediaProvider> providers, Map<String, StremioModels.Manifest> manifests,
@@ -25456,6 +26435,8 @@ public final class OrbitShellActivity extends Activity implements
             this.manifests = manifests;
             this.errors = errors;
             this.registryError = registryError;
+            this.providerConfigurationFingerprint =
+                    StremioProviderConfigurationFingerprint.create(providers, manifests);
         }
     }
 
@@ -25495,13 +26476,21 @@ public final class OrbitShellActivity extends Activity implements
                 StremioProviderSnapshot snapshot = readStremioProviderSnapshot();
                 runOnUiThread(() -> {
                     if (generation != stremioProviderGeneration || isFinishing() || isDestroyed()) return;
+                    boolean providerConfigurationChanged = !TextUtils.equals(
+                            stremioProviderConfigurationFingerprint,
+                            snapshot.providerConfigurationFingerprint);
+                    OrbitStartupDiagnostics.InstantStage configurationStage =
+                            providerConfigurationChanged
+                            ? OrbitStartupDiagnostics.InstantStage.STREMIO_PROVIDER_CONFIGURATION_CHANGED
+                            : OrbitStartupDiagnostics.InstantStage.STREMIO_PROVIDER_CONFIGURATION_UNCHANGED;
+                    OrbitStartupDiagnostics.mark(configurationStage);
                     applyStremioProviderSnapshot(snapshot);
                     stremioProviderLoadBusy = false;
                     stremioRegistryLoaded = true;
                     if (snapshot.registryError != null) stremioStatus = snapshot.registryError;
                     else if (snapshot.errors.isEmpty()) stremioStatus = null;
                     else stremioStatus = snapshot.errors.size() + " installed add-on(s) could not be refreshed. Review their status below.";
-                    onStremioProvidersChanged();
+                    onStremioProvidersChanged(providerConfigurationChanged);
                 });
             });
         } catch (RuntimeException error) {
@@ -25517,10 +26506,19 @@ public final class OrbitShellActivity extends Activity implements
         stremioProviders = snapshot.providers;
         stremioManifestByInstallationId = snapshot.manifests;
         stremioProviderErrors = snapshot.errors;
+        stremioProviderConfigurationFingerprint = snapshot.providerConfigurationFingerprint;
         stremioProvidersByProfileId.clear();
     }
 
     private void onStremioProvidersChanged() {
+        onStremioProvidersChanged(true);
+    }
+
+    private void onStremioProvidersChanged(boolean providerConfigurationChanged) {
+        if (!providerConfigurationChanged) {
+            renderStremioSettingsIfVisible();
+            return;
+        }
         invalidateHomeProviderData();
         if (titleSearchBatch != null) titleSearchBatch.close();
         titleSearchBatch = null;
@@ -25651,6 +26649,8 @@ public final class OrbitShellActivity extends Activity implements
                                     ? "Installed " + installedResult.name + "."
                                     : "Installed " + installedResult.name + ", but the installed list could not be refreshed.";
                             pendingFocusTag = "stremio_remove_" + safeExtensionTag(installedResult.installationId);
+                            OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                                    .STREMIO_PROVIDER_CONFIGURATION_CHANGED);
                             onStremioProvidersChanged();
                         } else {
                             stremioStatus = "Installed " + installedResult.name
@@ -25713,6 +26713,8 @@ public final class OrbitShellActivity extends Activity implements
                         stremioDiscoveredAddons = Collections.emptyList();
                         stremioDiscoveryStatus = null;
                         pendingFocusTag = "stremio_refresh_manifests";
+                        OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage
+                                .STREMIO_PROVIDER_CONFIGURATION_CHANGED);
                         onStremioProvidersChanged();
                     } else {
                         stremioStatus = failure == null ? "Orbit could not remove this manifest." : failure;
@@ -27161,6 +28163,56 @@ public final class OrbitShellActivity extends Activity implements
                 .show();
     }
 
+    private String sourceQualityPreferenceLabel(Profile profile) {
+        int quality = com.auras.orbit.player.SourcePreferences.quality(this, profile == null ? "" : profile.id);
+        return quality == 0 ? "Highest available" : "Up to " + quality + "p";
+    }
+
+    private String sourceServerPreferenceLabel(Profile profile) {
+        String server = com.auras.orbit.player.SourcePreferences.server(this, profile == null ? "" : profile.id);
+        return server.isEmpty() ? "Any server" : server;
+    }
+
+    private void showSourceQualityDialog(Profile profile) {
+        if (profile == null) return;
+        int[] qualities = com.auras.orbit.player.SourcePreferences.QUALITIES;
+        String[] labels = {"Highest available", "Up to 480p", "Up to 720p", "Up to 1080p", "Up to 2160p"};
+        int selected = 0;
+        for (int i = 0; i < qualities.length; i++) {
+            if (qualities[i] == com.auras.orbit.player.SourcePreferences.quality(this, profile.id)) selected = i;
+        }
+        new AlertDialog.Builder(this).setTitle("Preferred source quality")
+                .setSingleChoiceItems(labels, selected, (dialog, which) -> {
+                    Profile active = profileStore.getActiveProfile();
+                    if (active == null || !active.id.equals(profile.id)) return;
+                    com.auras.orbit.player.SourcePreferences.save(this, profile.id, qualities[which],
+                            com.auras.orbit.player.SourcePreferences.server(this, profile.id));
+                    dialog.dismiss();
+                    pendingFocusTag = "settings_source_quality";
+                    render();
+                }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void showSourceServerDialog(Profile profile) {
+        if (profile == null) return;
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(120)});
+        input.setHint("Any server");
+        input.setText(com.auras.orbit.player.SourcePreferences.server(this, profile.id));
+        new AlertDialog.Builder(this).setTitle("Preferred source server")
+                .setMessage("Enter the exact server/source name shown in Sources, or leave blank for any server.")
+                .setView(input).setPositiveButton("Save", (dialog, which) -> {
+                    Profile active = profileStore.getActiveProfile();
+                    if (active == null || !active.id.equals(profile.id)) return;
+                    com.auras.orbit.player.SourcePreferences.save(this, profile.id,
+                            com.auras.orbit.player.SourcePreferences.quality(this, profile.id),
+                            input.getText().toString());
+                    pendingFocusTag = "settings_source_server";
+                    render();
+                }).setNegativeButton("Cancel", null).show();
+    }
+
     private String subtitlePreferenceSummary(Profile profile) {
         String choice = com.auras.orbit.player.SubtitlePreferences.languageChoice(this,
                 profile == null ? null : profile.id);
@@ -27957,6 +29009,10 @@ public final class OrbitShellActivity extends Activity implements
         requestSavedTitleCatalogCards(profileId,
                 shellState == null ? null : shellState.getRoute(), titles, 0,
                 titles == null ? 0 : titles.size());
+        if (television) {
+            addHomeContinueWatchingTelevisionRail(parent, titles, profileId);
+            return;
+        }
         HorizontalScrollView scroll = new HorizontalScrollView(this);
         scroll.setHorizontalScrollBarEnabled(false);
         scroll.setFillViewport(false);
@@ -27997,6 +29053,223 @@ public final class OrbitShellActivity extends Activity implements
         scroll.addView(cards, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         parent.addView(scroll, fullWidth());
+    }
+
+    private void addHomeContinueWatchingTelevisionRail(LinearLayout parent,
+            List<SavedTitle> titles, String profileId) {
+        RecyclerView rail = new RecyclerView(this);
+        rail.setTag("home_continue_rail");
+        rail.setHorizontalScrollBarEnabled(false);
+        rail.setClipToPadding(false);
+        rail.setPadding(dp(20), dp(4), dp(20), dp(10));
+        rail.setNestedScrollingEnabled(false);
+        rail.setFocusable(false);
+        rail.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        rail.setItemAnimator(null);
+        rail.setItemViewCacheSize(orbitApplication.getTvPerformancePolicy().railCacheViews);
+        HomeContinueWatchingLayoutManager layoutManager =
+                new HomeContinueWatchingLayoutManager();
+        layoutManager.setRecycleChildrenOnDetach(true);
+        rail.setLayoutManager(layoutManager);
+        rail.setAdapter(new HomeContinueWatchingAdapter(titles, profileId));
+        parent.addView(rail, fullWidth());
+    }
+
+    private final class HomeContinueWatchingAdapter
+            extends RecyclerView.Adapter<HomeContinueWatchingViewHolder> {
+        private final List<SavedTitle> titles;
+        private final String profileId;
+        private final int cardWidthPx;
+        private final int cardGapPx;
+
+        HomeContinueWatchingAdapter(List<SavedTitle> titles, String profileId) {
+            this.titles = titles == null ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(titles));
+            this.profileId = profileId == null ? "" : profileId;
+            cardWidthPx = dp(homeContinueWatchingCardWidthDp(true));
+            cardGapPx = dp(14);
+        }
+
+        @Override public HomeContinueWatchingViewHolder onCreateViewHolder(
+                ViewGroup parent, int viewType) {
+            FrameLayout content = new FrameLayout(OrbitShellActivity.this);
+            content.setFocusable(false);
+            content.setClipChildren(false);
+            content.setClipToPadding(false);
+            RecyclerView.LayoutParams params = new RecyclerView.LayoutParams(cardWidthPx,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            params.rightMargin = cardGapPx;
+            content.setLayoutParams(params);
+            return new HomeContinueWatchingViewHolder(content);
+        }
+
+        @Override public void onBindViewHolder(HomeContinueWatchingViewHolder holder,
+                int position) {
+            try (OrbitStartupDiagnostics.Section ignored = OrbitStartupDiagnostics.beginSection(
+                    OrbitStartupDiagnostics.SectionStage.HOME_TV_CONTINUE_CARD_BIND)) {
+                clearHomeContinueWatchingHolder(holder);
+                View card;
+                if (position < titles.size()) {
+                    SavedTitle title = titles.get(position);
+                    int cardIndex = position;
+                    String focusTag = homeContinueWatchingFocusTag(title);
+                    card = homeContinueWatchingCard(title, true, cardIndex, profileId);
+                    card.setTag(focusTag);
+                    card.setFocusable(true);
+                    card.setClickable(true);
+                    card.setContentDescription(homeContinueWatchingDescription(title));
+                    View focusIndicator = card instanceof ViewGroup
+                            ? ((ViewGroup) card).findViewWithTag("home_continue_focus_bracket") : null;
+                    addFocusLift(card, 1.035f, focusIndicator);
+                    card.setOnClickListener(view ->
+                            resumeHomeContinueWatchingTitle(title, profileId));
+                    card.setOnLongClickListener(view -> {
+                        showHomeContinueWatchingActions(title, profileId, cardIndex, focusTag);
+                        return true;
+                    });
+                } else {
+                    card = homeContinueWatchingClearAllTile(true, profileId);
+                }
+                holder.content.addView(card, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                holder.boundCard = card;
+            }
+        }
+
+        @Override public void onViewRecycled(HomeContinueWatchingViewHolder holder) {
+            clearHomeContinueWatchingHolder(holder);
+            super.onViewRecycled(holder);
+        }
+
+        private void clearHomeContinueWatchingHolder(HomeContinueWatchingViewHolder holder) {
+            View card = holder.boundCard;
+            if (card != null) {
+                clearHomeContinueWatchingArtworkRequests(card);
+                card.animate().cancel();
+                card.setOnClickListener(null);
+                card.setOnLongClickListener(null);
+                card.setLongClickable(false);
+                card.setOnFocusChangeListener(null);
+                card.setOnKeyListener(null);
+                card.setTag(null);
+                card.setContentDescription(null);
+                card.setClickable(false);
+                card.setFocusable(false);
+            }
+            holder.content.setOnClickListener(null);
+            holder.content.setOnLongClickListener(null);
+            holder.content.setTag(null);
+            holder.content.setContentDescription(null);
+            holder.content.removeAllViews();
+            holder.boundCard = null;
+        }
+
+        @Override public int getItemCount() {
+            return titles.size() + (titles.isEmpty() ? 0 : 1);
+        }
+
+        int positionForFocusTag(String focusTag) {
+            if (TextUtils.isEmpty(focusTag)) return RecyclerView.NO_POSITION;
+            if (!titles.isEmpty() && "home_continue_clear_all".equals(focusTag)) {
+                return titles.size();
+            }
+            for (int index = 0; index < titles.size(); index++) {
+                if (TextUtils.equals(homeContinueWatchingFocusTag(titles.get(index)), focusTag)) {
+                    return index;
+                }
+            }
+            return RecyclerView.NO_POSITION;
+        }
+    }
+
+    private void clearHomeContinueWatchingArtworkRequests(View view) {
+        if (view instanceof ImageView) {
+            ImageView image = (ImageView) view;
+            cancelDeferredArtworkRequest(image);
+            clearPendingProviderArtworkResult(image);
+            image.setTag(null);
+            image.setImageDrawable(null);
+            return;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int index = 0; index < group.getChildCount(); index++) {
+                clearHomeContinueWatchingArtworkRequests(group.getChildAt(index));
+            }
+        }
+    }
+
+    private final class HomeContinueWatchingViewHolder extends RecyclerView.ViewHolder {
+        final FrameLayout content;
+        View boundCard;
+
+        HomeContinueWatchingViewHolder(FrameLayout content) {
+            super(content);
+            this.content = content;
+        }
+    }
+
+    private final class HomeContinueWatchingLayoutManager extends LinearLayoutManager {
+        private RecyclerView attachedRail;
+
+        HomeContinueWatchingLayoutManager() {
+            super(OrbitShellActivity.this, RecyclerView.HORIZONTAL, false);
+        }
+
+        @Override public void onAttachedToWindow(RecyclerView view) {
+            super.onAttachedToWindow(view);
+            attachedRail = view;
+        }
+
+        @Override public void onDetachedFromWindow(RecyclerView view,
+                RecyclerView.Recycler recycler) {
+            if (attachedRail == view) attachedRail = null;
+            super.onDetachedFromWindow(view, recycler);
+        }
+
+        @Override public View onInterceptFocusSearch(View focused, int direction) {
+            RecyclerView rail = attachedRail;
+            if (rail == null || !rail.isAttachedToWindow()
+                    || (direction != View.FOCUS_LEFT && direction != View.FOCUS_RIGHT)) return null;
+            View currentItem = rail.findContainingItemView(focused);
+            if (currentItem == null) return null;
+            int position = rail.getChildAdapterPosition(currentItem);
+            int itemCount = rail.getAdapter() == null ? 0 : rail.getAdapter().getItemCount();
+            if (position == RecyclerView.NO_POSITION || itemCount == 0) return null;
+
+            boolean rightToLeft = rail.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
+            int logicalStartDirection = rightToLeft ? View.FOCUS_RIGHT : View.FOCUS_LEFT;
+            int logicalEndDirection = rightToLeft ? View.FOCUS_LEFT : View.FOCUS_RIGHT;
+            int adjacentPosition = direction == logicalEndDirection ? position + 1
+                    : direction == logicalStartDirection ? position - 1
+                    : RecyclerView.NO_POSITION;
+            if (adjacentPosition < 0 || adjacentPosition >= itemCount) {
+                if (direction == logicalStartDirection && position == 0) {
+                    View homeNavigation = findTaggedView(getWindow().getDecorView(), "nav_HOME");
+                    return homeNavigation == null ? focused : homeNavigation;
+                }
+                if (direction == logicalEndDirection && position == itemCount - 1) return focused;
+                return null;
+            }
+
+            View adjacentItem = findViewByPosition(adjacentPosition);
+            if (adjacentItem == null) {
+                RecyclerView.LayoutParams params =
+                        (RecyclerView.LayoutParams) currentItem.getLayoutParams();
+                int distance = getDecoratedMeasuredWidth(currentItem)
+                        + params.leftMargin + params.rightMargin;
+                rail.scrollBy(direction == View.FOCUS_RIGHT ? distance : -distance, 0);
+                adjacentItem = findViewByPosition(adjacentPosition);
+            }
+            if (adjacentItem != null) {
+                View focusTarget = findFirstFocusable(adjacentItem);
+                if (focusTarget != null && focusTarget.isEnabled() && focusTarget.isShown()) {
+                    return focusTarget;
+                }
+            }
+            // Keep focus in the rail while RecyclerView attaches a virtualized neighbor.
+            return focused;
+        }
     }
 
     private String homeContinueWatchingFocusTag(SavedTitle title) {
@@ -28277,10 +29550,7 @@ public final class OrbitShellActivity extends Activity implements
         image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         still.addView(image, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        String artworkReference = homeContinueWatchingArtworkReference(title, profileId);
-        if (!TextUtils.isEmpty(artworkReference)) {
-            requestPosterImage(image, artworkReference, false);
-        }
+        requestHomeContinueWatchingArtwork(image, title, profileId);
 
         String episodeBadge = homeContinueWatchingEpisodeBadge(title);
         if (!episodeBadge.isEmpty()) {
@@ -28357,10 +29627,7 @@ public final class OrbitShellActivity extends Activity implements
         image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         still.addView(image, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        String artworkReference = homeContinueWatchingArtworkReference(title, profileId);
-        if (!TextUtils.isEmpty(artworkReference)) {
-            requestPosterImage(image, artworkReference, false);
-        }
+        requestHomeContinueWatchingArtwork(image, title, profileId);
 
         String episodeBadge = homeContinueWatchingEpisodeBadge(title);
         if (!episodeBadge.isEmpty()) {
@@ -28432,55 +29699,124 @@ public final class OrbitShellActivity extends Activity implements
         return card;
     }
 
-    private String homeContinueWatchingArtworkReference(SavedTitle title, String profileId) {
-        if (title == null) return "";
-        String resumeReference = title.resumeArtworkRef;
-        if (isAvailableLibraryArtworkReference(profileId, resumeReference)) return resumeReference;
-
-        String titleArtwork = homeContinueWatchingPosterReference(title, profileId,
-                title.posterUrl);
-        if (!TextUtils.isEmpty(titleArtwork)) return titleArtwork;
-        if (TextUtils.equals(title.posterUrl, title.savedPosterFallbackUrl)) return "";
-        return homeContinueWatchingPosterReference(title, profileId,
-                title.savedPosterFallbackUrl);
+    /** Resolve and decode on the bounded artwork worker, not while binding a TV card. */
+    private void requestHomeContinueWatchingArtwork(ImageView image, SavedTitle title,
+            String profileId) {
+        if (title == null || TextUtils.isEmpty(profileId)) return;
+        if (TextUtils.isEmpty(title.resumeArtworkRef) && TextUtils.isEmpty(title.posterUrl)
+                && TextUtils.isEmpty(title.savedPosterFallbackUrl)) return;
+        if (deferArtworkUntilMeasured(image,
+                () -> requestHomeContinueWatchingArtwork(image, title, profileId))) return;
+        final int width = image.getWidth();
+        final int height = image.getHeight();
+        final Object request = new Object();
+        final java.util.concurrent.atomic.AtomicBoolean binding = beginArtworkBinding(image);
+        image.setTag(request);
+        WeakReference<OrbitShellActivity> ownerRef = new WeakReference<>(this);
+        WeakReference<ImageView> imageRef = new WeakReference<>(image);
+        POSTER_EXECUTOR.submit(() -> {
+            OrbitShellActivity owner = ownerRef.get();
+            if (!binding.get() || owner == null || owner.isDestroyed() || owner.isFinishing()) return;
+            Bitmap bitmap;
+            try { bitmap = owner.loadHomeContinueWatchingArtwork(title, profileId, width, height); }
+            catch (RuntimeException invalidArtwork) { return; }
+            if (bitmap == null) return;
+            POSTER_MAIN_HANDLER.post(() -> {
+                OrbitShellActivity liveOwner = ownerRef.get();
+                ImageView target = imageRef.get();
+                if (liveOwner == null || liveOwner.isDestroyed() || liveOwner.isFinishing()
+                        || !binding.get() || target == null || target.getTag() != request) return;
+                target.setImageBitmap(bitmap);
+            });
+        });
     }
 
-    private String homeContinueWatchingPosterReference(SavedTitle title, String profileId,
-            String rawPosterUrl) {
-        if (title == null) return "";
-        String titleArtwork = rawPosterUrl == null ? "" : rawPosterUrl.trim();
-        if (isAvailableLibraryArtworkReference(profileId, titleArtwork)) return titleArtwork;
-        if (isProviderArtworkReference(titleArtwork)
-                && isProviderArtworkCacheFileAvailable(titleArtwork)) return titleArtwork;
-        if (hasHttpArtworkUrl(titleArtwork) && hasCachedArtworkVariant(titleArtwork)) {
-            return titleArtwork;
-        }
-
-        // Older progress rows may keep only the provider URL. Reuse it only when its provider
-        // artwork cache already contains the bytes; Home never performs an unauthenticated fetch.
-        if (hasHttpArtworkUrl(titleArtwork) && !TextUtils.isEmpty(profileId)
-                && !TextUtils.isEmpty(title.sourceId)) {
-            String sourceReference = providerArtworkReference(profileId, title.sourceId,
-                    titleArtwork);
-            if (isProviderArtworkCacheFileAvailable(sourceReference)) {
-                String retainedReference = providerLibraryArtworkReference(profileId,
-                        sourceReference);
-                if (!TextUtils.isEmpty(retainedReference)) {
-                    boolean accepted = PROVIDER_ARTWORK_SAVE_EXECUTOR.submit(() -> {
-                        if (retainProviderArtworkFile(profileId, sourceReference,
-                                retainedReference)) {
-                            libraryStore.compareAndSetResumeArtworkRef(profileId, title.stableId,
-                                    title.sourceId, title.updatedAt, title.resumeEpisodeId,
-                                    title.resumeEpisodeTitle, title.resumeSeason,
-                                    title.resumeEpisodeNumber, title.resumeArtworkRef,
-                                    retainedReference);
-                        }
-                    });
-                    if (accepted) return sourceReference;
+    private Bitmap loadHomeContinueWatchingArtwork(SavedTitle title, String profileId,
+            int width, int height) {
+        // Try every available local candidate before fetching a public catalog image.
+        // A stale/undecodable episode reference must not hide the title poster.
+        LinkedHashSet<String> candidates = new LinkedHashSet<>();
+        candidates.add(title.resumeArtworkRef);
+        candidates.add(title.posterUrl);
+        candidates.add(title.savedPosterFallbackUrl);
+        for (String raw : candidates) {
+            if (TextUtils.isEmpty(raw)) continue;
+            String value = raw.trim();
+            if (ArtworkRepository.isLibraryReferenceForProfile(profileId, value)) {
+                Bitmap bitmap = loadContinueReference(value, width, height);
+                if (bitmap != null) return bitmap;
+            } else if (isProviderArtworkReference(value)) {
+                // libraryReference also validates the embedded profile identity.
+                if (TextUtils.isEmpty(ArtworkRepository.libraryReference(profileId, value))) continue;
+                Bitmap bitmap = loadContinueSourceReference(profileId, value, width, height);
+                if (bitmap != null) return bitmap;
+            } else if (hasHttpArtworkUrl(value)) {
+                String source = providerArtworkReference(profileId, title.sourceId, value);
+                if (!TextUtils.isEmpty(source)) {
+                    Bitmap bitmap = loadContinueSourceReference(profileId, source, width, height);
+                    if (bitmap != null) return bitmap;
                 }
+                ArtworkRepository.Candidate tmdb = continuePublicArtworkCandidate(title, value);
+                if (tmdb != null) {
+                    String tmdbSource = ArtworkRepository.sourceReference(profileId, tmdb);
+                    Bitmap bitmap = loadContinueReference(
+                            ArtworkRepository.libraryReference(profileId, tmdbSource), width, height);
+                    if (bitmap != null) return bitmap;
+                }
+                Bitmap cached = tmdb == null ? null : findCachedArtworkVariant(value);
+                if (cached != null) return cached;
             }
         }
-        return "";
+        // A cold cache may still have a safe public TMDB title URL. Do not issue
+        // unauthenticated provider requests or send provider headers from Home.
+        for (String raw : candidates) {
+            ArtworkRepository.Candidate candidate = continuePublicArtworkCandidate(title, raw);
+            if (candidate == null) continue;
+            String sizedUrl = tmdbArtworkUrlForSlot(candidate.url(), width, height, false, false);
+            ArtworkRepository.Candidate sized = continuePublicArtworkCandidate(title, sizedUrl);
+            if (sized == null) continue;
+            byte[] bytes = ArtworkRepository.fetch(sized, MAX_PROVIDER_ARTWORK_FETCH_MS, null);
+            Bitmap bitmap = bytes == null ? null : decodeProviderArtworkBitmap(bytes, width, height);
+            if (bitmap == null) continue;
+            // Retain under the original reference so subsequent cold Home loads
+            // can find it without networking; do not overwrite episode progress.
+            ArtworkRepository.retainDownloadedBytes(getApplicationContext(), profileId,
+                    candidate, bytes, providerArtworkRetentionPins(profileId));
+            POSTER_CACHE.put(sizeAwareArtworkCacheKey(sizedUrl, width, height), bitmap);
+            return bitmap;
+        }
+        return null;
+    }
+
+    private ArtworkRepository.Candidate continuePublicArtworkCandidate(SavedTitle title,
+            String value) {
+        if (TextUtils.isEmpty(value) || TextUtils.isEmpty(title.sourceId)) return null;
+        try {
+            return ArtworkRepository.Candidate.tmdb(ArtworkRepository.Role.POSTER,
+                    title.sourceId, value);
+        } catch (IllegalArgumentException invalid) {
+            return null;
+        }
+    }
+
+    private Bitmap loadContinueSourceReference(String profileId, String source, int width, int height) {
+        String retained = ArtworkRepository.libraryReference(profileId, source);
+        if (TextUtils.isEmpty(retained)) return null;
+        Bitmap bitmap = loadContinueReference(retained, width, height);
+        if (bitmap != null) return bitmap;
+        bitmap = loadContinueReference(source, width, height);
+        if (bitmap != null) retainProviderArtworkFile(profileId, source, retained);
+        return bitmap;
+    }
+
+    private Bitmap loadContinueReference(String reference, int width, int height) {
+        if (TextUtils.isEmpty(reference) || !isAnyProviderArtworkReference(reference)) return null;
+        String key = sizeAwareArtworkCacheKey(reference, width, height);
+        Bitmap cached = POSTER_CACHE.get(key);
+        if (cached != null) return cached;
+        Bitmap bitmap = loadProviderArtworkBitmap(reference, width, height);
+        if (bitmap != null) POSTER_CACHE.put(key, bitmap);
+        return bitmap;
     }
 
     private boolean hasCachedArtworkVariant(String sourceKey) {
@@ -28574,6 +29910,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private String homeContinueWatchingRemainingLabel(SavedTitle title) {
+        if (title != null && title.isNextEpisode()) return "Next episode";
         if (title == null || title.durationMs <= 0L || title.progressMs < 0L
                 || title.progressMs >= title.durationMs) return "";
         long remainingMs = title.durationMs - title.progressMs;
@@ -28605,11 +29942,12 @@ public final class OrbitShellActivity extends Activity implements
             metadata.append(providerName);
         }
         if (metadata.length() == 0) metadata.append("Saved to this profile");
-        StringBuilder description = new StringBuilder("Resume ")
+        StringBuilder description = new StringBuilder(title.isNextEpisode() ? "Play next episode of " : "Resume ")
                 .append(title.title).append(", ").append(metadata);
         String episode = homeContinueWatchingEpisodeLabel(title);
         if (!episode.isEmpty()) description.append(", ").append(episode);
-        if (title.durationMs > 0L) {
+        if (title.isNextEpisode()) description.append(", Next episode");
+        else if (title.durationMs > 0L) {
             int percent = (int) Math.max(0L, Math.min(100L,
                     Math.round((double) title.progressMs * 100d / title.durationMs)));
             description.append(", ").append(percent).append("% watched");
@@ -29106,6 +30444,19 @@ public final class OrbitShellActivity extends Activity implements
             providerDetailsStatus = "This provider no longer supports playback. Search for another provider listing to continue.";
             return false;
         }
+        SavedTitle latest = libraryStore.getPlaybackProgress(providerDetailsProfileId, progress.stableId);
+        if (latest != null && TextUtils.equals(latest.sourceId, progress.sourceId)) {
+            progress = reconcileProviderContinuation(provider, item, latest);
+            providerDetailsResumeTitle = progress;
+            providerDetailsSavedPlaybackProgress = progress;
+            providerDetailsWatchedEpisodeIds = libraryStore.getWatchedEpisodeIds(
+                    providerDetailsProfileId, item.stableId);
+        }
+        if (progress == null || LocalLibraryStore.CONTINUATION_CAUGHT_UP.equals(progress.continuationState)) {
+            providerDetailsStatus = "Playback is complete. Choose an episode or start over from Details.";
+            providerDetailsResumeTitle = null;
+            return false;
+        }
         if (item.kind == MediaKind.MOVIE) {
             if (!hasProviderLinkPayload(item, null)) {
                 providerDetailsStatus = "The current movie listing has no provider playback payload. Search for another listing to resume.";
@@ -29220,8 +30571,16 @@ public final class OrbitShellActivity extends Activity implements
             com.auras.orbit.providers.MediaItem item,
             com.auras.orbit.providers.MediaItem.EpisodeItem episode,
             boolean startOver) {
+        if (!startOver && item != null && episode != null && libraryStore != null
+                && TextUtils.equals(providerDetailsProfileId, selectedProfileId)
+                && providerDetailsProvider != null) {
+            long exact = libraryStore.getEpisodeResumePosition(providerDetailsProfileId,
+                    item.stableId, providerDetailsProvider.descriptor().id, episode.stableId);
+            if (exact > 0L) return exact;
+        }
         SavedTitle progress = providerDetailsSavedPlaybackProgress;
         if (progress == null || item == null
+                || LocalLibraryStore.CONTINUATION_CAUGHT_UP.equals(progress.continuationState)
                 || !TextUtils.equals(progress.stableId, item.stableId)
                 || !TextUtils.equals(providerDetailsProfileId, selectedProfileId)) return 0L;
         return ProviderTitlePlaybackState.startPositionMs(item,

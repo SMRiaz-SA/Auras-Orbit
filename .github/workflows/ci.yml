@@ -36,6 +36,11 @@ jobs:
       timeout-minutes: 20
       run: .\gradlew.bat test :library:jvmTest --no-daemon --console=plain --stacktrace --info --max-workers=2
 
+    - name: Verify desktop plugin runtime
+      timeout-minutes: 20
+      shell: pwsh
+      run: .\gradlew.bat :desktop-app:verifyDesktopRuntime --no-daemon --console=plain --stacktrace --max-workers=2
+
     - name: Run native tests
       timeout-minutes: 10
       run: .\gradlew.bat :desktop-app:nativeTest --no-daemon --console=plain --stacktrace --max-workers=2

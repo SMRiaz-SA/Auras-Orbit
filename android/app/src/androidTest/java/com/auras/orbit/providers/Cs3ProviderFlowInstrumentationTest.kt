@@ -47,6 +47,7 @@ import com.auras.orbit.profile.LocalProfileStore
 import com.auras.orbit.profile.ProviderSelectionStore
 import com.auras.orbit.ui.OrbitShellActivity
 import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.AudioFile
 import com.lagradost.cloudstream3.actions.VideoClickActionHolder
 import com.lagradost.cloudstream3.actions.temp.fcast.FcastAction
 import com.lagradost.cloudstream3.actions.temp.fcast.FcastManager
@@ -153,6 +154,7 @@ class Cs3ProviderFlowInstrumentationTest {
     private var expectedPlaybackProviderId: String? = null
     private var playbackProgressSnapshot: Map<PlaybackProgressKey, ContentValues> = emptyMap()
     private var savedTitleSnapshot: Map<PlaybackProgressKey, ContentValues> = emptyMap()
+    private var episodeWatchStateSnapshot: List<ContentValues> = emptyList()
     private var collectionSnapshot: List<ContentValues> = emptyList()
     private var collectionMembershipSnapshot: List<ContentValues> = emptyList()
     private lateinit var recentSearchSnapshot: List<ContentValues>
@@ -226,6 +228,7 @@ class Cs3ProviderFlowInstrumentationTest {
         librarySnapshot = snapshotLibraryFiles()
         playbackProgressSnapshot = snapshotLibraryRows("playback_progress")
         savedTitleSnapshot = snapshotLibraryRows("saved_titles")
+        episodeWatchStateSnapshot = snapshotLibraryTable("episode_watch_states")
         collectionSnapshot = snapshotLibraryTable("collections")
         collectionMembershipSnapshot = snapshotLibraryTable("collection_memberships")
         recentSearchSnapshot = snapshotLibraryTable("recent_searches")
@@ -704,6 +707,38 @@ class Cs3ProviderFlowInstrumentationTest {
             SECONDARY_SHELF_A_TITLE to "$SECONDARY_MOVIE_G_TITLE, from $SECONDARY_PROVIDER_NAME",
             SECONDARY_SHELF_B_TITLE to "$SECONDARY_MOVIE_H_TITLE, from $SECONDARY_PROVIDER_NAME",
         )
+        if (isTelevision) {
+            // First-page catalog loading is deliberately bounded. Exercise the
+            // actual TV continuation action for each provider before asserting
+            // the full catalog order.
+            for ((providerId, shelfTitle) in listOf(
+                selectedProviderIds[0] to SHELF_B_TITLE,
+                selectedProviderIds[1] to SECONDARY_SHELF_B_TITLE,
+            )) {
+                val key = "home:provider:$providerId:continuation"
+                await("TV initial catalog or continuation row appears for $providerId") {
+                    tvHomeRows(activity).any { it.key == key || it.title == shelfTitle }
+                }
+                if (tvHomeRows(activity).none { it.title == shelfTitle }) {
+                    scrollTvHomeToRow(activity, key)
+                    val tag = "home_provider_continuation_$providerId"
+                    await("TV continuation is visible and focusable for $providerId") {
+                        onMain {
+                            val control = findTagged(activity, tag)
+                            control != null && control.isShown && control.isFocusable && control.isEnabled
+                        }
+                    }
+                    onMain {
+                        assertTrue("remote can focus the catalog continuation",
+                            findTagged(activity, tag)!!.requestFocus())
+                    }
+                    instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+                    await("remote activation loads the next catalog $shelfTitle") {
+                        tvHomeRows(activity).any { it.title == shelfTitle }
+                    }
+                }
+            }
+        }
         await("ordered fixture movie shelves must arrive on Home",
             failureDetails = {
                 homeFeedFailureSummary(activity, profileId, selectedProviderIds, provider,
@@ -758,23 +793,27 @@ class Cs3ProviderFlowInstrumentationTest {
                 scrollTvHomeToRow(activity, shelfRows[index].position)
                 await("TV Home must lay out the $title header and card", failureDetails = {
                     homeFeedFailureSummary(activity, profileId, selectedProviderIds, provider,
-                        secondaryProvider)
+                        secondaryProvider) + "; shelf=" + tvShelfViewDiagnostics(activity, shelfRows[index].position)
                 }) {
-                    isVisibleLaidOut(findText(activity, title))
-                        && isVisibleLaidOut(findProviderHomeShelfCard(activity, description))
+                    tvVisibleShelfCard(activity, shelfRows[index].position, title, description) != null
                 }
-                val card = findProviderHomeShelfCard(activity, description)
+                val card = onMain {
+                    tvVisibleShelfCard(activity, shelfRows[index].position, title, description)
+                }
                     ?: throw AssertionError("TV Home shelf card must render: $description")
                 val renderedCardDescription = card.contentDescription?.toString()
                     ?: throw AssertionError("TV Home shelf card must expose an accessibility description")
                 assertTrue("TV Home shelf card attribution must match the expected provider",
-                    renderedCardDescription.startsWith(description))
+                    matchesExactShelfDescription(renderedCardDescription, description))
                 assertEquals("each fixture shelf card keeps its adapter position in the rail",
                     0, recyclerAdapterPosition(card))
                 if (title == SHELF_A_TITLE) captureScreenshot("home.png", listOf(
                     SHELF_A_TITLE,
                     renderedCardDescription,
                 ))
+                if (title == SHELF_B_TITLE) {
+                    captureScreenshot("home-reattached-shelf-b.png", listOf(title, renderedCardDescription))
+                }
                 if (title == SECONDARY_SHELF_A_TITLE) {
                     captureScreenshot("home-second-provider-rail.png", listOf(
                         SECONDARY_SHELF_A_TITLE,
@@ -850,47 +889,56 @@ class Cs3ProviderFlowInstrumentationTest {
             "Resume Atlas of Ash, SERIES · $FIXTURE_PROVIDER_NAME, S1 · E09 · A Map of Stars, " +
                 "77% watched, 14 min left",
         )
-        await("Home must render all eight deterministic mockup Continue Watching rows") {
-            continueWatchingDescriptions.all { findContentDescription(activity, it) != null }
+        if (isTelevision) {
+            assertVirtualizedContinueWatching(activity, continueWatchingDescriptions, providerId)
+        } else {
+            await("Home must render all eight deterministic mockup Continue Watching rows") {
+                continueWatchingDescriptions.all { findContentDescription(activity, it) != null }
+            }
+            assertTrue("Continue Watching accessibility labels show a provider name, never an opaque provider ID",
+                continueWatchingDescriptions.none { it.contains(providerId) })
+            bringIntoView(continueWatchingHeading)
+            val continueCardViews = continueWatchingDescriptions.map { description ->
+                findContentDescription(activity, description)
+                    ?: throw AssertionError("Continue Watching card must be visible to Orbit's view tree: $description")
+            }
+            bringIntoView(continueCardViews.first())
+            val visibleContinueCards = continueCardViews.count { view ->
+                val rect = Rect()
+                view.getGlobalVisibleRect(rect) && rect.width() >= view.width * 0.98f
+            }
+            if (!isTelevision) {
+                val expectedPhoneCardWidthPx = Math.round(
+                    176f * activity.resources.displayMetrics.density)
+                assertEquals("phone Continue Watching matches the accepted 176dp episode-card width",
+                    expectedPhoneCardWidthPx, continueCardViews.first().width)
+            }
+            val continueCards = continueCardViews.first().parent as ViewGroup
+            val continueRail = continueCards.parent as HorizontalScrollView
+            val firstContinueCard = continueCardViews.first()
+            val continueCardGapPx =
+                (firstContinueCard.layoutParams as ViewGroup.MarginLayoutParams).rightMargin
+            val usableContinueRailWidthPx = continueRail.width - continueCards.paddingLeft
+            val expectedVisibleContinueCards = maxOf(1,
+                (usableContinueRailWidthPx + continueCardGapPx)
+                    / (firstContinueCard.width + continueCardGapPx))
+            assertEquals("Continue Watching fills every complete card that fits the phone or TV rail",
+                expectedVisibleContinueCards, visibleContinueCards)
+            assertEquals("the local profile holds all eight mockup Continue Watching titles", 8,
+                application.localLibraryStore.getContinueWatching(profileId, 8).count {
+                    it.stableId in FIXTURE_CONTINUE_TITLE_IDS
+                })
+            captureScreenshot("home-continue-watching-populated.png",
+                listOf("Continue Watching") + continueWatchingDescriptions.take(expectedVisibleContinueCards))
+            bringIntoView(continueCardViews.last())
+            captureScreenshot("home-continue-watching-tail.png",
+                continueWatchingDescriptions.takeLast(expectedVisibleContinueCards))
+
         }
-        assertTrue("Continue Watching accessibility labels show a provider name, never an opaque provider ID",
-            continueWatchingDescriptions.none { it.contains(providerId) })
-        bringIntoView(continueWatchingHeading)
-        val continueCardViews = continueWatchingDescriptions.map { description ->
-            findContentDescription(activity, description)
-                ?: throw AssertionError("Continue Watching card must be visible to Orbit's view tree: $description")
-        }
-        bringIntoView(continueCardViews.first())
-        val visibleContinueCards = continueCardViews.count { view ->
-            val rect = Rect()
-            view.getGlobalVisibleRect(rect) && rect.width() >= view.width * 0.98f
-        }
-        if (!isTelevision) {
-            val expectedPhoneCardWidthPx = Math.round(
-                176f * activity.resources.displayMetrics.density)
-            assertEquals("phone Continue Watching matches the accepted 176dp episode-card width",
-                expectedPhoneCardWidthPx, continueCardViews.first().width)
-        }
-        val continueCards = continueCardViews.first().parent as ViewGroup
-        val continueRail = continueCards.parent as HorizontalScrollView
-        val firstContinueCard = continueCardViews.first()
-        val continueCardGapPx =
-            (firstContinueCard.layoutParams as ViewGroup.MarginLayoutParams).rightMargin
-        val usableContinueRailWidthPx = continueRail.width - continueCards.paddingLeft
-        val expectedVisibleContinueCards = maxOf(1,
-            (usableContinueRailWidthPx + continueCardGapPx)
-                / (firstContinueCard.width + continueCardGapPx))
-        assertEquals("Continue Watching fills every complete card that fits the phone or TV rail",
-            expectedVisibleContinueCards, visibleContinueCards)
         assertEquals("the local profile holds all eight mockup Continue Watching titles", 8,
             application.localLibraryStore.getContinueWatching(profileId, 8).count {
                 it.stableId in FIXTURE_CONTINUE_TITLE_IDS
             })
-        captureScreenshot("home-continue-watching-populated.png",
-            listOf("Continue Watching") + continueWatchingDescriptions.take(expectedVisibleContinueCards))
-        bringIntoView(continueCardViews.last())
-        captureScreenshot("home-continue-watching-tail.png",
-            continueWatchingDescriptions.takeLast(expectedVisibleContinueCards))
 
         onMain {
             val libraryNav = findTagged(activity, "nav_LIBRARY")
@@ -1592,31 +1640,19 @@ class Cs3ProviderFlowInstrumentationTest {
             provider.allowFirstLinkCallback.countDown()
             assertTrue("the player receives its first source while the provider is still resolving",
                 provider.firstLinkCallbackDelivered.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS))
-            await(
-                "the first provider candidate starts playback while link resolution continues",
-                PROGRESSIVE_PLAYBACK_TEST_TIMEOUT_MS,
-                failureDetails = {
-                    val request = readField(playerActivity, "request") as? PlaybackRequest
-                    val current = readField(playerActivity, "currentSource") as? PlaybackRequest.Source
-                    val playback = readField(playerActivity, "player") as? Player
-                    "requestSources=${request?.sources?.size} " +
-                        "defaultSourceId=${request?.defaultSourceId} currentUri=${current?.uri} " +
-                        "isPlaying=${playback?.isPlaying} linkCalls=${provider.linkCalls}"
-                },
-            ) {
-                val request = readField(playerActivity, "request") as? PlaybackRequest
-                val current = readField(playerActivity, "currentSource") as? PlaybackRequest.Source
-                val playback = readField(playerActivity, "player") as? Player
-                request != null && request.sources.size == 1
-                    && request.defaultSourceId == "provider-source-0"
-                    && current?.uri == selectedSourceUrl
-                    && playback?.isPlaying == true
+            await("the first compatible source enables Skip Loading without preparing video") {
+                onMain {
+                    val skip = readField(playerActivity, "skipLinkLoadingButton") as? android.widget.Button
+                    skip?.isEnabled == true && skip.text.toString() == "Skip Loading (1)"
+                        && readField(playerActivity, "request") == null
+                        && readField(playerActivity, "player") == null
+                }
             }
         } finally {
             provider.allowFirstLinkCallback.countDown()
             provider.allowLinkResolutionReturn.countDown()
         }
-        await("the player merges remaining safe links and completes the provider lookup",
+        await("the player starts with the complete discovered source list",
             failureDetails = {
                 onMain {
                     val request = readField(playerActivity, "request") as? PlaybackRequest
@@ -1880,6 +1916,7 @@ class Cs3ProviderFlowInstrumentationTest {
             val lateSubtitleUrl = mediaServer!!.url("captions.en.vtt")
             val provider = FixtureSeriesApi(firstSourceUrl, selectedSourceUrl, queriedSourceUrl,
                 pauseAfterFirstLinkCallback = true, lateSubtitleUrl = lateSubtitleUrl,
+                emitExactDuplicateFirstLink = true,
                 hlsFailureSourceUrl = hlsFailureSourceUrl,
                 secondHlsFailureSourceUrl = secondHlsFailureSourceUrl)
             episodeProgressiveFixture = provider
@@ -2008,64 +2045,23 @@ class Cs3ProviderFlowInstrumentationTest {
             assertTrue("the provider must publish its first candidate while loadLinks is still active",
                 provider.firstLinkCallbackDelivered.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS))
             try {
-                val firstManifest = mediaServer!!.awaitRequest(
-                    "/failing-source.m3u8", PROGRESSIVE_PLAYBACK_TEST_TIMEOUT_MS)
-                assertNotNull("ExoPlayer must request the first candidate while loadLinks is active; " +
-                    "requests=${mediaServer!!.requests()} serverFailure=${mediaServer!!.failure()}",
-                    firstManifest)
-                assertEquals("ExoPlayer must receive the deterministic HLS manifest",
-                    200, firstManifest!!.status)
-                val firstFailedSegment = mediaServer!!.awaitRequest(
-                    "/segment-403.ts", PROGRESSIVE_PLAYBACK_TEST_TIMEOUT_MS)
-                assertNotNull("the first HLS segment request must reach the local fixture",
-                    firstFailedSegment)
-                assertEquals("the deterministic HLS media chunk must fail with HTTP 403",
-                    403, firstFailedSegment!!.status)
-                await("the real ExoPlayer HTTP failure must enter progressive source failover",
-                    PROGRESSIVE_PLAYBACK_TEST_TIMEOUT_MS) {
+                await("the first episode candidate enables Skip Loading without preparing video") {
                     onMain {
-                        val request = readField(playerActivity, "request") as? PlaybackRequest
-                        val playback = readField(playerActivity, "player") as? Player
-                        val current = readField(playerActivity, "currentSource") as? PlaybackRequest.Source
-                        request != null && request.sources.size == 1
-                            && request.sources[0].uri == hlsFailureSourceUrl
-                            && current?.id == "provider-source-0"
-                            && playback?.playerError != null
-                            && readField(playerActivity, "sourceFailoverPending") == true
-                            && ((readField(playerActivity, "statusView") as? TextView)
-                                ?.text?.toString()?.contains("Still looking for links") == true)
-                            && !playerActivity.isFinishing
+                        val skip = readField(playerActivity, "skipLinkLoadingButton") as? android.widget.Button
+                        skip?.isEnabled == true && skip.text.toString() == "Skip Loading (1)"
+                            && readField(playerActivity, "request") == null
+                            && readField(playerActivity, "player") == null
                     }
                 }
-                assertTrue("the provider must remain unresolved after its first candidate fails",
-                    provider.completedLinkCallbacks.isEmpty())
-                val failedSource = onMain {
-                    readField(playerActivity, "currentSource") as PlaybackRequest.Source
-                }
-                val failedSourceHooks = failedSource.cs3PlaybackHooks
-                val firstSourceRequestsBeforeLateSubtitle = mediaServer!!.requests()
-                    .count { it.path == "/first-source.mp4" }
+                assertTrue("the first candidate has not opened a stream during discovery",
+                    mediaServer!!.requests().none { it.path == "/failing-source.m3u8" })
                 provider.allowLinkResolutionReturn.countDown()
-                assertTrue("the provider must publish the late subtitle before its next link",
+                assertTrue("the provider publishes the late subtitle before its next link",
                     provider.lateSubtitleCallbackDelivered.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS))
-                await("a subtitle-only callback must preserve the failed source and pending failover") {
-                    onMain {
-                        val request = readField(playerActivity, "request") as? PlaybackRequest
-                        val source = request?.sources?.firstOrNull { it.id == "provider-source-0" }
-                        val current = readField(playerActivity, "currentSource")
-                            as? PlaybackRequest.Source
-                        val playback = readField(playerActivity, "player") as? Player
-                        val firstSourceRequests = mediaServer!!.requests()
-                            .count { it.path == "/first-source.mp4" }
-                        source === failedSource && source.subtitles.size == 1
-                            && source.cs3PlaybackHooks === failedSourceHooks
-                            && readField(playerActivity, "sourceFailoverPending") == true
-                            && current === failedSource
-                            && playback?.currentMediaItem?.mediaId == "provider-source-0"
-                            && firstSourceRequests == firstSourceRequestsBeforeLateSubtitle
-                    }
-                }
-                assertTrue("the provider must remain unresolved until the next link callback is released",
+                assertTrue("no source is prepared during subtitle discovery",
+                    onMain { readField(playerActivity, "request") == null
+                        && readField(playerActivity, "player") == null })
+                assertTrue("the provider remains unresolved until the next link is released",
                     provider.completedLinkCallbacks.isEmpty())
             } finally {
                 provider.allowLinkResolutionReturn.countDown()
@@ -2084,12 +2080,12 @@ class Cs3ProviderFlowInstrumentationTest {
             assertEquals("the provider link lookup remains non-casting",
                 listOf(false), provider.castingRequests)
 
-            await("the new highest-priority source must receive the pending failover",
+            await("the complete source list must recover from failed higher-priority sources",
                 PROGRESSIVE_PLAYBACK_TEST_TIMEOUT_MS) {
                 val request = readField(playerActivity, "request") as? PlaybackRequest
                 val playback = readField(playerActivity, "player") as? Player
                 val current = readField(playerActivity, "currentSource") as? PlaybackRequest.Source
-                request != null && request.defaultSourceId == "provider-source-0"
+                request != null && request.defaultSourceId == "provider-source-2"
                     && current?.id == "provider-source-1"
                     && playback != null && playback.playbackState == Player.STATE_READY && playback.isPlaying
                     && readField(playerActivity, "sourcesDialog") == null
@@ -2100,11 +2096,15 @@ class Cs3ProviderFlowInstrumentationTest {
                 detailsItem.stableId, request.media.stableId)
             assertEquals("the deferred player request keeps the tapped episode identity",
                 selectedEpisode.stableId, request.episode.id)
-            assertEquals("the initial playback default remains stable as higher quality arrives",
-                "provider-source-0", request.defaultSourceId)
+            assertEquals("the completed discovery selects the highest-quality candidate",
+                "provider-source-2", request.defaultSourceId)
             assertEquals("all safe episode links remain available in provider quality order",
                 listOf("provider-source-2", "provider-source-0", "provider-source-1"),
                 request.sources.map { it.id })
+            val firstSourceAudio = request.sources.single { it.id == "provider-source-0" }
+                .audioTracks.single()
+            assertTrue("duplicate callbacks with nullable audio headers remain safe and unique",
+                firstSourceAudio.headers.isEmpty())
             assertEquals("the query-bearing provider link keeps its source attribution and URI",
                 listOf(queriedSourceUrl, hlsFailureSourceUrl, selectedSourceUrl),
                 request.sources.map { it.uri })
@@ -2112,6 +2112,10 @@ class Cs3ProviderFlowInstrumentationTest {
                 readField(playerActivity, "sourcesDialog") == null)
             assertNotNull("the failover source must be requested after the first source fails",
                 mediaServer!!.awaitRequest("/selected-source.mp4", PROGRESSIVE_PLAYBACK_TEST_TIMEOUT_MS))
+            assertTrue("the first HLS mirror was attempted only after discovery",
+                mediaServer!!.requests().any { it.path == "/failing-source.m3u8" && it.status == 200 })
+            assertTrue("the HLS mirror failed with the expected HTTP status",
+                mediaServer!!.requests().any { it.path == "/segment-403.ts" && it.status == 403 })
             val activeSource = readField(playerActivity, "currentSource") as PlaybackRequest.Source
             val activeSourceCaption = onMain {
                 (readField(playerActivity, "infoView") as TextView).text.toString()
@@ -2145,6 +2149,13 @@ class Cs3ProviderFlowInstrumentationTest {
             assertEquals("the first player teardown must restore the exact Library baseline",
                 libraryRuntimeSnapshot.digest, snapshotLibraryLogicalState().digest)
 
+            // Reopening now uses the complete cache. Explicitly invalidate it to exercise
+            // a fresh extraction against the changed, intentionally all-failing provider.
+            val registered = readField(activity, "providerDetailsProvider") as MediaProvider
+            val coordinator = (target.applicationContext as OrbitApplication).getProviderOperationCoordinator()
+            assertNotNull("completed discovery is reusable for the exact registered episode",
+                coordinator.cachedPlaybackOutcome(registered, profileId, FIXTURE_EPISODE_DATA, true))
+            coordinator.playbackLinkCache().invalidate(registered, profileId, FIXTURE_EPISODE_DATA)
             provider.allFailingNextCall = true
             val manifestsBeforeTerminalAttempt = mediaServer!!.requests().count {
                 (it.path == "/failing-source.m3u8" || it.path == "/failing-source-2.m3u8")
@@ -3693,6 +3704,7 @@ class Cs3ProviderFlowInstrumentationTest {
                     playbackProgressSnapshot, "pre-existing playback rows must be restored")
                 restoreLibraryTableSnapshot(database, "saved_titles", currentSavedTitleRows,
                     savedTitleSnapshot, "pre-existing saved-title rows must be restored")
+                restoreLibraryTableSnapshot(database, "episode_watch_states", episodeWatchStateSnapshot)
                 restoreLibraryTableSnapshot(database, "collections", collectionSnapshot)
                 restoreLibraryTableSnapshot(database, "collection_memberships", collectionMembershipSnapshot)
             }
@@ -3794,9 +3806,10 @@ class Cs3ProviderFlowInstrumentationTest {
         val row = tvHomeRow(activity, title)
             ?: throw AssertionError("TV Home adapter must contain shelf row $title")
         scrollTvHomeToRow(activity, row.position)
-        await(description) {
-            isVisibleLaidOut(findText(activity, title))
-                && isVisibleLaidOut(findProviderHomeShelfCard(activity, cardDescription))
+        await(description, failureDetails = {
+            tvShelfViewDiagnostics(activity, row.position)
+        }) {
+            tvVisibleShelfCard(activity, row.position, title, cardDescription) != null
         }
     }
 
@@ -3999,13 +4012,163 @@ class Cs3ProviderFlowInstrumentationTest {
     private fun findText(activity: OrbitShellActivity, text: String): TextView? =
         findView(activity.window.decorView) { it is TextView && it.text?.toString() == text } as? TextView
 
+    private fun matchesFixtureDescription(actual: String?, expected: String): Boolean {
+        if (actual == expected) return true
+        if (actual == null) return false
+        val separator = expected.lastIndexOf(", from ")
+        if (separator < 0) return false
+        val title = expected.substring(0, separator)
+        val provider = expected.substring(separator + 2)
+        // Current poster accessibility labels include kind, optional year and
+        // rating. Preserve exact title and provider identity when matching them.
+        val middle = actual.removePrefix("$title, ")
+        if (middle == actual) return false
+        val context = middle.indexOf(", $provider")
+        if (context < 0) return false
+        val metadata = middle.substring(0, context)
+        val suffix = middle.substring(context + 2)
+        return metadata.substringBefore(", ") in setOf("Movie", "Series", "Live", "Other")
+            && (suffix == provider || suffix == "$provider, Hold Select to save with Save & organize")
+    }
+
     private fun findContentDescription(activity: OrbitShellActivity, description: String): View? =
-        findView(activity.window.decorView) { it.contentDescription?.toString() == description }
+        findView(activity.window.decorView) {
+            matchesFixtureDescription(it.contentDescription?.toString(), description)
+        }
 
     private fun findProviderHomeShelfCard(activity: OrbitShellActivity, descriptionPrefix: String): View? =
         findView(activity.window.decorView) {
-            it.contentDescription?.toString()?.startsWith(descriptionPrefix) == true
+            val actual = it.contentDescription?.toString()
+            actual?.startsWith(descriptionPrefix) == true
+                || matchesFixtureDescription(actual, descriptionPrefix)
         }
+
+    // Look within the attached row at the expected adapter position.
+    // Keep the exact shelf title, attributed card, layout and visibility checks.
+    private fun matchesExactShelfDescription(actual: String?, expected: String): Boolean =
+        matchesFixtureDescription(actual, expected)
+            || actual == "$expected, Hold Select to save with Save & organize"
+
+    private fun attachedTvShelf(activity: OrbitShellActivity, position: Int): View? {
+        val viewport = readField(activity, "homeFeedRowsViewport") as? RecyclerView ?: return null
+        val row = viewport.findViewHolderForAdapterPosition(position) ?: return null
+        if (row.bindingAdapterPosition != position) return null
+        return row.itemView
+    }
+
+    private fun hasOnScreenGeometry(view: View?): Boolean {
+        if (view == null || !view.isShown || !view.isAttachedToWindow
+                || view.width <= 0 || view.height <= 0) return false
+        val visible = Rect()
+        return view.getGlobalVisibleRect(visible) && !visible.isEmpty
+    }
+
+    private fun isOnScreenLaidOut(view: View?): Boolean =
+        isVisibleLaidOut(view) && hasOnScreenGeometry(view)
+
+    private fun tvVisibleShelfCard(
+        activity: OrbitShellActivity,
+        position: Int,
+        title: String,
+        description: String,
+    ): View? {
+        val row = attachedTvShelf(activity, position) ?: return null
+        if (!isOnScreenLaidOut(row)) return null
+        // Cached row children can retain valid, visible bounds after reattachment
+        // while View.isLaidOut() is false (no new child layout was necessary).
+        // Verify the current laid-out row and the header's exact text and
+        // actual on-screen geometry; the poster itself must still be laid out.
+        val header = findView(row) {
+            it is TextView && it.text?.toString() == title && hasOnScreenGeometry(it)
+        } ?: return null
+        if (!hasOnScreenGeometry(header)) return null
+        return findView(row) {
+            matchesExactShelfDescription(it.contentDescription?.toString(), description)
+                && isOnScreenLaidOut(it) && recyclerAdapterPosition(it) == 0
+        }
+    }
+
+    private fun tvShelfViewDiagnostics(activity: OrbitShellActivity, position: Int): String = onMain {
+        val row = attachedTvShelf(activity, position) ?: return@onMain "row=$position not attached"
+        val details = ArrayList<String>()
+        fun visit(view: View) {
+            if (view is TextView || view.contentDescription != null || view.tag != null) {
+                val visible = Rect()
+                val onscreen = view.getGlobalVisibleRect(visible)
+                details.add("tag=${view.tag} text=${(view as? TextView)?.text} " +
+                    "description=${view.contentDescription} shown=${view.isShown} " +
+                    "laidOut=${view.isLaidOut} size=${view.width}x${view.height} " +
+                    "onscreen=$onscreen rect=$visible position=${recyclerAdapterPosition(view)}")
+            }
+            if (view is ViewGroup) for (index in 0 until view.childCount) visit(view.getChildAt(index))
+        }
+        visit(row)
+        "row=$position ${details.joinToString(" | ")}"
+    }
+
+    private fun assertVirtualizedContinueWatching(
+        activity: OrbitShellActivity,
+        descriptions: List<String>,
+        providerId: String,
+    ) {
+        await("TV Continue Watching rail is attached with every title and Clear All") {
+            val rail = findTagged(activity, "home_continue_rail") as? RecyclerView
+            rail != null && rail.isAttachedToWindow &&
+                rail.adapter?.itemCount == descriptions.size + 1
+        }
+        val rail = onMain { findTagged(activity, "home_continue_rail") as RecyclerView }
+        val manager = onMain { rail.layoutManager as LinearLayoutManager }
+        assertEquals("TV Continue Watching uses horizontal virtualization",
+            RecyclerView.HORIZONTAL, manager.orientation)
+        fun cardAt(position: Int): View? {
+            val holder = rail.findViewHolderForAdapterPosition(position) ?: return null
+            return findView(holder.itemView) {
+                it.contentDescription?.toString() == descriptions[position]
+            }
+        }
+        fun fullCardAt(position: Int): Boolean {
+            val card = cardAt(position) ?: return false
+            val visible = Rect()
+            return card.isShown && card.isAttachedToWindow && card.width > 0 && card.height > 0 &&
+                card.getGlobalVisibleRect(visible) && visible.width() >= card.width * 0.98f
+        }
+        onMain { manager.scrollToPositionWithOffset(0, 0) }
+        await("first TV Continue Watching card is fully visible") { fullCardAt(0) }
+        val expectedVisible = onMain {
+            val holder = rail.findViewHolderForAdapterPosition(0)!!
+            val first = cardAt(0)!!
+            val gap = (holder.itemView.layoutParams as ViewGroup.MarginLayoutParams).rightMargin
+            minOf(descriptions.size, maxOf(1,
+                (rail.width - rail.paddingLeft + gap) / (first.width + gap)))
+        }
+        await("TV Continue Watching fills every complete card that fits the rail") {
+            descriptions.indices.count { fullCardAt(it) } == expectedVisible
+        }
+        captureScreenshot("home-continue-watching-populated.png",
+            listOf("Continue Watching") + descriptions.take(expectedVisible))
+        // Virtualized cards need not exist simultaneously. Visit every adapter
+        // position and verify the full real card label, including provider.
+        descriptions.forEachIndexed { index, expected ->
+            onMain { manager.scrollToPositionWithOffset(index, 0) }
+            await("TV Continue Watching card $index has its exact label and visible geometry") {
+                fullCardAt(index)
+            }
+            onMain {
+                val actual = cardAt(index)?.contentDescription?.toString()
+                assertEquals("Continue Watching title/order/metadata are preserved", expected, actual)
+                assertFalse("Continue Watching label must not expose provider ID",
+                    actual!!.contains(providerId))
+            }
+        }
+        val tail = onMain { descriptions.indices.filter { fullCardAt(it) }.map { descriptions[it] } }
+        assertTrue("tail viewport includes the final saved title", descriptions.last() in tail)
+        captureScreenshot("home-continue-watching-tail.png", tail)
+        onMain { manager.scrollToPositionWithOffset(descriptions.size, 0) }
+        await("Clear All remains available after the final saved title") {
+            val clear = rail.findViewWithTag<View>("home_continue_clear_all")
+            clear != null && hasOnScreenGeometry(clear)
+        }
+    }
 
     private fun findAncestorRecyclerView(view: View): RecyclerView? {
         var parent = view.parent
@@ -4376,6 +4539,7 @@ class Cs3ProviderFlowInstrumentationTest {
         private val episodeData: String = FIXTURE_EPISODE_DATA,
         private val pauseAfterFirstLinkCallback: Boolean = false,
         private val lateSubtitleUrl: String = "",
+        private val emitExactDuplicateFirstLink: Boolean = false,
         private val hlsFailureSourceUrl: String = "",
         private val secondHlsFailureSourceUrl: String = "",
     ) : MainAPI() {
@@ -4451,6 +4615,9 @@ class Cs3ProviderFlowInstrumentationTest {
                 if (hlsFailureSourceUrl.isNotBlank()) 1440 else 360,
                 hlsFailureSourceUrl.isNotBlank(), emptyMap(), null,
             )
+            if (emitExactDuplicateFirstLink) {
+                first.audioTracks = listOf(AudioFile(selectedSourceUrl))
+            }
             val selected = ExtractorLink(
                 "Loopback fixture", "Fixture MP4 1080p", selectedSourceUrl, "", 1080,
                 false, emptyMap(), null,
@@ -4473,6 +4640,7 @@ class Cs3ProviderFlowInstrumentationTest {
                 }
                 emittedLinkUrls.add(link.url)
                 callback(link)
+                if (index == 0 && emitExactDuplicateFirstLink) callback(link)
                 if (index == 0) {
                     firstLinkCallbackDelivered.countDown()
                     if (pauseAfterFirstLinkCallback) {

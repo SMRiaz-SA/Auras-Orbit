@@ -21,12 +21,29 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import com.auras.orbit.performance.OrbitStartupDiagnostics;
 
 /** Bounded worker pool for independent provider calls. Snapshots always retain caller source order. */
 public final class ProviderOperationCoordinator implements AutoCloseable {
     /** Bound aggregate provider fan-out before allocating or iterating caller collections. */
     public static final int MAX_PROVIDERS_PER_BATCH = 256;
     private final DetailsRequestSingleFlight<MediaItem> detailsSingleFlight = new DetailsRequestSingleFlight<>();
+    private final PlaybackLinkCache playbackLinks = new PlaybackLinkCache();
+    public PlaybackLinkCache playbackLinkCache() { return playbackLinks; }
+
+    public ProviderOutcome<ProviderLinkResult> cachedPlaybackOutcome(MediaProvider provider,
+            String profile, String payload, boolean completeOnly) {
+        if (closed) return null;
+        synchronized (providerCallMonitor) {
+            if (!providerCallAdmissionOpen || blockedPluginCalls.contains(provider.owningPluginId())) return null;
+        }
+        ProviderLinkResult value = playbackLinks.get(provider, profile, payload,
+                android.os.SystemClock.elapsedRealtime(), completeOnly);
+        return value == null ? null : new ProviderOutcome<>(provider.descriptor(), 0, 0,
+                value.resolved ? ProviderOutcome.Status.SUCCESS : ProviderOutcome.Status.LOADING,
+                value, "");
+    }
+
     private final ExecutorService workers;
     private final ScheduledExecutorService timer;
     /** Registration/close handshake prevents callbacks from running before tracking begins. */
@@ -96,8 +113,12 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
                     if (!provider.descriptor().homeFeed) {
                         throw new UnsupportedOperationException("Provider does not offer a Home feed");
                     }
-                    HomePage page = invokeProvider(provider.owningPluginId(),
-                            () -> provider.loadHomePage(request));
+                    HomePage page;
+                    try (OrbitStartupDiagnostics.Section ignored = OrbitStartupDiagnostics
+                            .beginSection(OrbitStartupDiagnostics.SectionStage.HOME_PROVIDER_PAGE_CALL)) {
+                        page = invokeProvider(provider.owningPluginId(),
+                                () -> provider.loadHomePage(request));
+                    }
                     if (page == null) throw new IllegalStateException("Provider returned no Home response");
                     return ProviderResultBudget.homePage(provider.descriptor(),
                             sourceOrderOf(providerOrder, provider), page);
@@ -278,6 +299,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
 
     /** Cancels every in-flight batch before a profile reconciliation changes the active source set. */
     public int cancelAll() {
+        playbackLinks.clear();
         int cancelled = 0;
         for (ProviderBatch<?> batch : liveBatches()) {
             if (!batch.isComplete()) {
@@ -356,6 +378,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     /** Cancels any aggregate batch that contains a provider from the changed plugin. */
     public int cancelForPlugin(String pluginId) {
         if (pluginId == null) return 0;
+        playbackLinks.clear();
         cancelProviderResources(pluginId, null);
         int cancelled = 0;
         for (ProviderBatch<?> batch : liveBatches()) {
@@ -370,6 +393,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     /** Cancels every aggregate batch tied to the profile being left or reconciled. */
     public int cancelForProfile(String profileId) {
         if (profileId == null) return 0;
+        playbackLinks.clear();
         cancelProviderResources(null, profileId);
         int cancelled = 0;
         for (ProviderBatch<?> batch : liveBatches()) {
@@ -410,19 +434,25 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     }
 
     private <T> T invokeProvider(String pluginId, Callable<T> operation) throws Exception {
-        synchronized (providerCallMonitor) {
-            if (closed || !providerCallAdmissionOpen
-                    || (pluginId != null && blockedPluginCalls.contains(pluginId))) {
-                throw new CancellationException("Provider calls are paused for a profile transition");
-            }
-            activeProviderCalls++;
-            if (pluginId != null) {
-                activeProviderCallsByPlugin.put(pluginId,
-                        activeProviderCallsByPlugin.getOrDefault(pluginId, 0) + 1);
+        try (OrbitStartupDiagnostics.Section admission = OrbitStartupDiagnostics.beginSection(
+                OrbitStartupDiagnostics.SectionStage.PROVIDER_CALL_ADMISSION)) {
+            synchronized (providerCallMonitor) {
+                if (closed || !providerCallAdmissionOpen
+                        || (pluginId != null && blockedPluginCalls.contains(pluginId))) {
+                    throw new CancellationException("Provider calls are paused for a profile transition");
+                }
+                activeProviderCalls++;
+                if (pluginId != null) {
+                    activeProviderCallsByPlugin.put(pluginId,
+                            activeProviderCallsByPlugin.getOrDefault(pluginId, 0) + 1);
+                }
             }
         }
         try {
-            return operation.call();
+            try (OrbitStartupDiagnostics.Section execution = OrbitStartupDiagnostics.beginSection(
+                    OrbitStartupDiagnostics.SectionStage.PROVIDER_CALL_EXECUTION)) {
+                return operation.call();
+            }
         } finally {
             synchronized (providerCallMonitor) {
                 activeProviderCalls--;
@@ -600,6 +630,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
         synchronized (providerCallMonitor) {
             providerCallAdmissionOpen = false;
         }
+        playbackLinks.clear();
         cancelProviderResources(null, null);
         for (ProviderBatch<?> batch : liveBatches()) batch.close();
         batches.clear();
