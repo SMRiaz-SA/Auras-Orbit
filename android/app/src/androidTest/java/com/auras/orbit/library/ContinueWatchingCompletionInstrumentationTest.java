@@ -57,6 +57,25 @@ public class ContinueWatchingCompletionInstrumentationTest {
         } finally { store.close(); }
     }
 
+    @Test public void partlyWatchedSuccessorPreservesItsPositionAndDuration() {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        String profile = "cw-" + UUID.randomUUID();
+        LocalLibraryStore.SavedTitle title = new LocalLibraryStore.SavedTitle(
+                "series", "fixture", "Continue Fixture", "Series", "", "", "", "");
+        try (LocalLibraryStore store = new LocalLibraryStore(context)) {
+            store.recordPlaybackProgress(profile, title, 23000L, 120000L, "e2", "Next", 1, 2, "");
+            store.recordPlaybackProgress(profile, title, 88000L, 100000L, "e1", "First", 1, 1, "");
+            assertTrue(store.recordPlaybackCompletion(profile, title, 90000L, 100000L,
+                    "e1", "First", 1, 1, "e2", "Next", 1, 2, ""));
+            LocalLibraryStore.SavedTitle next = store.getContinueWatching(profile, 8).get(0);
+            assertEquals("e2", next.resumeEpisodeId);
+            assertFalse(next.isNextEpisode());
+            assertEquals(23000L, next.progressMs);
+            assertEquals(120000L, next.durationMs);
+            assertEquals(23000L, store.getEpisodeResumePosition(profile, "series", "fixture", "e2"));
+        }
+    }
+
     @Test public void clearNextEpisodeKeepsWatchedHistoryAndMovieCompletionHidesCard() {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         String profile = "cw-" + UUID.randomUUID();

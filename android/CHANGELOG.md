@@ -4,6 +4,11 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
+## [1.0.0.19] — 2026-12-13
+
+- Continue Watching preserves episode-specific progress through archive and restore, reconciles watched successor episodes, and keeps card metadata and artwork current across playback and provider updates without crossing profile or provider boundaries.
+- TV Home’s expanded View all grid opens on a visibly selected poster and keeps the selection marker with D-pad navigation.
+
 ## [1.0.0.18](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.18) — 2026-12-12
 
 - TV navigation keeps the focused card’s horizontal position between shelves and ignores focus restores from older screen updates.

@@ -31,10 +31,10 @@ public final class ContinueArtworkFallbackInstrumentationTest {
     }
     private static SavedTitle title(String source,String episode,String poster,String fallback)throws Exception{
         for(Constructor<?> constructor:SavedTitle.class.getDeclaredConstructors()){
-            if(constructor.getParameterCount()!=22 || constructor.getParameterTypes()[21]!=String.class)continue;
+            if(constructor.getParameterCount()!=23 || constructor.getParameterTypes()[22]!=String.class)continue;
             constructor.setAccessible(true);
             return (SavedTitle)constructor.newInstance("fixture",source,"Fixture","SERIES","",""+poster,
-                    "","","","",0L,false,"",1L,100L,"episode","Episode",episode,1,1,0L,fallback);
+                    "","","","",0L,false,"",1L,100L,"episode","Episode",episode,1,1,0L,fallback,"IN_PROGRESS");
         }
         throw new AssertionError("SavedTitle constructor missing");
     }

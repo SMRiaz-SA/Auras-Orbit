@@ -3390,6 +3390,9 @@ public final class OrbitPlayerActivity extends Activity {
                     next == null ? "" : next.episode.id, next == null ? "" : next.episode.title,
                     next == null ? -1 : next.episode.season, next == null ? -1 : next.episode.number,
                     artwork);
+            if (continuationCompletionPersisted && next != null) {
+                queueMissingContinuationArtwork(request, next.episode);
+            }
             return continuationCompletionPersisted;
         } catch (RuntimeException unavailable) {
             return false;
@@ -5845,12 +5848,40 @@ public final class OrbitPlayerActivity extends Activity {
         if (current == null
                 || !TextUtils.equals(current.sourceId, expectedRequest.media.providerId)
                 || !progressMatchesEpisode(current, retained.episode)) return;
-        if (TextUtils.equals(current.resumeArtworkRef, retained.reference)) return;
+        if (TextUtils.equals(current.resumeArtworkRef, retained.reference)
+                || !TextUtils.equals(retained.reference, preferredResumeArtwork(
+                        expectedRequest, current.resumeArtworkRef, retained.reference))) return;
         libraryStore.compareAndSetResumeArtworkRef(retained.profileId, retained.stableId,
                 expectedRequest.media.providerId, current.updatedAt,
                 current.resumeEpisodeId, current.resumeEpisodeTitle,
                 current.resumeSeason, current.resumeEpisodeNumber, current.resumeArtworkRef,
                 retained.reference);
+    }
+
+    /** Keep valid exact artwork rather than replacing it with a title-level fallback. */
+    private String preferredResumeArtwork(PlaybackRequest playback, String existing, String proposed) {
+        if (TextUtils.isEmpty(existing)
+                || !ArtworkRepository.isLibraryReferenceForProfile(playback.profileId, existing)
+                || !ArtworkRepository.isRetainedFileAvailable(getApplicationContext(), existing)) {
+            return proposed;
+        }
+        if (TextUtils.isEmpty(proposed) || TextUtils.equals(existing, proposed)) return existing;
+        if (!"SERIES".equalsIgnoreCase(playback.media.mediaType)) return existing;
+        ArtworkRepository.Candidate tmdb = episodeArtworkCandidate(playback, playback.episode,
+                ArtworkRepository.Role.EPISODE_STILL, playback.episode.tmdbStillUrl, true);
+        if (tmdb != null && TextUtils.equals(proposed,
+                ArtworkRepository.libraryReference(playback.profileId, tmdb))) return proposed;
+        ArtworkRepository.Candidate fallback = episodeArtworkCandidate(playback, playback.episode,
+                ArtworkRepository.Role.POSTER, playback.media.providerFallbackArtworkUrl, false);
+        boolean existingIsTitleArt = TextUtils.equals(existing, playback.media.resumeArtworkRef)
+                || TextUtils.equals(existing, playback.media.posterUri)
+                || fallback != null && TextUtils.equals(existing,
+                        ArtworkRepository.libraryReference(playback.profileId, fallback));
+        boolean proposedIsTitleArt = TextUtils.equals(proposed, playback.media.resumeArtworkRef)
+                || TextUtils.equals(proposed, playback.media.posterUri)
+                || fallback != null && TextUtils.equals(proposed,
+                        ArtworkRepository.libraryReference(playback.profileId, fallback));
+        return existingIsTitleArt && !proposedIsTitleArt ? proposed : existing;
     }
 
     private boolean progressMatchesEpisode(SavedTitle progress,
@@ -5878,6 +5909,75 @@ public final class OrbitPlayerActivity extends Activity {
                 && sameEpisode(retained.episode, currentRequest.episode)
                 && ArtworkRepository.isRetainedFileAvailable(getApplicationContext(),
                         retained.reference);
+    }
+
+    /** Retain movie artwork independently of the player lifecycle, but never replace newer art. */
+    private void queueMovieResumeArtworkFetch(PlaybackRequest expectedRequest) {
+        if (expectedRequest == null || expectedRequest.ephemeral || libraryStore == null) return;
+        queueMissingContinuationArtwork(expectedRequest, expectedRequest.episode);
+    }
+
+    private void queueMissingContinuationArtwork(PlaybackRequest expectedRequest,
+            PlaybackRequest.EpisodeMetadata episode) {
+        if (expectedRequest == null || expectedRequest.ephemeral || libraryStore == null || episode == null) return;
+        String profileId = expectedRequest.profileId;
+        String stableId = expectedRequest.media.stableId;
+        String providerId = expectedRequest.media.providerId;
+        ArrayList<ArtworkRepository.Candidate> candidates = new ArrayList<>();
+        if ("SERIES".equalsIgnoreCase(expectedRequest.media.mediaType)) {
+            ArtworkRepository.Candidate tmdb = episodeArtworkCandidate(expectedRequest, episode,
+                    ArtworkRepository.Role.EPISODE_STILL, episode.tmdbStillUrl, true);
+            ArtworkRepository.Candidate provider = episodeArtworkCandidate(expectedRequest, episode,
+                    ArtworkRepository.Role.EPISODE_STILL, episode.providerArtworkUrl, false);
+            if (tmdb != null) candidates.add(tmdb);
+            if (provider != null) candidates.add(provider);
+        }
+        ArtworkRepository.Candidate fallback = episodeArtworkCandidate(expectedRequest,
+                episode, ArtworkRepository.Role.POSTER,
+                expectedRequest.media.providerFallbackArtworkUrl, false);
+        if (fallback != null) candidates.add(fallback);
+        if (candidates.isEmpty()) return;
+        SavedTitle initial = libraryStore.getPlaybackProgress(profileId, stableId);
+        if (initial == null || !TextUtils.equals(initial.sourceId, providerId)
+                || !progressMatchesEpisode(initial, episode)
+                || !TextUtils.isEmpty(initial.resumeArtworkRef)
+                        && ArtworkRepository.isRetainedFileAvailable(getApplicationContext(),
+                                initial.resumeArtworkRef)) return;
+        String attempt = "continuation|" + episode.id + "|" + episodeArtworkAttemptKey(expectedRequest, candidates);
+        if (!resumeEpisodeArtworkAttempts.add(attempt)) return;
+        android.content.Context app = getApplicationContext();
+        Set<String> pins = retainedArtworkPins(profileId);
+        try {
+            LOGO_EXECUTOR.submit(() -> {
+                String retained = "";
+                for (ArtworkRepository.Candidate candidate : candidates) {
+                    retained = ArtworkRepository.libraryReference(profileId, candidate);
+                    if (ArtworkRepository.isRetainedFileAvailable(app, retained)) break;
+                    byte[] bytes = ArtworkRepository.fetch(candidate, MAX_EPISODE_STILL_LOAD_MS, null);
+                    retained = bytes == null ? "" : ArtworkRepository.retainDownloadedBytes(
+                            app, profileId, candidate, bytes, pins);
+                    if (!TextUtils.isEmpty(retained)) break;
+                }
+                if (TextUtils.isEmpty(retained)) return;
+                LocalLibraryStore store = new LocalLibraryStore(app);
+                try {
+                    SavedTitle current = store.getPlaybackProgress(profileId, stableId);
+                    if (current == null || !TextUtils.equals(current.sourceId, providerId)
+                            || !TextUtils.equals(current.mediaType, initial.mediaType)
+                            || !progressMatchesEpisode(current, episode)
+                            || LocalLibraryStore.CONTINUATION_CAUGHT_UP.equals(current.continuationState)
+                            || !TextUtils.isEmpty(current.resumeArtworkRef)
+                                && ArtworkRepository.isRetainedFileAvailable(app, current.resumeArtworkRef)) return;
+                    store.compareAndSetResumeArtworkRef(profileId, stableId, providerId, current.updatedAt,
+                            current.resumeEpisodeId, current.resumeEpisodeTitle, current.resumeSeason,
+                            current.resumeEpisodeNumber, current.resumeArtworkRef, retained);
+                } finally {
+                    store.close();
+                }
+            });
+        } catch (RuntimeException rejected) {
+            resumeEpisodeArtworkAttempts.remove(attempt);
+        }
     }
 
     private void queueResumeEpisodeArtworkFetch(PlaybackRequest expectedRequest) {
@@ -7011,10 +7111,21 @@ public final class OrbitPlayerActivity extends Activity {
                             request.media.posterUri)) {
                 resumeArtworkRef = request.media.posterUri;
             }
+            SavedTitle existing = libraryStore.getPlaybackProgress(request.profileId, request.media.stableId);
+            if (existing != null && TextUtils.equals(existing.sourceId, request.media.providerId)
+                    && progressMatchesEpisode(existing, request.episode)) {
+                resumeArtworkRef = preferredResumeArtwork(request, existing.resumeArtworkRef, resumeArtworkRef);
+            }
             boolean recorded = libraryStore.recordPlaybackProgress(request.profileId, title, position, duration,
                     request.episode.id, request.episode.title, request.episode.season,
-                    request.episode.number, resumeArtworkRef);
-            if (recorded) queueResumeEpisodeArtworkFetch(request);
+                    request.episode.number, TextUtils.isEmpty(resumeArtworkRef) ? null : resumeArtworkRef);
+            if (recorded) {
+                if ("MOVIE".equalsIgnoreCase(request.media.mediaType)) queueMovieResumeArtworkFetch(request);
+                else if ("SERIES".equalsIgnoreCase(request.media.mediaType)) {
+                    if (TextUtils.isEmpty(resumeArtworkRef)) queueMissingContinuationArtwork(request, request.episode);
+                    else queueResumeEpisodeArtworkFetch(request);
+                }
+            }
             if (recorded && "orbit-torrent".equals(request.media.providerId)
                     && duration > 0L && position >= duration
                     && libraryStore.getSavedTitle(request.profileId, request.media.stableId) == null) {
