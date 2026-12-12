@@ -56,8 +56,8 @@ class PluginCandidateTransactionTest {
                 assertEquals("candidate", it.readText())
                 events.add("activate")
             },
-        )
-        assertEquals(active, result)
+        ) ?: fail("A valid candidate should be promoted")
+        assertTrue(Files.isSameFile(active.toPath(), result.toPath()))
         assertEquals(listOf("validated", "unload", "activate"), events)
         assertEquals("candidate", active.readText())
     }
