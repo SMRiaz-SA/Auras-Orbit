@@ -4,7 +4,7 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
-## [1.0.0.19] — 2026-12-13
+## [1.0.0.19](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19) — 2026-12-13
 
 - Android Continue Watching preserves episode-specific progress through archive and restore, reconciles watched successor episodes, and keeps card metadata and artwork current across playback and provider updates without crossing profile or provider boundaries.
 - Android TV Home’s expanded View all grid opens on a visibly selected poster and keeps the selection marker with D-pad navigation.
