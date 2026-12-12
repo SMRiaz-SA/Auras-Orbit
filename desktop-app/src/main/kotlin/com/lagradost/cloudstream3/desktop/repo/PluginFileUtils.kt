@@ -11,6 +11,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
@@ -91,6 +92,23 @@ internal object PluginFileUtils {
             }
         }
         .distinctBy { it.absoluteFile.normalize().path }
+
+    private fun isCanonicalWithoutFollowingLinks(path: Path, canonical: Path): Boolean {
+        return try {
+            val normalized = path.toAbsolutePath().normalize()
+            if (Files.exists(normalized, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                normalized.toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS) == canonical
+            } else {
+                val parent = normalized.parent ?: return false
+                val canonicalParent = canonical.parent ?: return false
+                normalized.fileName == canonical.fileName &&
+                    parent.toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS) ==
+                    canonicalParent.toRealPath(java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            }
+        } catch (_: java.io.IOException) {
+            false
+        }
+    }
 
     /**
      * Keep the current plugin files available until a replacement has downloaded and loaded.
@@ -207,7 +225,7 @@ internal object PluginFileUtils {
         val targets = withCacheIdentityFiles(files).map { file ->
             val canonical = file.canonicalFile
             require(
-                file.absoluteFile.toPath().normalize() == canonical.toPath() &&
+                isCanonicalWithoutFollowingLinks(file.toPath(), canonical.toPath()) &&
                     canonical.toPath().startsWith(base) && canonical.toPath() != base &&
                     canonical.name.matches(Regex("(?i).+\\.(jar|cs3|dex)(\\.identity)?")),
             ) {
