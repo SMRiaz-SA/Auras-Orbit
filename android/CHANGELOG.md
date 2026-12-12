@@ -4,7 +4,7 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
-## [1.0.0.18] — 2026-12-12
+## [1.0.0.18](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.18) — 2026-12-12
 
 - TV navigation keeps the focused card’s horizontal position between shelves and ignores focus restores from older screen updates.
 - Android TV playback controls regain remote focus after skip prompts without changing paused playback; shelves load more provider catalogs and restore visible cards when you return.
