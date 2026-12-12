@@ -21,6 +21,7 @@ The **Unreleased** section records changes being prepared for the next release. 
 - Windows improves extension compatibility and recovery through Android WebView callbacks and Java interface handling, safer imports, and preserving working extensions when an update fails.
 - Desktop profile, repository, and cookie changes stay consistent across the app and plugin workers; deleting a profile also removes its preferences.
 - Desktop and Windows harden browser and plugin data handling against stale cookies, unsafe XML, malformed archive paths, and interrupted updates.
+- Windows playback uses a refreshed MPV runtime that release builds pin and verify by SHA-256.
 
 ## [1.0.0.17](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.17) — 2026-12-07
 

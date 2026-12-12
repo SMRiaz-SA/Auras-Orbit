@@ -1,9 +1,9 @@
 Auras Orbit MPV runtime provenance
-Vendor asset: mpv-dev-x86_64-20261007-git-eb0ee10315.7z
-Asset URL: https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261007/mpv-dev-x86_64-20261007-git-eb0ee10315.7z
-Asset SHA-256: 3FD93055D437310AD094D3F80C9B04F9A56E8B138BCB7D9C5CF01870ABBFE5A5
-Extracted libmpv-2.dll SHA-256: 872827614ED0ADFCA11E68DEF5273BCFCAEA6ACF38BBF1950C35980B59F43A5F
-mpv source commit: eb0ee1031590b3f369a5b783e8aa91eeaaded7e6
-mpv source URL: https://github.com/mpv-player/mpv/tree/eb0ee1031590b3f369a5b783e8aa91eeaaded7e6
-License: GNU GPL v2; license text: https://raw.githubusercontent.com/mpv-player/mpv/eb0ee1031590b3f369a5b783e8aa91eeaaded7e6/LICENSE.GPL
-Build recipe/provenance: https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261007
+Vendor asset: mpv-dev-x86_64-20261210-git-afd386480c.7z
+Asset URL: https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z
+Asset SHA-256: 9F7CB0C52E4E1297AA5AB2E33FE59273B81646A8D93B9361042D8D4C875D3AF5
+Extracted libmpv-2.dll SHA-256: 0CDEA144D82472C0FA7B74E6184D30CBEA123D2BCAD9F4F8DEC9BDED4FCCB62A
+mpv source commit: afd386480c27e8556e9fdef503a9ca82ab754d4f
+mpv source URL: https://github.com/mpv-player/mpv/tree/afd386480c27e8556e9fdef503a9ca82ab754d4f
+License: GNU GPL v2; license text: https://raw.githubusercontent.com/mpv-player/mpv/afd386480c27e8556e9fdef503a9ca82ab754d4f/LICENSE.GPL
+Build recipe/provenance: https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210

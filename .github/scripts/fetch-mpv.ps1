@@ -7,12 +7,12 @@ $mpvDll = Join-Path $mpvDirectory 'libmpv-2.dll'
 $mpvLicense = Join-Path $legalDirectory 'mpv-LICENSE.GPL.txt'
 $mpvProvenance = Join-Path $legalDirectory 'MPV-PROVENANCE.txt'
 
-$assetReleaseTag = '20261007'
-$assetName = 'mpv-dev-x86_64-20261007-git-eb0ee10315.7z'
+$assetReleaseTag = '20261210'
+$assetName = 'mpv-dev-x86_64-20261210-git-afd386480c.7z'
 $assetUrl = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/$assetReleaseTag/$assetName"
-$expectedArchiveSha256 = '3FD93055D437310AD094D3F80C9B04F9A56E8B138BCB7D9C5CF01870ABBFE5A5'
-$expectedDllSha256 = '872827614ED0ADFCA11E68DEF5273BCFCAEA6ACF38BBF1950C35980B59F43A5F'
-$mpvSourceCommit = 'eb0ee1031590b3f369a5b783e8aa91eeaaded7e6'
+$expectedArchiveSha256 = '9F7CB0C52E4E1297AA5AB2E33FE59273B81646A8D93B9361042D8D4C875D3AF5'
+$expectedDllSha256 = '0CDEA144D82472C0FA7B74E6184D30CBEA123D2BCAD9F4F8DEC9BDED4FCCB62A'
+$mpvSourceCommit = 'afd386480c27e8556e9fdef503a9ca82ab754d4f'
 $licenseUrl = "https://raw.githubusercontent.com/mpv-player/mpv/$mpvSourceCommit/LICENSE.GPL"
 
 New-Item -ItemType Directory -Force -Path $mpvDirectory, $legalDirectory | Out-Null
