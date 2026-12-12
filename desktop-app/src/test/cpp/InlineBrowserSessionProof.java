@@ -34,10 +34,14 @@ public final class InlineBrowserSessionProof {
             // preexisting Orbit or browser process, and check an independent session.
             try (InlineBrowserSession crashed = new InlineBrowserSession(binaries, root)) {
                 crashed.loadHtml("<p>Crash fixture</p>");
+                Path realRoot = root.toRealPath();
                 var hosts = ProcessHandle.current().descendants()
-                    .filter(p -> p.info().command().map(c -> Path.of(c).startsWith(root)).orElse(false))
+                    .filter(p -> p.info().command().map(c -> {
+                        try { return Path.of(c).toRealPath().startsWith(realRoot); }
+                        catch (IOException ignored) { return false; }
+                    }).orElse(false))
                     .toList();
-                if (hosts.size() != 1) throw new AssertionError("Could not uniquely identify fixture host");
+                if (hosts.size() != 1) throw new AssertionError("Could not uniquely identify fixture host (found " + hosts.size() + ")");
                 var host = hosts.getFirst();
                 try (InlineBrowserSession healthy = new InlineBrowserSession(binaries, root)) {
                     healthy.loadHtml("<script>window.answer=99</script>");
