@@ -213,8 +213,8 @@ android {
 
     defaultConfig {
         applicationId = "com.auras.orbit"
-        val metaMode = providers.gradleProperty("META_LOOKAHEAD").orElse("adaptive").get()
-        require(metaMode in listOf("baseline", "fixed", "adaptive"))
+        val metaMode = providers.gradleProperty("META_LOOKAHEAD").orElse("predictive").get()
+        require(metaMode in listOf("baseline", "fixed", "adaptive", "predictive"))
         buildConfigField("String", "META_LOOKAHEAD", "\"$metaMode\"")
         testApplicationId = when {
             orbitWebViewResolverAndroidTest -> "com.auras.orbit.webviewfixture.test"

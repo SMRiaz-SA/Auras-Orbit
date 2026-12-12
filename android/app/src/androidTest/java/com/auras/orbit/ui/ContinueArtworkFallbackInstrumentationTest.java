@@ -31,17 +31,17 @@ public final class ContinueArtworkFallbackInstrumentationTest {
     }
     private static SavedTitle title(String source,String episode,String poster,String fallback)throws Exception{
         for(Constructor<?> constructor:SavedTitle.class.getDeclaredConstructors()){
-            if(constructor.getParameterCount()!=22 || constructor.getParameterTypes()[21]!=String.class)continue;
+            if(constructor.getParameterCount()!=23 || constructor.getParameterTypes()[21]!=String.class || constructor.getParameterTypes()[22]!=String.class)continue;
             constructor.setAccessible(true);
             return (SavedTitle)constructor.newInstance("fixture",source,"Fixture","SERIES","",""+poster,
-                    "","","","",0L,false,"",1L,100L,"episode","Episode",episode,1,1,0L,fallback);
+                    "","","","",0L,false,"",1L,100L,"episode","Episode",episode,1,1,0L,fallback,"");
         }
         throw new AssertionError("SavedTitle constructor missing");
     }
     @Test public void corruptEpisodeFallsBackAndOtherProfileIsNotRead()throws Exception{
         Instrumentation instrumentation=InstrumentationRegistry.getInstrumentation();
         Context context=instrumentation.getTargetContext();
-        assertEquals("com.auras.orbit.queuerender",context.getPackageName());
+        assertEquals("com.auras.orbit.meta",context.getPackageName());
         OrbitShellActivity activity=(OrbitShellActivity)instrumentation.startActivitySync(
                 new Intent(context,OrbitShellActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         String profile="artwork-audit-"+UUID.randomUUID(),other=profile+"-other";

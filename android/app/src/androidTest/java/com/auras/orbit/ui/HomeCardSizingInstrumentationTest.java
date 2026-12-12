@@ -79,7 +79,7 @@ public final class HomeCardSizingInstrumentationTest {
         instrumentation = InstrumentationRegistry.getInstrumentation();
         target = instrumentation.getTargetContext();
         assertEquals("Home sizing tests must use the isolated QueueRender app",
-                "com.auras.orbit.queuerender", target.getPackageName());
+                "com.auras.orbit.meta", target.getPackageName());
         OrbitApplication application = (OrbitApplication) target.getApplicationContext();
         if (application.getLocalProfileStore().getActiveProfile() == null) {
             LocalProfileStore.Profile fixture =

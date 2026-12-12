@@ -204,7 +204,7 @@ class Cs3ProviderFlowInstrumentationTest {
     fun prepareIsolatedOrbitAndCaptureState() {
         target = instrumentation.targetContext
         assertEquals("provider flow must run in the isolated queueRender application",
-            "com.auras.orbit.queuerender", target.packageName)
+            "com.auras.orbit.meta", target.packageName)
         assertFalse("provider fixture must not enable the CS3 canary", BuildConfig.CS3_CANARY_BUILD)
         application = target.applicationContext as OrbitApplication
         registerPlaybackLifecycleCallback()

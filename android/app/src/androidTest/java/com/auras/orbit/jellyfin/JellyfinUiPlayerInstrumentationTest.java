@@ -65,7 +65,7 @@ import static org.junit.Assert.assertTrue;
 /** Drives real Orbit Jellyfin UI and ExoPlayer against an isolated HTTPS test server. */
 @RunWith(AndroidJUnit4.class)
 public final class JellyfinUiPlayerInstrumentationTest {
-    private static final String TARGET_PACKAGE = "com.auras.orbit.queuerender";
+    private static final String TARGET_PACKAGE = "com.auras.orbit.meta";
     private static final String PROFILE_PREFERENCES = "orbit_shell_local_profiles_v1";
     private static final String PROFILES_JSON_KEY = "profiles_json";
     private static final String ACTIVE_PROFILE_KEY = "active_profile_id";

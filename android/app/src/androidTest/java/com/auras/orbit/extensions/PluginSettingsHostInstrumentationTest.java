@@ -122,7 +122,7 @@ public final class PluginSettingsHostInstrumentationTest {
                 "shared_prefs/" + PROFILE_PREFS + ".xml");
         profilePreferencesExistedAtClassStart = profilePreferencesFile.isFile();
         application = (OrbitApplication) target.getApplicationContext();
-        if (target.getPackageName().endsWith(".queuerender")
+        if (target.getPackageName().equals("com.auras.orbit.meta")
                 && !profilePreferencesExistedAtClassStart
                 && application.getLocalProfileStore().getActiveProfile() == null) {
             com.auras.orbit.profile.LocalProfileStore.Profile profile =
@@ -350,7 +350,7 @@ public final class PluginSettingsHostInstrumentationTest {
     @Test
     public void resourceBearingFixtureResolvesUiTextAndKeepsConfigureLifecycle() throws Exception {
         assertTrue("the resource fixture must run against the disposable queueRender target",
-                target.getPackageName().endsWith(".queuerender"));
+                target.getPackageName().equals("com.auras.orbit.meta"));
         File resourcePackage = new File(target.getApplicationInfo().sourceDir);
         assertTrue("the installed queueRender target APK must be available for resource attachment",
                 resourcePackage.isFile());

@@ -69,7 +69,7 @@ public final class OrbitShellEnduranceInstrumentationTest {
         instrumentation = InstrumentationRegistry.getInstrumentation();
         target = instrumentation.getTargetContext();
         assertEquals("endurance coverage must target the disposable queue-render package",
-                "com.auras.orbit.queuerender", target.getPackageName());
+                "com.auras.orbit.meta", target.getPackageName());
         assertFalse("the CS3 canary gate must remain disabled", BuildConfig.CS3_CANARY_BUILD);
 
         // Keep any existing active profile unchanged. A fresh QueueRender test package has its

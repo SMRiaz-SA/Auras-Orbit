@@ -31,6 +31,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     private final PlaybackLinkCache playbackLinks = new PlaybackLinkCache();
     private final MetaSessionHomeCache metaHomeCache = new MetaSessionHomeCache();
     private final boolean metaSessionEnabled;
+    private final boolean metaPredictiveEnabled;
     public void clearMetaHomeSessionCache() { metaHomeCache.clear(); }
     public PlaybackLinkCache playbackLinkCache() { return playbackLinks; }
 
@@ -72,18 +73,34 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     }
 
     public ProviderOperationCoordinator(int maxConcurrentProviders, boolean metaPriorityEnabled) {
+        this(maxConcurrentProviders, metaPriorityEnabled, false);
+    }
+
+    public ProviderOperationCoordinator(int maxConcurrentProviders, boolean metaPriorityEnabled,
+                                        boolean metaPredictiveEnabled) {
         this.metaSessionEnabled = metaPriorityEnabled;
+        this.metaPredictiveEnabled = metaPredictiveEnabled;
         if (maxConcurrentProviders < 1 || maxConcurrentProviders > 64) {
             throw new IllegalArgumentException("maxConcurrentProviders must be between 1 and 64");
         }
         // A stalled provider must not create an unbounded heap of queued requests. Reject
         // overflow promptly; the affected batch can be retried after capacity returns.
         int maxQueuedCalls = Math.min(512, Math.max(32, maxConcurrentProviders * 32));
-        this.workers = new ThreadPoolExecutor(maxConcurrentProviders, maxConcurrentProviders,
-                0L, TimeUnit.MILLISECONDS, metaPriorityEnabled
-                        ? new MetaProviderQueue(maxQueuedCalls)
-                        : new LinkedBlockingQueue<Runnable>(maxQueuedCalls),
-                namedFactory("orbit-provider"), new ThreadPoolExecutor.AbortPolicy());
+        final MetaProviderQueue priorityQueue = metaPriorityEnabled
+                ? new MetaProviderQueue(maxQueuedCalls, metaPredictiveEnabled
+                        ? Math.max(1, maxConcurrentProviders - 1) : Integer.MAX_VALUE) : null;
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(maxConcurrentProviders, maxConcurrentProviders,
+                0L, TimeUnit.MILLISECONDS, priorityQueue != null
+                        ? priorityQueue : new LinkedBlockingQueue<Runnable>(maxQueuedCalls),
+                namedFactory("orbit-provider"), new ThreadPoolExecutor.AbortPolicy()) {
+            @Override protected void afterExecute(Runnable task, Throwable failure) {
+                try {
+                    if (priorityQueue != null) priorityQueue.completed(task);
+                } finally { super.afterExecute(task, failure); }
+            }
+        };
+        this.workers = pool;
+        if (metaPredictiveEnabled) pool.prestartAllCoreThreads();
         java.util.concurrent.ScheduledThreadPoolExecutor scheduler =
                 new java.util.concurrent.ScheduledThreadPoolExecutor(1, namedFactory("orbit-provider-timeout"));
         // Removing cancelled timeouts is essential during fast typing / profile transitions.
@@ -108,7 +125,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
                     return ProviderResultBudget.home(provider.descriptor(),
                             sourceOrderOf(providerOrder, provider), sections);
                 }, listener, this::removeBatch);
-        return registerAndStart(batch.withMetaPriority(request.isSectionRequest() ? 2 : 1));
+        return registerAndStart(batch.withMetaPriority(metaPredictiveEnabled ? (request.speculative ? 2 : 0) : (request.isSectionRequest() ? 2 : 1)));
     }
 
     /** Home page-aware path; the legacy loadHome() API remains available to existing callers. */
@@ -126,14 +143,18 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
                     HomePage page;
                     try (OrbitStartupDiagnostics.Section ignored = OrbitStartupDiagnostics
                             .beginSection(OrbitStartupDiagnostics.SectionStage.HOME_PROVIDER_PAGE_CALL)) {
+                        long started = System.nanoTime();
                         page = invokeProvider(provider.owningPluginId(),
                                 () -> metaHomePage(provider, request));
+                        if (metaPredictiveEnabled) android.util.Log.d("MetaProviderTiming",
+                                "homeCallMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                                        + " speculative=" + request.speculative);
                     }
                     if (page == null) throw new IllegalStateException("Provider returned no Home response");
                     return ProviderResultBudget.homePage(provider.descriptor(),
                             sourceOrderOf(providerOrder, provider), page);
                 }, listener, this::removeBatch);
-        return registerAndStart(batch.withMetaPriority(request.isProviderContinuationRequest() ? 2 : 1));
+        return registerAndStart(batch.withMetaPriority(metaPredictiveEnabled ? (request.speculative ? 2 : 0) : (request.isProviderContinuationRequest() ? 2 : 1)));
     }
 
     private HomePage metaHomePage(MediaProvider provider, HomeRequest request) throws Exception {

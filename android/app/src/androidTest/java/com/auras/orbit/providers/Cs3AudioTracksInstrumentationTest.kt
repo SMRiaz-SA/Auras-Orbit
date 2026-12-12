@@ -61,7 +61,7 @@ class Cs3AudioTracksInstrumentationTest {
         target = instrumentation.targetContext
         testContext = instrumentation.context
         assertTrue("audio fixture must use an isolated test application package",
-            target.packageName.endsWith(".queuerender") || target.packageName.endsWith(".webviewfixture"))
+            target.packageName == "com.auras.orbit.meta" || target.packageName.endsWith(".queuerender") || target.packageName.endsWith(".webviewfixture"))
         assertFalse("audio fixture never enables the CS3 canary", BuildConfig.CS3_CANARY_BUILD)
         television = target.packageManager.hasSystemFeature("android.software.leanback")
         val profileStore = (target.applicationContext as OrbitApplication).localProfileStore
@@ -87,7 +87,7 @@ class Cs3AudioTracksInstrumentationTest {
                 SystemClock.sleep(25L)
             }
         }
-        fixtureDirectory.listFiles()?.filterNot { it.name.endsWith(".png") }?.forEach { it.delete() }
+        if (::fixtureDirectory.isInitialized) fixtureDirectory.listFiles()?.filterNot { it.name.endsWith(".png") }?.forEach { it.delete() }
     }
 
     @Test
