@@ -762,6 +762,74 @@ class HomeFeedRouteRetentionInstrumentationTest {
     }
 
     @Test
+    fun metaContinueArtworkChangeOnlyNotifiesContinueRow() {
+        assumeTrue(BuildConfig.META_LOOKAHEAD == "buffered")
+        val profileId = fixtureProfileId ?: error("fixture profile missing")
+        val title = LocalLibraryStore.SavedTitle("meta-cw-isolation", "fixture", "Resume fixture",
+            "Series", "", "", "", "")
+        LocalLibraryStore(target).use { store ->
+            try {
+                assertTrue(store.recordPlaybackProgress(profileId, title, 23000L, 120000L,
+                    "e1", "First", 1, 1, ""))
+                installMetaCatalogFixture()
+                val rail = focusMetaRail(LONG_SHELF_TITLE, HOME_ITEM_COUNT)
+                val parent = findTagged(shell!!, "route_page_scroll") as RecyclerView
+                val adapter = parent.adapter ?: error("parent adapter missing")
+                val catalogAdapter = rail.adapter ?: error("catalog adapter missing")
+                val rowIndex = onMainValue {
+                    val rows = readField(adapter, "rows") as List<*>
+                    rows.indexOfFirst { it != null && readField(it, "key") == "home:continue" }
+                }
+                assertTrue(rowIndex >= 0)
+                val changed = java.util.concurrent.CopyOnWriteArrayList<Int>()
+                val structural = AtomicInteger()
+                val unrelated = AtomicInteger()
+                val parentObserver = object : RecyclerView.AdapterDataObserver() {
+                    override fun onItemRangeChanged(start: Int, size: Int) {
+                        for (i in start until start + size) changed.add(i)
+                    }
+                    override fun onChanged() { structural.incrementAndGet() }
+                    override fun onItemRangeInserted(start: Int, size: Int) { structural.incrementAndGet() }
+                    override fun onItemRangeRemoved(start: Int, size: Int) { structural.incrementAndGet() }
+                    override fun onItemRangeMoved(from: Int, to: Int, size: Int) { structural.incrementAndGet() }
+                }
+                val railObserver = object : RecyclerView.AdapterDataObserver() {
+                    override fun onChanged() { unrelated.incrementAndGet() }
+                    override fun onItemRangeChanged(start: Int, size: Int) { unrelated.incrementAndGet() }
+                    override fun onItemRangeInserted(start: Int, size: Int) { unrelated.incrementAndGet() }
+                    override fun onItemRangeRemoved(start: Int, size: Int) { unrelated.incrementAndGet() }
+                    override fun onItemRangeMoved(from: Int, to: Int, size: Int) { unrelated.incrementAndGet() }
+                }
+                onMain {
+                    adapter.registerAdapterDataObserver(parentObserver)
+                    catalogAdapter.registerAdapterDataObserver(railObserver)
+                }
+                try {
+                    val snapshot = store.getPlaybackProgress(profileId, title.stableId)
+                        ?: error("playback snapshot missing")
+                    val reference = "orbit-library-artwork:" + "a".repeat(64) + ":" + "b".repeat(64)
+                    assertTrue(store.compareAndSetResumeArtworkRef(profileId, title.stableId,
+                        snapshot.sourceId, snapshot.updatedAt, snapshot.resumeEpisodeId,
+                        snapshot.resumeEpisodeTitle, snapshot.resumeSeason, snapshot.resumeEpisodeNumber,
+                        snapshot.resumeArtworkRef, reference))
+                    await("artwork listener invalidates Continue Watching") { changed.contains(rowIndex) }
+                    instrumentation.waitForIdleSync()
+                    SystemClock.sleep(300)
+                    assertEquals(listOf(rowIndex), changed.toList())
+                    assertEquals(0, structural.get())
+                    assertEquals(0, unrelated.get())
+                    onMain { assertSame(catalogAdapter, rail.adapter) }
+                } finally {
+                    onMain {
+                        adapter.unregisterAdapterDataObserver(parentObserver)
+                        catalogAdapter.unregisterAdapterDataObserver(railObserver)
+                    }
+                }
+            } finally { store.clearContinueWatching(profileId) }
+        }
+    }
+
+    @Test
     fun metaVerticalBoundaryBenchmark() {
         assumeTrue(BuildConfig.META_LOOKAHEAD in setOf("predictive", "buffered"))
         fixtureApi.metaExtraDescriptors = 6
@@ -1070,7 +1138,9 @@ class HomeFeedRouteRetentionInstrumentationTest {
         }
         fixtureApi.firstHomePageHasNext = false
         fixtureApi.pauseFirstHomePage = false
-        fixtureApi.additionalHomeShelfCount = 0
+        // Leave enough trailing content to put the long shelf at offset zero.
+        // These rows have no artwork and do not participate in the poster budget.
+        fixtureApi.additionalHomeShelfCount = 2
 
         val markerDirectory = File(target.cacheDir, FIXTURE_DIRECTORY_NAME)
         assertTrue("the provider runtime marker directory is app-private",
@@ -1129,16 +1199,61 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 .scrollToPositionWithOffset(position, 0)
             position
         }
-        await("the long provider shelf row attaches in the vertical Home viewport after an unchanged publication") {
-            onMainValue {
-                val holder = homeViewport.findViewHolderForAdapterPosition(targetRowPosition)
-                    ?: return@onMainValue false
-                findView(holder.itemView) {
-                    it is TextView && it.text?.toString() == LONG_SHELF_TITLE
-                } != null
+        val controller = onMainValue { checkNotNull(readField(shell!!, "tvDirectionalFocus")) }
+        fun RecyclerView.isSettledForBurst() = isAttachedToWindow && hasWindowFocus()
+            && scrollState == RecyclerView.SCROLL_STATE_IDLE && !isComputingLayout
+            && !isLayoutRequested && !hasPendingAdapterUpdates()
+        fun RecyclerView.layoutState() = "scroll=$scrollState, computing=$isComputingLayout, " +
+            "layoutRequested=$isLayoutRequested, updates=${hasPendingAdapterUpdates()}"
+        fun shelfOffset(row: View): Int {
+            val bounds = Rect()
+            homeViewport.getDecoratedBoundsWithMargins(row, bounds)
+            return bounds.top - homeViewport.paddingTop
+        }
+        fun homeDiagnostics() = onUiValue {
+            val layout = homeViewport.layoutManager as LinearLayoutManager
+            val row = layout.findViewByPosition(targetRowPosition)
+            val focusedRow = shell!!.currentFocus?.let(homeViewport::findContainingItemView)
+            "targetRow=$targetRowPosition, offset=${row?.let(::shelfOffset)}, " +
+                "firstVisible=${layout.findFirstVisibleItemPosition()}, " +
+                "focusedRow=${focusedRow?.let(homeViewport::getChildAdapterPosition)}, " +
+                "focus=${shell!!.currentFocus?.tag}, touchMode=${homeViewport.isInTouchMode}, " +
+                "pendingViewport=${readField(controller, "pendingViewport")}, " +
+                "home(${homeViewport.layoutState()})"
+        }
+        fun awaitHomeSetup(message: String, ready: () -> Boolean) {
+            try {
+                awaitNextAnimationFrame(homeViewport)
+                await(message) { onMainValue(ready) }
+            } catch (failure: AssertionError) {
+                throw AssertionError("$message: ${homeDiagnostics()}", failure)
             }
         }
+        fun awaitShelfAlignment(stage: String) {
+            awaitHomeSetup("the long provider shelf aligns at the top $stage") {
+                val layout = homeViewport.layoutManager as LinearLayoutManager
+                val row = homeViewport.findViewHolderForAdapterPosition(targetRowPosition)
+                    ?.itemView ?: return@awaitHomeSetup false
+                homeViewport.isSettledForBurst() && layout.findFirstVisibleItemPosition() == targetRowPosition
+                    && kotlin.math.abs(shelfOffset(row)) <= 1
+                    && findView(row) { it is TextView && it.text?.toString() == LONG_SHELF_TITLE } != null
+            }
+        }
+        awaitShelfAlignment("after an unchanged publication")
         Log.i("OrbitRapidHomeRail", "stage=long-shelf-attached row=$targetRowPosition")
+
+        // Down may move focus to Featured and detach the shelf. Wait for the
+        // vertical search to finish, then reacquire the rail only after realigning it.
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+        awaitHomeSetup("remote input leaves touch mode and finishes vertical Home navigation") {
+            !homeViewport.isInTouchMode && homeViewport.isSettledForBurst()
+                && readField(controller, "pendingViewport") == null
+        }
+        onMain {
+            (homeViewport.layoutManager as LinearLayoutManager)
+                .scrollToPositionWithOffset(targetRowPosition, 0)
+        }
+        awaitShelfAlignment("after leaving touch mode")
         val rail = findHomeRail(shell!!, LONG_SHELF_TITLE)
             ?: throw AssertionError("the long provider rail must be mounted")
         onMain {
@@ -1192,17 +1307,39 @@ class HomeFeedRouteRetentionInstrumentationTest {
         assertEquals("the unique target poster needs one fixture HTTP fetch before recycling",
             1, fixtureArtworkFixtureRequestCount(targetPath))
 
+        fun burstDiagnostics() = onUiValue {
+            val focusedItem = shell!!.currentFocus?.let(rail::findContainingItemView)
+            val position = focusedItem?.let(rail::getChildAdapterPosition) ?: RecyclerView.NO_POSITION
+            homeRailFocusDiagnostics(shell!!, rail, targetCard) +
+                ", focusedPosition=$position, ${homeDiagnostics()}, rail(${rail.layoutState()})"
+        }
         awaitHomeRailFocusReady(shell!!, rail, targetCard, targetIndex,
             "the target card is ready for D-pad focus")
-        // Leave touch mode without dispatching a vertical navigation event that moves the fixture away.
+        // Leave touch mode without moving to another rail.
         instrumentation.setInTouchMode(false)
-        val focusDiagnostics = homeRailFocusDiagnostics(shell!!, rail, targetCard)
-
         onMain {
-            assertTrue("the loaded target card receives remote focus; $focusDiagnostics",
+            assertTrue("the loaded target card receives remote focus; " +
+                    homeRailFocusDiagnostics(shell!!, rail, targetCard),
                 targetCard.requestFocus())
         }
-        Log.i("OrbitRapidHomeRail", "stage=target-focused")
+        fun targetFocusIsStable() = onMainValue {
+            val item = rail.findContainingItemView(targetCard) ?: return@onMainValue false
+            shell!!.currentFocus === targetCard && !rail.isInTouchMode
+                && rail.getChildAdapterPosition(item) == targetIndex
+                && homeViewport.isSettledForBurst() && rail.isSettledForBurst()
+        }
+        try {
+            await("the target card owns focus at position $targetIndex before the burst") {
+                targetFocusIsStable()
+            }
+            awaitNextAnimationFrame(homeViewport)
+        } catch (failure: AssertionError) {
+            throw AssertionError("target focus did not settle: ${burstDiagnostics()}", failure)
+        }
+        val focusDiagnostics = burstDiagnostics()
+        assertTrue("focus stays on the target across layout frames; $focusDiagnostics",
+            targetFocusIsStable())
+        Log.i("OrbitRapidHomeRail", "stage=target-focused $focusDiagnostics")
 
         fun focusedRailPosition(): Int = onMainValue {
             val focused = shell!!.currentFocus ?: return@onMainValue RecyclerView.NO_POSITION
@@ -1220,7 +1357,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
         Log.i("OrbitRapidHomeRail", "stage=right-burst position=$reachedPosition " +
                 "keys=$rightKeyCount elapsed=${rightBurstElapsedMs}ms")
         assertTrue("fast DPAD_RIGHT traverses enough unique posters to recycle the target; " +
-                "position=$reachedPosition, keyEvents=$rightKeyCount, elapsed=${rightBurstElapsedMs}ms",
+                "position=$reachedPosition, keyEvents=$rightKeyCount, elapsed=${rightBurstElapsedMs}ms, " +
+                "start=$focusDiagnostics, end=" + burstDiagnostics(),
             reachedPosition >= recyclePastIndex)
         assertTrue("fast DPAD_RIGHT stays responsive while recycling; elapsed=${rightBurstElapsedMs}ms",
             rightBurstElapsedMs <= 4_000L)
@@ -2531,12 +2669,86 @@ class HomeFeedRouteRetentionInstrumentationTest {
             assertTrue("the first RTL card remains focusable after returning to it",
                 rtlFirstCard.requestFocus())
         }
+        val viewAll = findHomeViewAllButton(shell!!, LONG_SHELF_TITLE)
+            ?: throw AssertionError("the target shelf View all action must be mounted")
         onMain {
-            val viewAll = findHomeViewAllButton(shell!!, LONG_SHELF_TITLE)
-                ?: throw AssertionError("the target shelf View all action must be mounted")
             assertTrue("the target shelf opens its expanded View all grid", viewAll.performClick())
         }
         await("the expanded Home grid must be mounted while page two is loading") {
+            readField(shell!!, "expandedHomeRailList") is RecyclerView
+        }
+        val firstExpandedList = readField(shell!!, "expandedHomeRailList") as RecyclerView
+        val firstExpandedAdapter = firstExpandedList.adapter
+            ?: throw AssertionError("the first expanded Home grid adapter must be mounted")
+        assertEquals("the expanded grid has one loading footer after its first page",
+            HOME_ITEM_COUNT + 1, firstExpandedAdapter.itemCount)
+        assertEquals("the loading footer occupies exactly the final grid row", 1,
+            firstExpandedAdapter.getItemViewType(HOME_ITEM_COUNT))
+        await("the first View all poster is attached") {
+            onMainValue { firstExpandedList.findViewHolderForAdapterPosition(0) != null }
+        }
+        val firstExpandedPoster = onMainValue {
+            val holder = firstExpandedList.findViewHolderForAdapterPosition(0)
+                ?: throw AssertionError("the first View all poster must remain attached")
+            (holder.itemView as? ViewGroup)?.getChildAt(0)
+                ?: throw AssertionError("the first View all poster tile must be mounted")
+        }
+        val firstExpandedUnderline = findView(firstExpandedPoster) {
+            it.tag == "home_rail_focus_indicator"
+        } ?: throw AssertionError("the first View all poster must expose its focus underline")
+        val accentColor = readField(shell!!, "accentColor") as Int
+        val firstUnderlineColor = onMainValue {
+            (firstExpandedUnderline.background as? android.graphics.drawable.ColorDrawable)?.color
+        } ?: throw AssertionError("the first View all underline must have a solid accent color")
+        assertEquals("the View all focus underline uses the teal Home accent",
+            accentColor, firstUnderlineColor)
+        await("opening View all focuses the first poster and shows its underline") {
+            onMainValue {
+                firstExpandedList.findFocus() === firstExpandedPoster
+                    && firstExpandedUnderline.visibility == View.VISIBLE
+            }
+        }
+        await("the next View all poster is attached before checking selection transfer") {
+            onMainValue { firstExpandedList.findViewHolderForAdapterPosition(1) != null }
+        }
+        val nextExpandedPoster = onMainValue {
+            val holder = firstExpandedList.findViewHolderForAdapterPosition(1)
+                ?: throw AssertionError("the next View all poster must be attached")
+            (holder.itemView as? ViewGroup)?.getChildAt(0)
+                ?: throw AssertionError("the next View all poster tile must be mounted")
+        }
+        val nextExpandedUnderline = findView(nextExpandedPoster) {
+            it.tag == "home_rail_focus_indicator"
+        } ?: throw AssertionError("the next View all poster must expose its focus underline")
+        assertFalse("the first View all poster is the only selected tile",
+            onMainValue {
+                nextExpandedPoster.isFocused
+                    || nextExpandedUnderline.visibility == View.VISIBLE
+            })
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        await("D-pad Right moves visible focus to the next View all poster") {
+            onMainValue {
+                firstExpandedList.findFocus() === nextExpandedPoster
+                    && firstExpandedUnderline.visibility != View.VISIBLE
+                    && nextExpandedUnderline.visibility == View.VISIBLE
+            }
+        }
+        assertEquals("the next selected poster keeps the teal underline",
+            accentColor, onMainValue {
+                (nextExpandedUnderline.background as? android.graphics.drawable.ColorDrawable)?.color
+                    ?: Color.TRANSPARENT
+            })
+        val firstExpandedDialog = readField(shell!!, "expandedHomeRailDialog") as AlertDialog
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        await("Back closes the expanded View all grid") { !firstExpandedDialog.isShowing }
+        await("Back restores focus to the originating View all action") {
+            onMainValue { viewAll.hasFocus() }
+        }
+        onMain {
+            assertTrue("the same Home shelf can reopen View all after Back",
+                viewAll.performClick())
+        }
+        await("the reopened View all grid is mounted") {
             readField(shell!!, "expandedHomeRailList") is RecyclerView
         }
         val expandedList = readField(shell!!, "expandedHomeRailList") as RecyclerView

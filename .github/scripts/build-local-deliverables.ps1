@@ -1,6 +1,7 @@
 param(
     [switch] $ForceArchives,
     [switch] $SourceArchiveOnly,
+    [switch] $PortableArchiveOnly,
     [switch] $SkipPublishedReleaseCheck,
     [switch] $SkipTests,
     [switch] $Offline
@@ -14,7 +15,8 @@ $ErrorActionPreference = 'Stop'
 # 3. Compile and verify the versioned Windows installer.
 # 4. Build the Android APK, create versioned archives, then verify all deliverables.
 # 5. Print exact paths, sizes, and SHA-256 hashes without publishing a release.
-# -SourceArchiveOnly skips release checks, signing setup, builds, and tests; -ForceArchives is required to replace an existing ZIP.
+# -SourceArchiveOnly skips release checks, signing setup, builds, and tests; -PortableArchiveOnly rebuilds only the verified portable ZIP.
+# -ForceArchives is required to replace an existing ZIP.
 # -SkipPublishedReleaseCheck skips only the GitHub release comparison; local version checks still run.
 # -SkipTests omits test tasks and test-source compilation while retaining formatting, main compilation, and packaging.
 # -Offline uses installed Gradle distributions and cached dependencies only. It requires local JDK 21, JDK 17, Android SDK,
@@ -29,6 +31,9 @@ $versionLine = Get-Content -LiteralPath (Join-Path $repoRoot 'android/gradle.pro
 if ($null -eq $versionLine) { throw 'ORBIT_RELEASE_VERSION_NAME was not found in android/gradle.properties.' }
 $version = ($versionLine -split '=', 2)[1].Trim()
 if ($version -notmatch '^\d+(?:\.\d+){2,3}$') { throw "Invalid ORBIT_RELEASE_VERSION_NAME: $version" }
+if ($PortableArchiveOnly -and ($SourceArchiveOnly -or $SkipPublishedReleaseCheck -or $SkipTests -or $Offline)) {
+    throw '-PortableArchiveOnly cannot be combined with source-only, release-check, test, or offline switches.'
+}
 
 function Get-InstalledGradle([string] $ProjectDirectory) {
     $wrapperPropertiesPath = Join-Path $ProjectDirectory 'gradle/wrapper/gradle-wrapper.properties'
@@ -69,7 +74,7 @@ function Get-LocalMsvcVcVars64 {
     return $null
 }
 
-if ($Offline -and -not $SourceArchiveOnly) {
+if ($Offline -and -not $SourceArchiveOnly -and -not $PortableArchiveOnly) {
     if (-not $SkipPublishedReleaseCheck) {
         throw 'Offline mode also requires -SkipPublishedReleaseCheck because the published-release comparison calls GitHub.'
     }
@@ -85,14 +90,14 @@ if ($Offline -and -not $SourceArchiveOnly) {
     }
 }
 
-if (-not $SourceArchiveOnly) {
+if (-not $SourceArchiveOnly -and -not $PortableArchiveOnly) {
     & (Join-Path $PSScriptRoot 'verify-android-release-version.ps1') `
         -ExpectedVersion $version `
         -Repository 'SMRiaz-SA/Auras-Orbit' `
         -SkipPublishedReleaseCheck:$SkipPublishedReleaseCheck
 }
 
-if (-not $SourceArchiveOnly) {
+if (-not $SourceArchiveOnly -and -not $PortableArchiveOnly) {
     $androidProject = Join-Path $repoRoot 'android'
     $localSigningPropertiesPath = Join-Path $repoRoot 'android-reference/app/build/test-signing/local-signing.properties'
     $localSigningProperties = @{}
@@ -191,11 +196,180 @@ $androidApk = Join-Path $outputDirectory 'Auras-Orbit.apk'
 $versionedAndroidApk = Join-Path $outputDirectory "$version.apk"
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 
-$archiveTargets = if ($SourceArchiveOnly) { @($sourceZip) } else { @($portableZip, $sourceZip) }
+$portableRequiredEntries = @(
+    'Auras-Orbit/Auras-Orbit.exe',
+    'Auras-Orbit/app/bcprov-jdk18on-1.86-be141108af4f440b82b47194c72506b.jar',
+    'Auras-Orbit/legal/AURAS-ORBIT-LICENSE.txt',
+    'Auras-Orbit/legal/AURAS-ORBIT-NOTICE.txt',
+    'Auras-Orbit/legal/THIRD-PARTY-NOTICES.txt',
+    'Auras-Orbit/legal/CLOUDSTREAM-UPSTREAM-LICENSE.txt',
+    'Auras-Orbit/legal/WEBVIEW2-SDK-LICENSE.txt',
+    'Auras-Orbit/legal/WEBVIEW2-SDK-NOTICE.txt',
+    'Auras-Orbit/legal/MPV-LICENSE.GPL.txt',
+    'Auras-Orbit/legal/MPV-PROVENANCE.txt'
+)
+
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+if (-not ('AurasOrbitPortableZipCrc32' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+
+public static class AurasOrbitPortableZipCrc32 {
+    private static readonly uint[] Table = BuildTable();
+
+    private static uint[] BuildTable() {
+        var table = new uint[256];
+        for (uint i = 0; i < table.Length; i++) {
+            uint value = i;
+            for (int bit = 0; bit < 8; bit++) {
+                value = (value & 1) == 1 ? 0xedb88320U ^ (value >> 1) : value >> 1;
+            }
+            table[i] = value;
+        }
+        return table;
+    }
+
+    public static uint Compute(Stream stream, out long byteCount) {
+        uint crc = 0xffffffffU;
+        byteCount = 0;
+        byte[] buffer = new byte[81920];
+        int read;
+        while ((read = stream.Read(buffer, 0, buffer.Length)) != 0) {
+            byteCount += read;
+            for (int i = 0; i < read; i++) {
+                crc = Table[(int)((crc ^ buffer[i]) & 0xff)] ^ (crc >> 8);
+            }
+        }
+        return ~crc;
+    }
+}
+'@
+}
+
+function Assert-ZipIntegrity([string] $ArchivePath) {
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $stream = $entry.Open()
+            [long] $actualLength = 0
+            try {
+                try {
+                    $actualCrc32 = [AurasOrbitPortableZipCrc32]::Compute($stream, [ref] $actualLength)
+                } catch {
+                    throw "ZIP entry '$($entry.FullName)' failed CRC validation: $($_.Exception.Message)"
+                }
+            } finally {
+                $stream.Dispose()
+            }
+            if ($actualLength -ne $entry.Length) {
+                throw "ZIP entry '$($entry.FullName)' has $actualLength extracted bytes; central directory reports $($entry.Length)."
+            }
+            if ($actualCrc32 -ne $entry.Crc32) {
+                throw ("ZIP entry '{0}' has CRC-32 {1:X8}; central directory reports {2:X8}." -f
+                    $entry.FullName, $actualCrc32, $entry.Crc32)
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function Assert-PortableArchive([string] $ArchivePath, [string] $DistributionDirectory) {
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        $entryNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $entries = @($archive.Entries | ForEach-Object { $_.FullName })
+        foreach ($entryName in $entries) {
+            if (-not $entryNames.Add($entryName)) { throw "Portable ZIP contains duplicate entry '$entryName'." }
+            if ($entryName -cne 'Auras-Orbit/' -and -not $entryName.StartsWith('Auras-Orbit/', [System.StringComparison]::Ordinal)) {
+                throw "Portable ZIP entry is outside the Auras-Orbit root: '$entryName'."
+            }
+        }
+        if ($entries -notcontains 'Auras-Orbit/') { throw 'Portable ZIP is missing its Auras-Orbit/ root directory.' }
+        if ($entries -contains 'META-INF/MANIFEST.MF') { throw 'Portable ZIP contains an injected root JAR manifest.' }
+        foreach ($requiredEntry in $script:portableRequiredEntries) {
+            if ($entries -notcontains $requiredEntry) { throw "Portable ZIP is missing $requiredEntry" }
+        }
+
+        $expectedEntries = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $expectedEntries.Add('Auras-Orbit/') | Out-Null
+        $distributionRoot = [System.IO.Path]::GetFullPath($DistributionDirectory).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        foreach ($item in Get-ChildItem -LiteralPath $DistributionDirectory -Force -Recurse) {
+            $relativePath = $item.FullName.Substring($distributionRoot.Length).Replace('\', '/')
+            $expectedEntry = 'Auras-Orbit/' + $relativePath
+            if ($item.PSIsContainer) { $expectedEntry += '/' }
+            if (-not $expectedEntries.Add($expectedEntry)) { throw "Portable distribution contains duplicate path '$expectedEntry'." }
+        }
+        foreach ($expectedEntry in $expectedEntries) {
+            if (-not $entryNames.Contains($expectedEntry)) { throw "Portable ZIP is missing distribution entry '$expectedEntry'." }
+        }
+        foreach ($entryName in $entryNames) {
+            if (-not $expectedEntries.Contains($entryName)) { throw "Portable ZIP has an unexpected entry '$entryName'." }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function Get-JarExecutable {
+    if (-not [string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
+        $javaHomeJar = Join-Path $env:JAVA_HOME 'bin/jar.exe'
+        if (Test-Path -LiteralPath $javaHomeJar -PathType Leaf) { return $javaHomeJar }
+    }
+    $jarCommand = Get-Command jar.exe -ErrorAction SilentlyContinue
+    if ($null -ne $jarCommand -and -not [string]::IsNullOrWhiteSpace($jarCommand.Source)) {
+        return $jarCommand.Source
+    }
+    throw 'A JDK jar.exe executable is required to create the portable ZIP.'
+}
+
+function New-PortableDistributionArchive([string] $DistributionDirectory, [string] $ArchivePath) {
+    if (-not (Test-Path -LiteralPath $DistributionDirectory -PathType Container)) {
+        throw "Portable distribution directory was not found: $DistributionDirectory"
+    }
+    $directoryName = Split-Path -Leaf $DistributionDirectory
+    if ($directoryName -cne 'Auras-Orbit') { throw "Expected the portable distribution root to be Auras-Orbit; found '$directoryName'." }
+
+    $archiveDirectory = Split-Path -Parent $ArchivePath
+    $temporaryArchive = Join-Path $archiveDirectory ('.' + [System.IO.Path]::GetFileName($ArchivePath) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $jarExecutable = Get-JarExecutable
+    try {
+        & $jarExecutable --create --file $temporaryArchive --no-manifest -C (Split-Path -Parent $DistributionDirectory) $directoryName
+        if ($LASTEXITCODE -ne 0) { throw "JDK jar failed to create the portable ZIP (exit code $LASTEXITCODE)." }
+
+        Assert-PortableArchive -ArchivePath $temporaryArchive -DistributionDirectory $DistributionDirectory
+        Assert-ZipIntegrity $temporaryArchive
+        [System.IO.File]::Move($temporaryArchive, $ArchivePath, $true)
+    } finally {
+        if (Test-Path -LiteralPath $temporaryArchive -PathType Leaf) {
+            Remove-Item -LiteralPath $temporaryArchive -Force
+        }
+    }
+}
+
+$archiveTargets = if ($SourceArchiveOnly) {
+    @($sourceZip)
+} elseif ($PortableArchiveOnly) {
+    @($portableZip)
+} else {
+    @($portableZip, $sourceZip)
+}
 foreach ($archive in $archiveTargets) {
     if ((Test-Path -LiteralPath $archive -PathType Leaf) -and -not $ForceArchives) {
         throw "Output already exists; move it aside or rerun with -ForceArchives: $archive"
     }
+}
+
+if ($PortableArchiveOnly) {
+    & (Join-Path $PSScriptRoot 'verify-distribution.ps1') -ExpectedVersion $version
+    New-PortableDistributionArchive -DistributionDirectory $distribution -ArchivePath $portableZip
+    $portableFile = Get-Item -LiteralPath $portableZip
+    $portableHash = (Get-FileHash -LiteralPath $portableZip -Algorithm SHA256).Hash
+    Write-Host ("Portable archive: {0} | {1:N0} bytes | SHA-256 {2}" -f $portableFile.FullName, $portableFile.Length, $portableHash)
+    return
 }
 
 $sourceItems = [System.Collections.Generic.List[object]]::new()
@@ -511,16 +685,8 @@ if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE
 & (Join-Path $PSScriptRoot 'verify-distribution.ps1') -ExpectedVersion $version -RequireInstaller
 if ($LASTEXITCODE -ne 0) { throw 'Portable distribution and installer verification failed.' }
 
-Add-Type -AssemblyName System.IO.Compression
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-if (Test-Path -LiteralPath $portableZip) { Remove-Item -LiteralPath $portableZip -Force }
 if (Test-Path -LiteralPath $sourceZip) { Remove-Item -LiteralPath $sourceZip -Force }
-[System.IO.Compression.ZipFile]::CreateFromDirectory(
-    $distribution,
-    $portableZip,
-    [System.IO.Compression.CompressionLevel]::Optimal,
-    $true
-)
+New-PortableDistributionArchive -DistributionDirectory $distribution -ArchivePath $portableZip
 
 $sourceArchive = [System.IO.Compression.ZipFile]::Open(
     $sourceZip,
@@ -534,25 +700,7 @@ try {
     $sourceArchive.Dispose()
 }
 
-$portableArchiveCheck = [System.IO.Compression.ZipFile]::OpenRead($portableZip)
-try {
-    $portableEntries = @($portableArchiveCheck.Entries | ForEach-Object { $_.FullName })
-    foreach ($requiredEntry in @(
-        'Auras-Orbit/Auras-Orbit.exe',
-        'Auras-Orbit/legal/AURAS-ORBIT-LICENSE.txt',
-        'Auras-Orbit/legal/AURAS-ORBIT-NOTICE.txt',
-        'Auras-Orbit/legal/THIRD-PARTY-NOTICES.txt',
-        'Auras-Orbit/legal/CLOUDSTREAM-UPSTREAM-LICENSE.txt',
-        'Auras-Orbit/legal/WEBVIEW2-SDK-LICENSE.txt',
-        'Auras-Orbit/legal/WEBVIEW2-SDK-NOTICE.txt',
-        'Auras-Orbit/legal/MPV-LICENSE.GPL.txt',
-        'Auras-Orbit/legal/MPV-PROVENANCE.txt'
-    )) {
-        if ($portableEntries -notcontains $requiredEntry) { throw "Portable ZIP is missing $requiredEntry" }
-    }
-} finally {
-    $portableArchiveCheck.Dispose()
-}
+Assert-PortableArchive -ArchivePath $portableZip -DistributionDirectory $distribution
 
 $sourceArchiveCheck = [System.IO.Compression.ZipFile]::OpenRead($sourceZip)
 try {
@@ -574,21 +722,7 @@ try {
     $sourceArchiveCheck.Dispose()
 }
 
-function Assert-ZipIntegrity([string] $ArchivePath) {
-    $archive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
-    try {
-        foreach ($entry in $archive.Entries) {
-            $stream = $entry.Open()
-            try { $stream.CopyTo([System.IO.Stream]::Null) }
-            finally { $stream.Dispose() }
-        }
-    } finally {
-        $archive.Dispose()
-    }
-}
-
 Assert-ZipIntegrity $sourceZip
-Assert-ZipIntegrity $portableZip
 
 Write-Host "Portable directory: $distribution"
 foreach ($artifact in @((Join-Path $outputDirectory 'Auras-Orbit-Setup.exe'), $portableZip, $sourceZip, $androidApk, $versionedAndroidApk)) {

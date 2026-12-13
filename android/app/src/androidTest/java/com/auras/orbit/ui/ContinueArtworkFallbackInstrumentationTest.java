@@ -34,7 +34,7 @@ public final class ContinueArtworkFallbackInstrumentationTest {
             if(constructor.getParameterCount()!=23 || constructor.getParameterTypes()[21]!=String.class || constructor.getParameterTypes()[22]!=String.class)continue;
             constructor.setAccessible(true);
             return (SavedTitle)constructor.newInstance("fixture",source,"Fixture","SERIES","",""+poster,
-                    "","","","",0L,false,"",1L,100L,"episode","Episode",episode,1,1,0L,fallback,"");
+                    "","","","",0L,false,"",1L,100L,"episode","Episode",episode,1,1,0L,fallback,"IN_PROGRESS");
         }
         throw new AssertionError("SavedTitle constructor missing");
     }

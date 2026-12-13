@@ -268,12 +268,7 @@ jobs:
 
     - name: Archive portable distribution
       shell: pwsh
-      run: |
-        $version = $env:GITHUB_REF_NAME.Substring(1)
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $package = Join-Path $env:GITHUB_WORKSPACE 'desktop-app/build/compose/binaries/main/app/Auras-Orbit'
-        $archive = Join-Path $env:GITHUB_WORKSPACE "desktop-app/build/outputs/Auras-Orbit-Portable-$version.zip"
-        [System.IO.Compression.ZipFile]::CreateFromDirectory($package, $archive, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+      run: .\.github\scripts\build-local-deliverables.ps1 -PortableArchiveOnly -ForceArchives
 
     - name: Create curated source archive
       shell: pwsh
