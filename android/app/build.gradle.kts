@@ -326,3 +326,23 @@ androidComponents {
         }
     }
 }
+
+// Meta-only in-process benchmark harness: AGP generates independent shrunk L8
+// runtimes for the target and test APK. The instrumentation classloader can
+// select the test runtime first, so trace both sets of DEX references when
+// generating it. This changes only the instrumentation APK, not the target.
+if (metaBenchmarkAndroidTest) {
+    gradle.projectsEvaluated {
+        val appL8 = tasks.named(
+            "l8DexDesugarLibMetaBenchmark",
+            com.android.build.gradle.internal.tasks.L8DexDesugarLibTask::class.java
+        ).get()
+        tasks.named(
+            "l8DexDesugarLibMetaBenchmarkAndroidTest",
+            com.android.build.gradle.internal.tasks.L8DexDesugarLibTask::class.java
+        ).configure {
+            dexFiles.from(appL8.dexFiles)
+            dependsOn(appL8)
+        }
+    }
+}

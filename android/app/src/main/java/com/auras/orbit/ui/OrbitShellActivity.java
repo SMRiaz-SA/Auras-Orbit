@@ -7204,8 +7204,11 @@ public final class OrbitShellActivity extends Activity implements
         android.view.Display display = getWindowManager().getDefaultDisplay();
         final long deadline = (long)(1_000_000_000.0 / Math.max(30.0, display.getRefreshRate()));
         metaFrameListener = (window, metrics, dropped) -> {
+            if (metrics.getMetric(android.view.FrameMetrics.FIRST_DRAW_FRAME) == 1L) return;
             long duration = metrics.getMetric(android.view.FrameMetrics.TOTAL_DURATION);
-            if (duration >= 0) metaFrameBudget.record(duration > deadline,
+            long actualDeadline = android.os.Build.VERSION.SDK_INT >= 31
+                    ? metrics.getMetric(android.view.FrameMetrics.DEADLINE) : deadline;
+            if (duration > 0 && actualDeadline > 0) metaFrameBudget.record(duration > actualDeadline,
                     android.os.SystemClock.elapsedRealtime());
         };
         getWindow().addOnFrameMetricsAvailableListener(metaFrameListener, providerUiHandler);
@@ -7306,11 +7309,7 @@ public final class OrbitShellActivity extends Activity implements
                 return;
             }
         }
-        if (metaRenderingPressure()) {
-            if (artworkBudgetPercent == 100 && metaBufferPressureRetries-- > 0)
-                providerUiHandler.postDelayed(metaBufferTick, 1100L);
-            return;
-        }
+        final boolean renderPressure = metaRenderingPressure();
         RecyclerView viewport = homeFeedRowsViewport;
         View rowView = focused == null ? null : viewport.findContainingItemView(focused);
         int position = rowView == null ? -1 : viewport.getChildAdapterPosition(rowView);
@@ -7328,6 +7327,14 @@ public final class OrbitShellActivity extends Activity implements
                         || TextUtils.isEmpty(state.nextCursor)) continue;
                 boolean recentDown = metaLastDownMs >= 0 && now - metaLastDownMs <= 2500L;
                 if (!metaBufferPolicy().needsShelves(usableAhead, recentDown)) return;
+                // At most one useful next shelf may be retrieved during transient
+                // rendering pressure; suppress deeper optional fill until recovery.
+                if (renderPressure && usableAhead > 0
+                        && !(usableAhead == 1 && position < 0)) {
+                    if (metaBufferPressureRetries-- > 0)
+                        providerUiHandler.postDelayed(metaBufferTick, 1100L);
+                    return;
+                }
                 requestHomeCatalogContinuation(state, homeScrollGestureId, true);
                 return;
             }

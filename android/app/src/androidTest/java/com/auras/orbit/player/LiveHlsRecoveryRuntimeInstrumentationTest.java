@@ -80,18 +80,25 @@ public final class LiveHlsRecoveryRuntimeInstrumentationTest {
         await("HLS manifest request", () -> fixture.playlistRequests() > 0, RECOVERY_WAIT_MS);
         await("transient HLS segment request", () -> fixture.segmentRequests() > 0,
                 RECOVERY_WAIT_MS);
-        await("Orbit schedules a bounded live retry", () -> retryAttempts(playerActivity) == 1,
-                RECOVERY_WAIT_MS);
+        // The retry counter and runnable are main-thread owned. Observe the pending
+        // task and restore the fixture in one main-loop transaction, not separate
+        // reflection reads racing the one-second retry timer.
+        AtomicInteger manifestsAtRestore = new AtomicInteger(-1);
+        await("Orbit schedules a bounded live retry before transport restoration", () -> {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+                if (retryAttempts(playerActivity) != 1
+                        || objectField(playerActivity, "liveRetryTask") == null) return;
+                assertEquals("the retry targets the same live media item", "live-fixture-item",
+                        stringField(playerActivity, "liveRecoveryItemKey").split("\n", 2)[0]);
+                assertEquals("the retry keeps the originally selected source", "live-hls-fixture",
+                        currentSourceId(playerActivity));
+                manifestsAtRestore.set(fixture.playlistRequests());
+                fixture.failAllSegments(false);
+            });
+            return manifestsAtRestore.get() >= 0;
+        }, RECOVERY_WAIT_MS);
 
-        assertEquals("the retry targets the same live media item", "live-fixture-item",
-                stringField(playerActivity, "liveRecoveryItemKey").split("\n", 2)[0]);
-        assertEquals("the retry keeps the originally selected source", "live-hls-fixture",
-                currentSourceId(playerActivity));
-        assertTrue("the actual retry task is pending before the outage is restored",
-                objectField(playerActivity, "liveRetryTask") != null);
-
-        int manifestsBeforeRetry = fixture.playlistRequests();
-        fixture.failAllSegments(false);
+        int manifestsBeforeRetry = manifestsAtRestore.get();
 
         await("same-source playlist reload after restoration",
                 () -> fixture.playlistRequests() > manifestsBeforeRetry, RECOVERY_WAIT_MS);

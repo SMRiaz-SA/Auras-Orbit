@@ -670,6 +670,10 @@ class HomeFeedRouteRetentionInstrumentationTest {
     fun metaBufferedAppendDoesNotNotifyUnrelatedRail() {
         assumeTrue(BuildConfig.META_LOOKAHEAD == "buffered")
         fixtureApi.pauseSecondHomePage = true
+        heroArtworkFixture = HeroArtworkFixtureServer()
+        fixtureApi.railPosterUrls = (0 until HOME_ITEM_COUNT).map { index ->
+            heroArtworkFixture!!.url("/rail-poster-$index.png")
+        }
         installMetaCatalogFixture()
         val shortRail = focusMetaRail(SHELF_TITLE, 1)
         val longRail = onMainValue { findHomeRailAttached(shell!!, LONG_SHELF_TITLE) }
@@ -705,7 +709,38 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 shortState.javaClass).apply { isAccessible = true }
             onMain { request.invoke(shell!!, shortState) }
             await("one continuation starts") { fixtureApi.homeRequests.size == 2 }
+            var poster: ImageView? = null
+            await("unrelated visible poster is loaded") {
+                onMainValue {
+                    val holder = longRail.findViewHolderForAdapterPosition(0)
+                    poster = holder?.itemView?.let { findView(it) { view -> view is ImageView } } as? ImageView
+                    val visible = Rect()
+                    poster?.let { it.drawable is BitmapDrawable && it.getGlobalVisibleRect(visible)
+                            && visible.width() >= 20 && visible.height() >= 20 } == true
+                }
+            }
+            val roi = onMainValue {
+                Rect().also { assertTrue(poster!!.getGlobalVisibleRect(it)); it.inset(4, 4) }
+            }
+            fun pixels(): IntArray {
+                val screenshot = instrumentation.uiAutomation.takeScreenshot()
+                    ?: throw AssertionError("compositor screenshot unavailable")
+                val result = IntArray(roi.width() * roi.height())
+                try { screenshot.getPixels(result, 0, roi.width(), roi.left, roi.top,
+                    roi.width(), roi.height()) } finally { screenshot.recycle() }
+                return result
+            }
+            val reference = pixels()
+            assertTrue("unrelated poster crop is not uniform black", reference.any { it != Color.BLACK })
             fixtureApi.releaseSecondHomePage()
+            var captured = 0
+            val captureUntil = SystemClock.elapsedRealtime() + 1000L
+            do {
+                assertTrue("visible unrelated poster pixels remain unchanged during append",
+                    reference.contentEquals(pixels()))
+                captured++
+            } while (SystemClock.elapsedRealtime() < captureUntil || captured < 5)
+            Log.i("MetaPixelIsolation", "samples=$captured pixels=${reference.size} changed=0")
             await("only requested rail receives an appended card") {
                 shortRail.adapter?.itemCount == 2
             }
@@ -724,6 +759,54 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 parentAdapter.unregisterAdapterDataObserver(parentObserver)
             }
         }
+    }
+
+    @Test
+    fun metaVerticalBoundaryBenchmark() {
+        assumeTrue(BuildConfig.META_LOOKAHEAD in setOf("predictive", "buffered"))
+        fixtureApi.metaExtraDescriptors = 6
+        fixtureApi.metaVerticalDelayMs = 1800L
+        installMetaCatalogFixture()
+        focusMetaRail(SHELF_TITLE, 1)
+        // Same dwell time and first-shelf boundary for both modes.
+        SystemClock.sleep(2300L)
+        fun hasShelf(): Boolean = onMainValue {
+            val viewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+                ?: return@onMainValue false
+            val rows = readField(viewport.adapter ?: return@onMainValue false, "rows") as? List<*>
+                ?: return@onMainValue false
+            rows.any { it != null && readField(it, "title") == "Buffer shelf 0" }
+        }
+        val start = SystemClock.elapsedRealtime()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+        if (!hasShelf()) {
+            // Use the original explicit continuation action only if the shelf has not
+            // arrived and no provider request is already in flight.
+            if (!fixtureApi.homeRequests.contains("1:Buffer catalog 0")) {
+                onMain {
+                    val viewport = findTagged(shell!!, "route_page_scroll") as RecyclerView
+                    val rows = readField(viewport.adapter!!, "rows") as List<*>
+                    val index = rows.indexOfFirst {
+                        it != null && (readField(it, "key") as? String)?.endsWith(":continuation") == true
+                    }
+                    assertTrue("continuation row exists", index >= 0)
+                    (viewport.layoutManager as LinearLayoutManager).scrollToPositionWithOffset(index, 0)
+                }
+                var button: View? = null
+                await("manual continuation control is available") {
+                    onMainValue {
+                        button = findView(shell!!.window.decorView) {
+                            it is Button && it.text.toString() == "Load more catalogs"
+                        }
+                        button != null || hasShelf()
+                    }
+                }
+                onMain { button?.performClick() }
+            }
+            await("next usable catalog arrives at boundary") { hasShelf() }
+        }
+        Log.i("MetaVerticalBenchmark", "mode=${BuildConfig.META_LOOKAHEAD} boundaryMs=${SystemClock.elapsedRealtime()-start} requests=${fixtureApi.homeRequests.size}")
+        assertTrue(hasShelf())
     }
 
     @Test
@@ -3729,6 +3812,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
         @Volatile var metaSecondPageDelayMs = 0L
         @Volatile var metaDuplicateSecondPage = false
         @Volatile var metaExtraDescriptors = 0
+        @Volatile var metaVerticalDelayMs = 0L
 
         fun releaseFirstHomePage() {
             firstHomePageReleasedAtMs.compareAndSet(0L, SystemClock.elapsedRealtime())
@@ -3752,6 +3836,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
         override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
             homeRequests.add("$page:${request.name}")
             if (request.name.startsWith("Buffer catalog ")) {
+                if (metaVerticalDelayMs > 0) SystemClock.sleep(metaVerticalDelayMs)
                 val index = request.name.substringAfterLast(" ")
                 val item = MovieSearchResponse("Buffer title $index", "$FIXTURE_TITLE_URL/buffer-$index",
                     PROVIDER_NAME, TvType.Movie, null, 2026, null, null, emptyMap(), null)
