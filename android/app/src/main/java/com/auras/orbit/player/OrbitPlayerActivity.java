@@ -283,6 +283,7 @@ public final class OrbitPlayerActivity extends Activity {
     private ProviderBatch<ProviderLinkResult> providerLinksBatch;
     private Button skipLinkLoadingButton;
     private TvLinkDiscoveryView tvLinkDiscoveryView;
+    private PhoneLinkDiscoveryView phoneLinkDiscoveryView;
     private EpisodeArtworkLoad tvLinkArtworkLoad;
     private Button queuedSkipLinkLoadingButton;
     private boolean initialLinkHandoffStarted;
@@ -1142,6 +1143,10 @@ public final class OrbitPlayerActivity extends Activity {
             showTvLinkDiscovery(pending, status, loading);
             return;
         }
+        if (!television && pending != null) {
+            showPhoneLinkDiscovery(pending, status, loading);
+            return;
+        }
         root = new FrameLayout(this);
         root.setBackgroundColor(SCREEN);
         LinearLayout message = new LinearLayout(this);
@@ -1203,10 +1208,53 @@ public final class OrbitPlayerActivity extends Activity {
         if (isDeferredProviderContextCurrent()) loadTvLinkDiscoveryArtwork(pending, screen);
     }
 
+    private void showPhoneLinkDiscovery(DeferredProviderPlayback pending, String status, boolean loading) {
+        PhoneLinkDiscoveryView screen = new PhoneLinkDiscoveryView(this, pending.media, pending.episode,
+                pending.provider.descriptor().name, status, loading, () -> {
+                    if (loading) skipInitialLinkDiscovery();
+                    else if (isDeferredProviderContextCurrent()) {
+                        showProviderResolutionState("Finding links…", true);
+                        startDeferredProviderResolution();
+                    }
+                }, () -> finishPlayback(StopReason.USER_EXIT));
+        phoneLinkDiscoveryView = screen;
+        skipLinkLoadingButton = loading ? screen.primary : null;
+        root = screen;
+        setContentView(root);
+        if (isDeferredProviderContextCurrent()) loadPhoneLinkDiscoveryArtwork(pending, screen);
+    }
+
+    /** Uses the same bounded, profile-scoped artwork pipeline as TV. */
+    private void loadPhoneLinkDiscoveryArtwork(DeferredProviderPlayback pending, PhoneLinkDiscoveryView screen) {
+        final EpisodeArtworkLoad load = new EpisodeArtworkLoad();
+        tvLinkArtworkLoad = load;
+        try {
+            load.setFuture(LOGO_EXECUTOR.submit(() -> {
+                Bitmap poster = tvDiscoveryArtwork(pending, pending.media.posterUri,
+                        "", ArtworkRepository.Role.POSTER, load);
+                Bitmap backdrop = tvDiscoveryArtwork(pending, pending.media.resumeArtworkRef,
+                        pending.media.providerFallbackArtworkUrl, ArtworkRepository.Role.BACKDROP, load);
+                if (load.isCancelled()) return;
+                final Bitmap posterResult = poster != null ? poster : backdrop;
+                final Bitmap backdropResult = backdrop != null ? backdrop : poster;
+                main.post(() -> {
+                    if (load.isCancelled() || phoneLinkDiscoveryView != screen
+                            || deferredProviderPlayback != pending || isFinishing() || isDestroyed()
+                            || !isDeferredProviderContextCurrent()) return;
+                    if (posterResult != null) screen.poster.setImageBitmap(posterResult);
+                    if (backdropResult != null) screen.backdrop.setImageBitmap(backdropResult);
+                });
+            }));
+        } catch (RuntimeException busy) {
+            load.cancel();
+        }
+    }
+
     private void clearTvLinkDiscovery() {
         if (tvLinkArtworkLoad != null) tvLinkArtworkLoad.cancel();
         tvLinkArtworkLoad = null;
         tvLinkDiscoveryView = null;
+        phoneLinkDiscoveryView = null;
     }
 
     /** Artwork is optional; it never delays, restarts or participates in link discovery. */
@@ -1659,6 +1707,7 @@ public final class OrbitPlayerActivity extends Activity {
             List<PlaybackRequest.Source> sources = initialPlayableSources(outcome.value);
             int count = sources.size();
             if (tvLinkDiscoveryView != null) tvLinkDiscoveryView.updateSources(sources);
+            if (phoneLinkDiscoveryView != null) phoneLinkDiscoveryView.updateSources(sources);
             updateSkipLinkButton(skipLinkLoadingButton, count);
             if (count > 0 && !firstDeferredProviderLinkMarked) {
                 firstDeferredProviderLinkMarked = true;

@@ -4,7 +4,7 @@
 
 Auras Orbit brings the extensions you choose into one place to discover titles, play streams, and keep your own library and watch progress. It is an independent client: Orbit does not host media or curate provider catalogs, and what you can browse depends on the extensions and add-ons you install.
 
-**Latest release:** [Version 1.0.0.19 on GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19)<br>
+**Latest stable release:** [Version 1.0.0.19 on GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19)<br>
 **Platforms:** Windows 10 or 11 (64-bit), Android phones, and Android TV<br>
 **Downloads:** [Windows and Android downloads for 1.0.0.19](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19)
 

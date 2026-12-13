@@ -4,9 +4,9 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
-## [1.0.0.20] - 2026-12-13
+## [1.0.0.20] — 2026-12-13
 
-- Android TV Finding links uses cinematic title artwork, live playable-link counts, quality and track information, and matching Skip Loading and Back controls. Discovery, Retry and cancellation retain stable remote focus; playback Back/Replay navigation remains consistent. Artwork fallback does not forward credentials. Phone layout is unchanged.
+- Android phone and TV link discovery show title artwork, playable-link counts, and quality or track details, with touch-first phone actions and stable remote focus on TV. Retry, Skip Loading, Back, and playback navigation remain consistent; artwork fallback does not forward credentials.
 
 - Android TV predictive catalog lookahead and continuous, bounded vertical shelf, horizontal rail and expanded-grid buffering prioritize foreground actions, deduplicate continuation cursors and preserve explicit browsing.
 - Android TV loads additional plugin catalog rows when pressing Down; no Load more catalogs selection is required. Focus is retained while loading, and Retry remains available on errors.
@@ -14,7 +14,7 @@ The **Unreleased** section records changes being prepared for the next release. 
 - Meta reuses safe, explicitly public, fresh Stremio previews in a bounded profile-scoped cache and short-lived in-process CS3 previews with registration and generation invalidation.
 - TV player navigation controls have consistent visible focus geometry; phone navigation retains separate 48dp touch targets with centered feedback.
 
-- Windows/Desktop package version is synchronized to 1.0.0.20; no Desktop code or behavior changes.
+- Windows/Desktop package version is synchronized to 1.0.0.20; there are no Desktop code or behavior changes in this release.
 
 ## [1.0.0.19](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19) — 2026-12-13
 

@@ -2,7 +2,7 @@
 
 Auras Orbit for Android brings your selected extensions to phones and Android TV. Browse provider shelves and catalogs, search for titles and people, play streams, and keep your own library and progress on the device.
 
-**Latest release:** [Android APKs, version 1.0.0.19](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19)<br>
+**Latest stable release:** [Android APKs, version 1.0.0.19](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19)<br>
 **Downloads:** [Android APKs, version 1.0.0.19](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19)
 
 ## Install and get started

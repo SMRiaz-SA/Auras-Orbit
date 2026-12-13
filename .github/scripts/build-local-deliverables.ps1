@@ -346,7 +346,11 @@ function New-PortableDistributionArchive([string] $DistributionDirectory, [strin
     if ($directoryName -cne 'Auras-Orbit') { throw "Expected the portable distribution root to be Auras-Orbit; found '$directoryName'." }
 
     $archiveDirectory = Split-Path -Parent $ArchivePath
-    $temporaryArchive = Join-Path $archiveDirectory ('.' + [System.IO.Path]::GetFileName($ArchivePath) + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $archiveToken = [guid]::NewGuid().ToString('N')
+    $archiveFileName = [System.IO.Path]::GetFileName($ArchivePath)
+    $temporaryArchive = Join-Path $archiveDirectory ('.' + $archiveFileName + '.' + $archiveToken + '.tmp')
+    $replacementBackup = Join-Path $archiveDirectory ('.' + $archiveFileName + '.' + $archiveToken + '.bak')
+    $replacementCompleted = $false
     $jarExecutable = Get-JarExecutable
     try {
         & $jarExecutable --create --file $temporaryArchive --no-manifest -C (Split-Path -Parent $DistributionDirectory) $directoryName
@@ -355,13 +359,21 @@ function New-PortableDistributionArchive([string] $DistributionDirectory, [strin
         Assert-PortableArchive -ArchivePath $temporaryArchive -DistributionDirectory $DistributionDirectory
         Assert-ZipIntegrity $temporaryArchive
         if ([System.IO.File]::Exists($ArchivePath)) {
-            [System.IO.File]::Replace($temporaryArchive, $ArchivePath, $null)
+            [System.IO.File]::Replace($temporaryArchive, $ArchivePath, $replacementBackup)
         } else {
             [System.IO.File]::Move($temporaryArchive, $ArchivePath)
         }
+        $replacementCompleted = $true
     } finally {
         if (Test-Path -LiteralPath $temporaryArchive -PathType Leaf) {
             Remove-Item -LiteralPath $temporaryArchive -Force
+        }
+        if ($replacementCompleted -and (Test-Path -LiteralPath $replacementBackup -PathType Leaf)) {
+            try {
+                Remove-Item -LiteralPath $replacementBackup -Force -ErrorAction Stop
+            } catch {
+                Write-Warning "The validated portable ZIP replaced the prior archive, but its temporary replacement backup remains at '$replacementBackup': $($_.Exception.Message)"
+            }
         }
     }
 }
