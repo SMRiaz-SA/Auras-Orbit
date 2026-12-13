@@ -4,7 +4,11 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
-- Meta 1.0.0.20 (unreleased experiment): Android TV tests bounded catalog lookahead and continuation through duplicate-only pages, with user actions prioritized over queued background work, and preserves provider-level Stremio continuation on TV, and reuses explicitly public, fresh, safe catalog previews from a bounded local cache.
+- Meta 1.0.0.20 (unreleased experiment): Android TV predictive catalog lookahead and continuous, bounded vertical shelf, horizontal rail and expanded-grid buffering prioritize foreground actions, deduplicate continuation cursors and preserve explicit browsing.
+- Android TV uses targeted catalog and Continue Watching updates, retains unchanged artwork and focus, and avoids unrelated rail notifications; speculative preparation is constrained by resource and frame pressure.
+- Meta reuses safe, explicitly public, fresh Stremio previews in a bounded profile-scoped cache and short-lived in-process CS3 previews with registration and generation invalidation.
+- Includes the 1.0.0.19 Continue Watching, View All and playback improvements. TV player navigation controls have consistent visible focus geometry; phone navigation retains separate 48dp touch targets with centered feedback.
+
 ## [1.0.0.19](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19) — 2026-12-13
 
 - Continue Watching preserves episode-specific progress through archive and restore, reconciles watched successor episodes, and keeps card metadata and artwork current across playback and provider updates without crossing profile or provider boundaries.
