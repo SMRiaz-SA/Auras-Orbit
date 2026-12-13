@@ -250,6 +250,18 @@ public static class AurasOrbitPortableZipCrc32 {
 }
 
 function Assert-ZipIntegrity([string] $ArchivePath) {
+    # Windows PowerShell uses .NET Framework, where ZipArchiveEntry.Crc32 is not public.
+    # Retain full CRC verification through the installed 7-Zip integrity tester.
+    if ($null -eq [System.IO.Compression.ZipArchiveEntry].GetProperty('Crc32')) {
+        $sevenZip = Get-Command 7z.exe -ErrorAction SilentlyContinue
+        $sevenZipPath = if ($sevenZip) { $sevenZip.Source } else { Join-Path $env:ProgramFiles '7-Zip/7z.exe' }
+        if (-not (Test-Path -LiteralPath $sevenZipPath -PathType Leaf)) {
+            throw 'ZIP CRC verification requires 7-Zip on Windows PowerShell.'
+        }
+        & $sevenZipPath t -tzip -bso0 -bsp0 $ArchivePath
+        if ($LASTEXITCODE -ne 0) { throw "ZIP CRC verification failed with exit code $LASTEXITCODE." }
+        return
+    }
     $archive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
     try {
         foreach ($entry in $archive.Entries) {
@@ -342,7 +354,11 @@ function New-PortableDistributionArchive([string] $DistributionDirectory, [strin
 
         Assert-PortableArchive -ArchivePath $temporaryArchive -DistributionDirectory $DistributionDirectory
         Assert-ZipIntegrity $temporaryArchive
-        [System.IO.File]::Move($temporaryArchive, $ArchivePath, $true)
+        if ([System.IO.File]::Exists($ArchivePath)) {
+            [System.IO.File]::Replace($temporaryArchive, $ArchivePath, $null)
+        } else {
+            [System.IO.File]::Move($temporaryArchive, $ArchivePath)
+        }
     } finally {
         if (Test-Path -LiteralPath $temporaryArchive -PathType Leaf) {
             Remove-Item -LiteralPath $temporaryArchive -Force
