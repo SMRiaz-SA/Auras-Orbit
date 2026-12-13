@@ -695,6 +695,7 @@ public final class OrbitShellActivity extends Activity implements
             if (bufferedMetaEnabled()) {
                 metaLastDownMs = android.os.SystemClock.elapsedRealtime();
                 scheduleMetaCatalogBuffer();
+                if (requestMetaVerticalBoundary()) return true;
             } else maybeMetaPrefetchVerticalCatalog();
         }
         if (isTelevision && event.getAction() == KeyEvent.ACTION_DOWN
@@ -703,6 +704,32 @@ public final class OrbitShellActivity extends Activity implements
             return true;
         }
         return super.dispatchKeyEvent(event);
+    }
+
+    /** A real Down at a provider boundary is foreground demand, not speculative fill.
+     * Keep the focused card while a page is pending; the next Down can enter the new rail.
+     * Never skip an unfinished provider to another provider or require a Select action.
+     */
+    private boolean requestMetaVerticalBoundary() {
+        if (!isVirtualizedTelevisionHome() || !profileConfirmed || !providerActivityStarted
+                || homeFeedRowsViewport == null || homeFeedRowsAdapter == null
+                || !homeFeedRowsViewport.isAttachedToWindow()
+                || (expandedHomeRailDialog != null && expandedHomeRailDialog.isShowing())) return false;
+        View focused = getCurrentFocus();
+        View row = focused == null ? null : homeFeedRowsViewport.findContainingItemView(focused);
+        int position = row == null ? -1 : homeFeedRowsViewport.getChildAdapterPosition(row);
+        if (position < 0 || position + 1 >= homeFeedRowsAdapter.rows.size()) return false;
+        String nextKey = homeFeedRowsAdapter.rows.get(position + 1).key;
+        for (HomeCatalogContinuationState state : homeCatalogContinuationStates.values()) {
+            if (!nextKey.equals("home:provider:" + state.provider.descriptor().id + ":continuation")
+                    || !isCurrentHomeCatalogContinuation(state) || state.failed
+                    || state.retryAvailable || state.terminalError || state.exhausted
+                    || TextUtils.isEmpty(state.nextCursor)) continue;
+            // Existing request admission promotes a pending speculative page and deduplicates it.
+            requestHomeCatalogContinuation(state, homeScrollGestureId, false);
+            return true;
+        }
+        return false;
     }
 
     /** Speculate only from an actual downward remote action, never a programmatic scroll. */
@@ -6678,9 +6705,10 @@ public final class OrbitShellActivity extends Activity implements
             hint.setMinHeight(dp(television ? 48 : 56));
             parent.addView(hint, fullWidth());
         }
-        // The remote cannot initiate a captured finger drag. Give TV users
-        // an explicit continuation action without changing touch-scroll gates.
-        if (television && !state.loading && !state.failed && !state.retryAvailable
+        // Legacy TV modes retain the manual control. Buffered TV uses foreground Down
+        // at the catalog boundary, even if speculative admission is unavailable.
+        if (television && !bufferedMetaEnabled()
+                && !state.loading && !state.failed && !state.retryAvailable
                 && !state.terminalError && !state.exhausted
                 && !TextUtils.isEmpty(state.nextCursor)) {
             String providerName = safeProviderDisplayName(state.provider.descriptor().name);

@@ -850,7 +850,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
         if (!hasShelf()) {
             // Use the original explicit continuation action only if the shelf has not
             // arrived and no provider request is already in flight.
-            if (!fixtureApi.homeRequests.contains("1:Buffer catalog 0")) {
+            if (BuildConfig.META_LOOKAHEAD != "buffered"
+                    && !fixtureApi.homeRequests.contains("1:Buffer catalog 0")) {
                 onMain {
                     val viewport = findTagged(shell!!, "route_page_scroll") as RecyclerView
                     val rows = readField(viewport.adapter!!, "rows") as List<*>
@@ -897,6 +898,63 @@ class HomeFeedRouteRetentionInstrumentationTest {
             fixtureApi.homeRequests.size < 7)
         assertEquals("each requested descriptor is unique",
             fixtureApi.homeRequests.size, fixtureApi.homeRequests.distinct().size)
+    }
+
+    @Test
+    fun metaVerticalDownContinuesWhenSpeculationIsDisabled() {
+        assumeTrue(BuildConfig.META_LOOKAHEAD == "buffered")
+        fixtureApi.metaExtraDescriptors = 2
+        fixtureApi.metaVerticalDelayMs = 1800L
+        val budget = OrbitShellActivity::class.java.getDeclaredField("artworkBudgetPercent")
+            .apply { isAccessible = true }
+        val original = budget.getInt(null)
+        try {
+            onMain { budget.setInt(null, 50) }
+            installMetaCatalogFixture()
+            val rail = focusMetaRail(SHELF_TITLE, 1)
+            SystemClock.sleep(500)
+            assertFalse("no speculative catalog while the budget is restricted",
+                fixtureApi.homeRequests.contains("1:Buffer catalog 0"))
+            val oldFocus = onMainValue { shell!!.currentFocus }
+            repeat(3) { instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN) }
+            await("Down requests the next provider catalog without Select") {
+                fixtureApi.homeRequests.contains("1:Buffer catalog 0")
+            }
+            onMain {
+                assertSame("focus remains on the original card while loading", oldFocus, shell!!.currentFocus)
+            }
+            await("new shelf appended") {
+                onMainValue {
+                    val viewport = findTagged(shell!!, "route_page_scroll") as RecyclerView
+                    val rows = readField(viewport.adapter!!, "rows") as List<*>
+                    rows.any { it != null && readField(it, "title") == "Buffer shelf 0" }
+                }
+            }
+            assertEquals(1, fixtureApi.homeRequests.count { it == "1:Buffer catalog 0" })
+            assertEquals(0, metaFocusedPosition(rail))
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+            await("Down enters the newly appended rail") {
+                onMainValue { findHomeRailAttached(shell!!, "Buffer shelf 0")?.hasFocus() == true }
+            }
+            onMain {
+                assertNull("no manual Load more catalogs action in buffered TV mode",
+                    findView(shell!!.window.decorView) { it is Button && it.text.toString() == "Load more catalogs" })
+            }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+            await("next boundary also loads without Select") {
+                fixtureApi.homeRequests.contains("1:Buffer catalog 1")
+            }
+            await("final catalog appended") {
+                onMainValue {
+                    val viewport = findTagged(shell!!, "route_page_scroll") as RecyclerView
+                    val rows = readField(viewport.adapter!!, "rows") as List<*>
+                    rows.any { it != null && readField(it, "title") == "Buffer shelf 1" }
+                }
+            }
+            assertEquals(1, fixtureApi.homeRequests.count { it == "1:Buffer catalog 1" })
+        } finally {
+            onMain { budget.setInt(null, original) }
+        }
     }
 
     @Test

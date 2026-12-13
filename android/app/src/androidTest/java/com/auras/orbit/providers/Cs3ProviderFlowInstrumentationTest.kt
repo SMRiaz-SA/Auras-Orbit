@@ -746,7 +746,24 @@ class Cs3ProviderFlowInstrumentationTest {
                             } else {
                                 val index = rows.indexOfFirst { it != null && readField(it, "key") == key }
                                 val viewport = readField(activity, "homeFeedRowsViewport") as? RecyclerView
-                                if (index >= 0) {
+                                if (index >= 0 && BuildConfig.META_LOOKAHEAD == "buffered") {
+                                    val previous = viewport?.findViewHolderForAdapterPosition(index - 1)?.itemView
+                                    val rail = previous?.let { findView(it) { v ->
+                                        v is RecyclerView && (v.layoutManager as? LinearLayoutManager)
+                                            ?.orientation == RecyclerView.HORIZONTAL
+                                    } } as? RecyclerView
+                                    val card = rail?.let { findView(it) { v ->
+                                        v !== rail && v.isShown && v.isFocusable && v.isClickable
+                                    } }
+                                    if (card != null && card.requestFocus()) {
+                                        activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN))
+                                        activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_DOWN))
+                                        activated = true
+                                    } else if (index > 0) {
+                                        (viewport?.layoutManager as? LinearLayoutManager)
+                                            ?.scrollToPositionWithOffset(index - 1, 0)
+                                    }
+                                } else if (index >= 0) {
                                     (viewport?.layoutManager as? LinearLayoutManager)
                                         ?.scrollToPositionWithOffset(index, 0)
                                 }
