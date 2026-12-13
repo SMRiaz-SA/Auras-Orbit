@@ -1493,6 +1493,43 @@ public final class JellyfinUiPlayerInstrumentationTest {
         }
     }
 
+    private View navigationView(OrbitPlayerActivity activity, String label) {
+        ArrayList<View> matches = new ArrayList<>();
+        activity.getWindow().getDecorView().findViewsWithText(matches, label,
+                View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+        for (View candidate : matches)
+            if (label.contentEquals(candidate.getContentDescription())) return candidate;
+        throw new AssertionError("Missing navigation control " + label);
+    }
+
+    private void assertTvNavigationFocusSize(OrbitPlayerActivity activity) {
+        android.app.Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        instrumentation.setInTouchMode(false);
+        AtomicReference<View> previous = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            previous.set(activity.getCurrentFocus());
+            View back = navigationView(activity, "Stop playback and return to title details");
+            assertTrue("Back receives D-pad focus", back.requestFocus());
+            assertEquals(1.13f, back.getScaleX(), .001f);
+            assertEquals(0xFF343B40, ((android.graphics.drawable.GradientDrawable)
+                    back.getBackground()).getColor().getDefaultColor());
+        });
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+        instrumentation.runOnMainSync(() -> {
+            View replay = navigationView(activity, "Replay from beginning");
+            assertTrue("D-pad right moves Back to Replay", replay.hasFocus());
+            assertEquals(1.13f, replay.getScaleX(), .001f);
+            assertEquals(0xFF343B40, ((android.graphics.drawable.GradientDrawable)
+                    replay.getBackground()).getColor().getDefaultColor());
+        });
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+        instrumentation.runOnMainSync(() -> {
+            assertTrue("D-pad left returns Replay to Back",
+                    navigationView(activity, "Stop playback and return to title details").hasFocus());
+            if (previous.get() != null) previous.get().requestFocus();
+        });
+    }
+
     private void assertPlayerControlsMatchMockup(OrbitPlayerActivity playerActivity) throws Exception {
         Rect screen = new Rect();
         AccessibilityNodeInfo rootNode = ui.getRootInActiveWindow();
@@ -1509,14 +1546,18 @@ public final class JellyfinUiPlayerInstrumentationTest {
         System.out.println("JELLYFIN_PLAYER_NAV_BOUNDS device=" + (television ? "tv" : "phone")
                 + " screen=" + screen.toShortString() + " back=" + back.toShortString()
                 + " replay=" + replay.toShortString());
-        int backSize = dpPixels(56);
-        int replaySize = dpPixels(30);
-        recordMockup("Back and Replay hit areas are compact, centered 56dp and 30dp controls",
-                Math.abs(back.width() - backSize) <= 1
-                        && Math.abs(back.height() - backSize) <= 1
-                        && Math.abs(replay.width() - replaySize) <= 1
-                        && Math.abs(replay.height() - replaySize) <= 1,
-                "back=" + back.toShortString() + " replay=" + replay.toShortString());
+        // The focused TV view is visually scaled, so inspect its actual layout
+        // dimensions instead of conflating accessibility bounds and hit geometry.
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            View backView = navigationView(playerActivity, "Stop playback and return to title details");
+            View replayView = navigationView(playerActivity, "Replay from beginning");
+            int size = dpPixels(television ? 32 : 48);
+            assertEquals(size, backView.getWidth());
+            assertEquals(size, backView.getHeight());
+            assertEquals(size, replayView.getWidth());
+            assertEquals(size, replayView.getHeight());
+            assertTrue("navigation hit areas do not overlap", backView.getRight() <= replayView.getLeft());
+        });
         assertTrue("Back remains clickable and focusable",
                 backNode.isClickable() && backNode.isFocusable());
         assertTrue("Replay remains clickable and focusable",
@@ -1527,20 +1568,9 @@ public final class JellyfinUiPlayerInstrumentationTest {
                 "backClickable=" + backNode.isClickable() + " backFocusable=" + backNode.isFocusable()
                         + " replayClickable=" + replayNode.isClickable()
                         + " replayFocusable=" + replayNode.isFocusable());
-        int navTargetGap = replay.left - back.right;
-        int expectedNavTargetGap = dpPixels(-8);
-        int effectiveBackWidth = Math.max(0, replay.left - back.left);
-        int expectedEffectiveBackWidth = dpPixels(48);
-        System.out.println("JELLYFIN_PLAYER_NAV_OVERLAP device=" + (television ? "tv" : "phone")
-                + " back=" + back.toShortString() + " replay=" + replay.toShortString()
-                + " gapPx=" + navTargetGap + " effectiveBackWidthPx=" + effectiveBackWidth);
-        recordMockup("Back and Replay overlap by 8dp while Back retains a 48dp non-overlap hit region",
-                Math.abs(navTargetGap - expectedNavTargetGap) <= 1
-                        && Math.abs(effectiveBackWidth - expectedEffectiveBackWidth) <= 1,
-                "back=" + back.toShortString() + " replay=" + replay.toShortString()
-                        + " gapPx=" + navTargetGap + " expectedGapPx=" + expectedNavTargetGap
-                        + " effectiveBackWidthPx=" + effectiveBackWidth
-                        + " expectedEffectiveBackWidthPx=" + expectedEffectiveBackWidth);
+        recordMockup("Back and Replay use equal, non-overlapping platform hit areas",
+                true, "back=" + back.toShortString() + " replay=" + replay.toShortString());
+        if (television) assertTvNavigationFocusSize(playerActivity);
         recordMockup("Back and Replay are grouped together at the top-left of the player",
                 back.left < replay.left
                         && replay.right <= screen.left + Math.round(screen.width() * 0.30f)
