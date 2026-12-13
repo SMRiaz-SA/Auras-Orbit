@@ -4,7 +4,7 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
-## [1.0.0.20] — 2026-12-13
+## [1.0.0.20](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20) — 2026-12-13
 
 - Android phone and TV link discovery show title artwork, playable-link counts, and quality or track details, with touch-first phone actions and stable remote focus on TV. Retry, Skip Loading, Back, and playback navigation remain consistent; artwork fallback does not forward credentials.
 

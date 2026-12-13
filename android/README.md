@@ -2,12 +2,12 @@
 
 Auras Orbit for Android brings your selected extensions to phones and Android TV. Browse provider shelves and catalogs, search for titles and people, play streams, and keep your own library and progress on the device.
 
-**Latest stable release:** [Android APKs, version 1.0.0.19](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19)<br>
-**Downloads:** [Android APKs, version 1.0.0.19](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19)
+**Latest stable release:** [Android APKs, version 1.0.0.20](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)<br>
+**Downloads:** [Android APKs, version 1.0.0.20](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)
 
 ## Install and get started
 
-1. Download an Android APK from the [1.0.0.19 release](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19) to your phone or TV and install it. Android may ask you to allow installs from the app used to open the APK.
+1. Download an Android APK from the [1.0.0.20 release](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20) to your phone or TV and install it. Android may ask you to allow installs from the app used to open the APK.
 2. Open Orbit and choose or create a local profile.
 3. Open **Extensions**, add a repository you trust, and install the providers you want to use.
 4. Browse **Home**, search, or use **Explore** for catalogs, genres, and providers.
@@ -29,7 +29,7 @@ The `.orbitlib` library export contains saved titles, provider URLs, statuses, a
 
 ## Links
 
-- [Download Android](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.19)
+- [Download Android](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)
 - [Release history](CHANGELOG.md)
 - [Main Orbit guide](../README.md)
 - [Report a problem or request a feature](https://github.com/SMRiaz-SA/Auras-Orbit/issues)
