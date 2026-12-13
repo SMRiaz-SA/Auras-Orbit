@@ -551,13 +551,14 @@ try {
         $testDataDirectory = Join-Path $repoRoot 'build/local-deliverable-test-data'
         $testDataDirectoryForGradle = $testDataDirectory.Replace('\', '/')
         $testDataInitScript = Join-Path $repoRoot 'build/local-deliverables-test-data.init.gradle'
-        @"
+        $testDataInitContents = @"
 allprojects {
     tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
         systemProperty 'auras.data.dir', '$testDataDirectoryForGradle'
     }
 }
-"@ | Set-Content -LiteralPath $testDataInitScript -Encoding utf8
+"@
+        [IO.File]::WriteAllText($testDataInitScript, $testDataInitContents, [Text.UTF8Encoding]::new($false))
 
         # Keep persistence and plugin-worker tests away from the developer's real app data.
         $desktopGradleArguments.Add('--init-script')
