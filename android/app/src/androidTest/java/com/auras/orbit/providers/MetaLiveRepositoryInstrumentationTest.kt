@@ -38,7 +38,7 @@ class MetaLiveRepositoryInstrumentationTest {
         assertTrue(message, condition())
     }
     @Test fun publishedRepositoryHomeAndWarmReturn() {
-        assertEquals("com.auras.orbit.meta", target.packageName)
+        assertTrue(target.packageName in setOf("com.auras.orbit.meta", "com.auras.orbit.metabench"))
         val app = target.applicationContext as OrbitApplication
         val manager = app.cloudStreamExtensionManager
         val added = manager.addRepository("aurasrepo")

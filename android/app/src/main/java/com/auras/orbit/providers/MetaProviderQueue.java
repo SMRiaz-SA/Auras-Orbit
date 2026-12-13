@@ -13,9 +13,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * the reserved foreground worker. Never block a worker inside a provider task. */
 final class MetaProviderQueue extends PriorityBlockingQueue<Runnable> {
     private static final AtomicLong sequence = new AtomicLong();
-    private static final Comparator<Runnable> ORDER = Comparator
-            .comparingLong(MetaProviderQueue::orderTime)
-            .thenComparingLong(MetaProviderQueue::orderSequence);
+    // Explicit primitive comparisons avoid desugared Comparator default-method
+    // linkage differences between the release target and its instrumentation APK.
+    private static final Comparator<Runnable> ORDER = (left, right) -> {
+        int time = Long.compare(orderTime(left), orderTime(right));
+        return time != 0 ? time : Long.compare(orderSequence(left), orderSequence(right));
+    };
     private final int capacity;
     private final int speculativeLimit;
     private final Set<Runnable> admitted = new HashSet<>();

@@ -112,7 +112,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
     fun launchIsolatedShell() {
         target = instrumentation.targetContext
         assertTrue("the Home retention fixture must use an isolated app",
-            target.packageName in setOf("com.auras.orbit.queuerender", "com.auras.orbit.meta"))
+            target.packageName in setOf("com.auras.orbit.queuerender", "com.auras.orbit.meta", "com.auras.orbit.metabench"))
         assertFalse("the focused feed test must not enable the CS3 canary",
             BuildConfig.CS3_CANARY_BUILD)
         application = target.applicationContext as OrbitApplication
@@ -664,6 +664,88 @@ class HomeFeedRouteRetentionInstrumentationTest {
         assertEquals("exactly one continuation", 2, fixtureApi.homeRequests.size)
         Log.i("MetaBenchmark", "mode=${BuildConfig.META_LOOKAHEAD} edgeWaitMs=${ready-edge} " +
                 "browseMs=${ready-start} requestCount=${fixtureApi.homeRequests.size}")
+    }
+
+    @Test
+    fun metaBufferedAppendDoesNotNotifyUnrelatedRail() {
+        assumeTrue(BuildConfig.META_LOOKAHEAD == "buffered")
+        fixtureApi.pauseSecondHomePage = true
+        installMetaCatalogFixture()
+        val shortRail = focusMetaRail(SHELF_TITLE, 1)
+        val longRail = onMainValue { findHomeRailAttached(shell!!, LONG_SHELF_TITLE) }
+            ?: run {
+                scrollHomeShelfIntoView(shell!!, LONG_SHELF_TITLE)
+                await("neighboring rail is mounted") {
+                    onMainValue { findHomeRailAttached(shell!!, LONG_SHELF_TITLE) != null }
+                }
+                onMainValue { findHomeRailAttached(shell!!, LONG_SHELF_TITLE) }!!
+            }
+        val longAdapter = longRail.adapter ?: error("neighbor adapter missing")
+        val parent = findTagged(shell!!, "route_page_scroll") as RecyclerView
+        val parentAdapter = parent.adapter ?: error("parent adapter missing")
+        val unrelatedUpdates = AtomicInteger()
+        val parentUpdates = AtomicInteger()
+        fun observer(count: AtomicInteger) = object : RecyclerView.AdapterDataObserver() {
+            override fun onChanged() { count.incrementAndGet() }
+            override fun onItemRangeChanged(start: Int, size: Int) { count.incrementAndGet() }
+            override fun onItemRangeInserted(start: Int, size: Int) { count.incrementAndGet() }
+            override fun onItemRangeRemoved(start: Int, size: Int) { count.incrementAndGet() }
+            override fun onItemRangeMoved(from: Int, to: Int, size: Int) { count.incrementAndGet() }
+        }
+        val neighborObserver = observer(unrelatedUpdates)
+        val parentObserver = observer(parentUpdates)
+        onMain {
+            longAdapter.registerAdapterDataObserver(neighborObserver)
+            parentAdapter.registerAdapterDataObserver(parentObserver)
+        }
+        try {
+            val shortState = (readField(shell!!, "homeRailStates") as Map<*, *>).values
+                .filterNotNull().first { readField(it, "title") == SHELF_TITLE }
+            val request = shell!!.javaClass.getDeclaredMethod("requestNextHomeRailPage",
+                shortState.javaClass).apply { isAccessible = true }
+            onMain { request.invoke(shell!!, shortState) }
+            await("one continuation starts") { fixtureApi.homeRequests.size == 2 }
+            fixtureApi.releaseSecondHomePage()
+            await("only requested rail receives an appended card") {
+                shortRail.adapter?.itemCount == 2
+            }
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(300L)
+            onMain {
+                assertSame("unrelated rail keeps its adapter", longAdapter, longRail.adapter)
+                assertEquals("unrelated adapter receives no notifications", 0, unrelatedUpdates.get())
+                assertEquals("parent adapter receives no notifications", 0, parentUpdates.get())
+                assertEquals(HOME_ITEM_COUNT, longAdapter.itemCount)
+            }
+        } finally {
+            fixtureApi.releaseSecondHomePage()
+            onMain {
+                longAdapter.unregisterAdapterDataObserver(neighborObserver)
+                parentAdapter.unregisterAdapterDataObserver(parentObserver)
+            }
+        }
+    }
+
+    @Test
+    fun metaBufferedVerticalFillsWithoutManualLoadMore() {
+        assumeTrue(BuildConfig.META_LOOKAHEAD == "buffered")
+        fixtureApi.metaExtraDescriptors = 6
+        installMetaCatalogFixture()
+        await("idle fill retrieves an upcoming catalog descriptor") {
+            fixtureApi.homeRequests.any { it == "1:Buffer catalog 0" }
+        }
+        await("the upcoming shelf becomes part of Home") {
+            val viewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+                ?: return@await false
+            val rows = readField(viewport.adapter ?: return@await false, "rows") as? List<*>
+                ?: return@await false
+            rows.any { it != null && readField(it, "title") == "Buffer shelf 0" }
+        }
+        SystemClock.sleep(750L)
+        assertTrue("idle fill stops before loading the entire provider",
+            fixtureApi.homeRequests.size < 7)
+        assertEquals("each requested descriptor is unique",
+            fixtureApi.homeRequests.size, fixtureApi.homeRequests.distinct().size)
     }
 
     @Test
@@ -3646,6 +3728,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
         @Volatile var pauseSelectedHeroDetails = false
         @Volatile var metaSecondPageDelayMs = 0L
         @Volatile var metaDuplicateSecondPage = false
+        @Volatile var metaExtraDescriptors = 0
 
         fun releaseFirstHomePage() {
             firstHomePageReleasedAtMs.compareAndSet(0L, SystemClock.elapsedRealtime())
@@ -3663,10 +3746,17 @@ class HomeFeedRouteRetentionInstrumentationTest {
         override fun getSupportedTypes(): Set<TvType> = setOf(TvType.Movie)
         override fun getHasMainPage(): Boolean = true
         override fun getMainPage(): List<MainPageData> =
-            listOf(MainPageData(MAIN_PAGE_NAME, "home-retention-feed", true))
+            listOf(MainPageData(MAIN_PAGE_NAME, "home-retention-feed", true)) +
+                (0 until metaExtraDescriptors).map { MainPageData("Buffer catalog $it", "buffer-$it", true) }
 
         override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
             homeRequests.add("$page:${request.name}")
+            if (request.name.startsWith("Buffer catalog ")) {
+                val index = request.name.substringAfterLast(" ")
+                val item = MovieSearchResponse("Buffer title $index", "$FIXTURE_TITLE_URL/buffer-$index",
+                    PROVIDER_NAME, TvType.Movie, null, 2026, null, null, emptyMap(), null)
+                return HomePageResponse(listOf(HomePageList("Buffer shelf $index", listOf(item), true)), false)
+            }
             val pageTwoAttempt = if (page == 2) secondHomePageAttempts.incrementAndGet() else 0
             if (page == 1 && pauseFirstHomePage) {
                 check(firstHomePageGate.await(30, TimeUnit.SECONDS)) {
@@ -3708,7 +3798,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
             }
             val sections = ArrayList<HomePageList>()
             sections.add(HomePageList(SHELF_TITLE, listOf(shortItem), true))
-            sections.add(HomePageList(LONG_SHELF_TITLE, items, true))
+            if (metaExtraDescriptors == 0) sections.add(HomePageList(LONG_SHELF_TITLE, items, true))
             for (index in 0 until additionalHomeShelfCount) {
                 val extra = MovieSearchResponse(
                     "$TITLE Extra $index", "$FIXTURE_TITLE_URL/extra-$index",

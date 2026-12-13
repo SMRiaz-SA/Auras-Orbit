@@ -222,7 +222,7 @@ public final class OrbitApplication extends Application {
                 }));
             providerOperationCoordinator = new ProviderOperationCoordinator(getTvPerformancePolicy().providerWorkers,
                     getTvPerformancePolicy().isTelevision() && !BuildConfig.META_LOOKAHEAD.equals("baseline"),
-                    getTvPerformancePolicy().isTelevision() && BuildConfig.META_LOOKAHEAD.equals("predictive"));
+                    getTvPerformancePolicy().isTelevision() && (BuildConfig.META_LOOKAHEAD.equals("predictive") || BuildConfig.META_LOOKAHEAD.equals("buffered")));
             cs3ProviderRegistry = new Cs3ProviderRegistry(hostServices, cloudStreamExtensionManager,
                 providerSelectionStore, providerOperationCoordinator, cs3PluginRuntime);
             cs3PluginRuntime.setPluginCleanupBarrier(new CS3PluginRuntime.PluginCleanupBarrier() {

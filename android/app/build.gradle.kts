@@ -163,6 +163,7 @@ dependencies {
     testImplementation(libs.json)
 }
 
+val metaBenchmarkAndroidTest = providers.gradleProperty("metaBenchmarkAndroidTest").orNull == "true"
 val orbitQueueRenderAndroidTest =
     providers.gradleProperty("orbitQueueRenderAndroidTest").orNull == "true"
 val orbitCs3CanaryAndroidTest =
@@ -203,6 +204,7 @@ android {
         }
     }
     testBuildType = when {
+        metaBenchmarkAndroidTest -> "metaBenchmark"
         orbitQueueRenderAndroidTest -> "queueRender"
         orbitWebViewResolverAndroidTest -> "webviewFixture"
         orbitIncomingRequestAndroidTest -> "incomingRequestFixture"
@@ -213,10 +215,11 @@ android {
 
     defaultConfig {
         applicationId = "com.auras.orbit"
-        val metaMode = providers.gradleProperty("META_LOOKAHEAD").orElse("predictive").get()
-        require(metaMode in listOf("baseline", "fixed", "adaptive", "predictive"))
+        val metaMode = providers.gradleProperty("META_LOOKAHEAD").orElse("buffered").get()
+        require(metaMode in listOf("baseline", "fixed", "adaptive", "predictive", "buffered"))
         buildConfigField("String", "META_LOOKAHEAD", "\"$metaMode\"")
         testApplicationId = when {
+            metaBenchmarkAndroidTest -> "com.auras.orbit.metabench.test"
             orbitWebViewResolverAndroidTest -> "com.auras.orbit.webviewfixture.test"
             orbitIncomingRequestAndroidTest -> "com.auras.orbit.debug.test"
             orbitArchiveRecoveryAndroidTest -> "com.auras.orbit.archivefixture.test"
@@ -225,8 +228,8 @@ android {
         testInstrumentationRunner = "com.auras.orbit.testing.OrbitIsolatedAndroidJUnitRunner"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "0.1.0-shell"
+        versionCode = orbitReleaseVersionCode
+        versionName = orbitReleaseVersionName
         buildConfigField("boolean", "CS3_CANARY_BUILD", "false")
         buildConfigField("boolean", "CS3_ACCEPTANCE_BUILD", "false")
         buildConfigField("String", "ORBIT_ANILIST_CLIENT_ID", "\"$orbitAniListClientId\"")
@@ -256,6 +259,14 @@ android {
             if (hasOrbitReleaseSigning) {
                 signingConfig = signingConfigs.getByName("stableRelease")
             }
+        }
+        // Non-debuggable release-equivalent, signed only for isolated local benchmarking.
+        create("metaBenchmark") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".metabench"
+            versionNameSuffix = "-MetaBenchmark"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
         }
         create("queueRender") {
             initWith(getByName("debug"))

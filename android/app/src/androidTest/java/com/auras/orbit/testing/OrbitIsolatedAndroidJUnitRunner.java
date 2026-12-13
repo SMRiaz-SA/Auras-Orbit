@@ -21,7 +21,7 @@ public final class OrbitIsolatedAndroidJUnitRunner extends AndroidJUnitRunner {
             if (com.auras.orbit.BuildConfig.CS3_CANARY_BUILD) {
                 return super.newApplication(classLoader, className, context);
             }
-            if ("com.auras.orbit.queuerender".equals(context.getPackageName())) {
+            if (("com.auras.orbit.queuerender".equals(context.getPackageName()) || "com.auras.orbit.metabench".equals(context.getPackageName()))) {
                 return super.newApplication(classLoader, className, context);
             }
             File productionApplicationGate = new File(context.getFilesDir(),

@@ -4,7 +4,7 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
-- Meta experiment only: Android TV tests bounded catalog lookahead and continuation through duplicate-only pages, with user actions prioritized over queued background work, and preserves provider-level Stremio continuation on TV, and reuses explicitly public, fresh, safe catalog previews from a bounded local cache.
+- Meta 1.0.0.20 (unreleased experiment): Android TV tests bounded catalog lookahead and continuation through duplicate-only pages, with user actions prioritized over queued background work, and preserves provider-level Stremio continuation on TV, and reuses explicitly public, fresh, safe catalog previews from a bounded local cache.
 
 ## [1.0.0.18](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.18) — 2026-12-12
 

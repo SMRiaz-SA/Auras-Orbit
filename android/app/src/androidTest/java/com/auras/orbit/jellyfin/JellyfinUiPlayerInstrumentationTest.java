@@ -235,7 +235,7 @@ public final class JellyfinUiPlayerInstrumentationTest {
 
         CapturedRequest authRequest = fixture.awaitRequest("POST",
                 "/jellyfin/Users/AuthenticateByName", REQUEST_WAIT_MS);
-        assertNotNull("Orbit UI must authenticate against the fixture", authRequest);
+        assertNotNull("Orbit UI must authenticate against the fixture; rejected TLS handshakes=" + fixture.rejectedTlsHandshakes() + ", I/O failures=" + fixture.ioFailures(), authRequest);
         CapturedRequest serverInfo = fixture.awaitRequest("GET",
                 "/jellyfin/System/Info/Public", REQUEST_WAIT_MS);
         assertNotNull("Orbit UI must read the Jellyfin server's public display name", serverInfo);
