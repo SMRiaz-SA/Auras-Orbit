@@ -47,7 +47,13 @@ public final class HomeContinuationTriggerPolicy {
 
     public static boolean shouldContinueAfterPage(int addedSections, String requestedCursor,
             String nextCursor, Set<String> consumedCursors) {
-        return addedSections > 0 && nextCursor != null && !nextCursor.isEmpty()
+        return addedSections > 0 && hasAdvancingCursor(requestedCursor, nextCursor, consumedCursors);
+    }
+
+    /** An empty or duplicate-only provider page can still have a valid forward cursor. */
+    public static boolean hasAdvancingCursor(String requestedCursor, String nextCursor,
+            Set<String> consumedCursors) {
+        return nextCursor != null && !nextCursor.isEmpty()
                 && !nextCursor.equals(requestedCursor)
                 && (consumedCursors == null || !consumedCursors.contains(nextCursor));
     }

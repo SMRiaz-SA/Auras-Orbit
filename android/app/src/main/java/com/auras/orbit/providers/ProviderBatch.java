@@ -63,6 +63,22 @@ public final class ProviderBatch<T> implements AutoCloseable {
     private final Listener<T> listener;
     private final CloseCallback closeCallback;
     private boolean closed;
+    private int metaPriority = 0;
+
+    ProviderBatch<T> withMetaPriority(int priority) {
+        metaPriority = priority;
+        return this;
+    }
+    /** A user reaching the boundary must not wait behind speculative admission. */
+    public synchronized void promoteMetaForeground() {
+        metaPriority = 0;
+        if (!(workers instanceof ThreadPoolExecutor)) return;
+        java.util.concurrent.BlockingQueue<Runnable> queue = ((ThreadPoolExecutor)workers).getQueue();
+        if (!(queue instanceof MetaProviderQueue)) return;
+        for (Entry<T> entry : entries) {
+            if (entry.task != null) ((MetaProviderQueue)queue).promote(entry.task);
+        }
+    }
     private final Object notificationLock = new Object();
 
     ProviderBatch(List<MediaProvider> providers, ExecutorService workers, ScheduledExecutorService timer,
@@ -198,10 +214,18 @@ public final class ProviderBatch<T> implements AutoCloseable {
             entry.status = ProviderOutcome.Status.LOADING;
             entry.value = null;
             entry.message = "";
-            task = new FutureTask<T>(() -> progressCall == null
-                    ? call.run(entry.provider)
-                    : progressCall.run(entry.provider,
-                            value -> publishProgress(entry, attempt, value))) {
+            final long queuedAt = System.nanoTime();
+            task = new MetaProviderQueue.Task<T>(metaPriority, () -> {
+                if (com.auras.orbit.BuildConfig.META_LOOKAHEAD.equals("predictive")) {
+                    try {
+                        android.util.Log.d("MetaProviderTiming", "queueMs="
+                                + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - queuedAt));
+                    } catch (RuntimeException ignored) { /* JVM fixture has no Android logger. */ }
+                }
+                return progressCall == null ? call.run(entry.provider)
+                        : progressCall.run(entry.provider,
+                                value -> publishProgress(entry, attempt, value));
+            }) {
                 @Override protected void done() { onDone(entry, attempt, this); }
             };
             entry.task = task;

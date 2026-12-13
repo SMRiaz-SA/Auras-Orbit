@@ -145,12 +145,17 @@ public final class StremioAddonClient {
         Map<String, String> cleanArgs = validateExtraArgs(catalog, extraArgs, allowLargeHomeSkip);
         String url = buildResourceUrl(addon.manifestUrlInternal(), "catalog", catalog.type, catalog.id,
                 cleanArgs);
-        JsonObject root = requireObject(requestJson(url), "catalog response");
+        long[] publicExpiry = {0L};
+        JsonObject root = requireObject(requestJson(url, allowLargeHomeSkip
+                ? value -> publicExpiry[0] = value : null), "catalog response");
         List<StremioModels.MetaPreview> metas = new ArrayList<>();
         JsonArray items = requiredArray(root, "metas");
         if (items.size() > MAX_LIST_ITEMS) throw new IOException("The catalog response contains too many entries.");
         for (JsonElement element : items) metas.add(parseMetaPreview(requireObject(element, "catalog item")));
-        return new StremioModels.CatalogResponse(metas, optionalInt(root, "cacheMaxAge", 0, 31_536_000));
+        Integer maxAge = optionalInt(root, "cacheMaxAge", 0, 31_536_000);
+        long expires = MetaCatalogCachePolicy.combineExpiry(publicExpiry[0], maxAge,
+                System.currentTimeMillis());
+        return new StremioModels.CatalogResponse(metas, maxAge, expires);
     }
 
     public StremioModels.MetaResponse getMetadata(
@@ -370,6 +375,11 @@ public final class StremioAddonClient {
     }
 
     private JsonElement requestJson(String rawUrl) throws IOException {
+        return requestJson(rawUrl, null);
+    }
+
+    private JsonElement requestJson(String rawUrl, java.util.function.LongConsumer cacheExpiry)
+            throws IOException {
         URI uri = parseUri(rawUrl);
         validateHttpUri(uri);
         Request request = new Request.Builder().url(uri.toASCIIString())
@@ -403,6 +413,14 @@ public final class StremioAddonClient {
                     JsonElement parsed = parseStrictValue(reader, remainingNodes, 0);
                     if (parsed == null || parsed instanceof JsonNull || reader.peek() != JsonToken.END_DOCUMENT) {
                         throw new IOException("The Stremio add-on returned invalid JSON.");
+                    }
+                    if (cacheExpiry != null && response.headers("Age").size() <= 1
+                            && response.headers("Date").size() <= 1) {
+                        cacheExpiry.accept(MetaCatalogCachePolicy.httpExpiry(
+                                response.headers("Cache-Control"), response.header("Age"),
+                                response.header("Date"), response.header("Vary"),
+                                response.header("Set-Cookie"), response.sentRequestAtMillis(),
+                                response.receivedResponseAtMillis()));
                     }
                     return parsed;
                 }

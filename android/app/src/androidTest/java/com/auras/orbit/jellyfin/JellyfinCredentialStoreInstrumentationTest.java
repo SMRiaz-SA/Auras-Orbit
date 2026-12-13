@@ -21,7 +21,7 @@ import static org.junit.Assert.assertTrue;
 /** Exercises the encrypted Jellyfin credential round trip on the isolated test application. */
 @RunWith(AndroidJUnit4.class)
 public final class JellyfinCredentialStoreInstrumentationTest {
-    private static final String TARGET_PACKAGE = "com.auras.orbit.queuerender";
+    private static final String TARGET_PACKAGE = "com.auras.orbit.meta";
     private static final String PREFS = "orbit_jellyfin_connection_v1";
     private static final String ACCESS_TOKEN = "synthetic-roundtrip-fixture-token";
     private JellyfinCredentialStore store;

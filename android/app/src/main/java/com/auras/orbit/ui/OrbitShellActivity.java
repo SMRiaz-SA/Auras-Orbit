@@ -134,6 +134,7 @@ import com.auras.orbit.stremio.StremioProviderConfigurationFingerprint;
 import com.auras.orbit.update.OrbitAppUpdater;
 import com.auras.orbit.providers.AttributedHomeSection;
 import com.auras.orbit.providers.AttributedHomePage;
+import com.auras.orbit.providers.HomePage;
 import com.auras.orbit.providers.HomeContinuationTriggerPolicy;
 import com.auras.orbit.providers.AttributedSearchHit;
 import com.auras.orbit.providers.HomeRequest;
@@ -689,6 +690,14 @@ public final class OrbitShellActivity extends Activity implements
     private final TvDirectionalFocusController tvDirectionalFocus = new TvDirectionalFocusController();
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (metaEnabled() && event.getAction() == KeyEvent.ACTION_DOWN
+                && event.getKeyCode() == KeyEvent.KEYCODE_DPAD_DOWN) {
+            if (bufferedMetaEnabled()) {
+                metaLastDownMs = android.os.SystemClock.elapsedRealtime();
+                scheduleMetaCatalogBuffer();
+                if (requestMetaVerticalBoundary()) return true;
+            } else maybeMetaPrefetchVerticalCatalog();
+        }
         if (isTelevision && event.getAction() == KeyEvent.ACTION_DOWN
                 && tvDirectionalFocus.handle(event, getCurrentFocus())) {
             if (hasPendingTvHomeFocus()) clearPendingTvHomeFocus(pendingTvHomeFocusTag);
@@ -697,11 +706,71 @@ public final class OrbitShellActivity extends Activity implements
         return super.dispatchKeyEvent(event);
     }
 
+    /** A real Down at a provider boundary is foreground demand, not speculative fill.
+     * Keep the focused card while a page is pending; the next Down can enter the new rail.
+     * Never skip an unfinished provider to another provider or require a Select action.
+     */
+    private boolean requestMetaVerticalBoundary() {
+        if (!isVirtualizedTelevisionHome() || !profileConfirmed || !providerActivityStarted
+                || homeFeedRowsViewport == null || homeFeedRowsAdapter == null
+                || !homeFeedRowsViewport.isAttachedToWindow()
+                || (expandedHomeRailDialog != null && expandedHomeRailDialog.isShowing())) return false;
+        View focused = getCurrentFocus();
+        View row = focused == null ? null : homeFeedRowsViewport.findContainingItemView(focused);
+        int position = row == null ? -1 : homeFeedRowsViewport.getChildAdapterPosition(row);
+        if (position < 0 || position + 1 >= homeFeedRowsAdapter.rows.size()) return false;
+        String nextKey = homeFeedRowsAdapter.rows.get(position + 1).key;
+        for (HomeCatalogContinuationState state : homeCatalogContinuationStates.values()) {
+            if (!nextKey.equals("home:provider:" + state.provider.descriptor().id + ":continuation")
+                    || !isCurrentHomeCatalogContinuation(state) || state.failed
+                    || state.retryAvailable || state.terminalError || state.exhausted
+                    || TextUtils.isEmpty(state.nextCursor)) continue;
+            // Existing request admission promotes a pending speculative page and deduplicates it.
+            requestHomeCatalogContinuation(state, homeScrollGestureId, false);
+            return true;
+        }
+        return false;
+    }
+
+    /** Speculate only from an actual downward remote action, never a programmatic scroll. */
+    private void maybeMetaPrefetchVerticalCatalog() {
+        if (metaRenderingPressure() || !isVirtualizedTelevisionHome() || homeFeedRowsViewport == null
+                || homeFeedRowsAdapter == null || !homeCatalogContinuationBatches.isEmpty()
+                || !homeRailBatches.isEmpty()) return;
+        RecyclerView viewport = homeFeedRowsViewport;
+        View focused = getCurrentFocus();
+        if (focused == null) return;
+        View rowView = viewport.findContainingItemView(focused);
+        if (rowView == null) return;
+        int position = viewport.getChildAdapterPosition(rowView);
+        if (position < 0) return;
+        for (HomeCatalogContinuationState state : homeCatalogContinuationStates.values()) {
+            if (!isCurrentHomeCatalogContinuation(state) || state.loading || state.failed
+                    || state.retryAvailable || state.terminalError || state.exhausted
+                    || TextUtils.isEmpty(state.nextCursor)) continue;
+            String continuationKey = "home:provider:" + state.provider.descriptor().id + ":continuation";
+            // Keep the existing manual button when it is the next focus target.
+            for (int i = position + 2; i <= position + 3 && i < homeFeedRowsAdapter.rows.size(); i++) {
+                if (!continuationKey.equals(homeFeedRowsAdapter.rows.get(i).key)) continue;
+                providerUiHandler.post(() -> {
+                    if (metaEnabled() && isVirtualizedTelevisionHome()
+                            && isCurrentHomeCatalogContinuation(state) && !state.loading && !state.failed
+                            && !state.retryAvailable && !state.terminalError
+                            && homeCatalogContinuationBatches.isEmpty() && homeRailBatches.isEmpty()) {
+                        requestHomeCatalogContinuation(state, homeScrollGestureId, true);
+                    }
+                });
+                return;
+            }
+        }
+    }
+
     private final HomeRailFocusIndicatorDispatcher homeRailFocusIndicatorDispatcher =
             new HomeRailFocusIndicatorDispatcher();
     private ProviderBatch<AttributedHomePage> homeProviderBatch;
     private List<ProviderOutcome<AttributedHomePage>> homeProviderOutcomes = Collections.emptyList();
     private String homeProviderBatchKey;
+    private boolean metaInitialHomeCacheAvailable = true;
     private int homeProviderBatchGeneration;
     private AspectRatioFrameLayout homeFeaturedContentHost;
     private boolean homeFeaturedNeedsRefresh;
@@ -1304,7 +1373,9 @@ public final class OrbitShellActivity extends Activity implements
                 if (providerActivityStarted && profileConfirmed && !isDestroyed() && !isFinishing()
                         && TextUtils.equals(selectedProfileId, profileId) && shellState != null
                         && shellState.getRoute() == ShellRoute.HOME && !providerTitleDetailsOpen) {
-                    onProviderMetadataChanged(profileId);
+                    if (bufferedMetaEnabled() && isVirtualizedTelevisionHome())
+                        refreshMetaContinueWatching(profileId, null);
+                    else onProviderMetadataChanged(profileId);
                 }
             });
 
@@ -1367,6 +1438,7 @@ public final class OrbitShellActivity extends Activity implements
     @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     protected void onResume() {
         super.onResume();
+        startMetaFrameObservation();
         int requestedReturnOrientation = OrbitPlayerActivity.consumeShellReturnOrientation();
         if (isTelevision || requestedReturnOrientation == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) return;
         int expectedOrientation = requestedReturnOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -1444,6 +1516,8 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     @Override protected void onStop() {
+        stopMetaFrameObservation();
+        providerUiHandler.removeCallbacks(metaBufferTick);
         providerActivityStarted = false;
         if (archiveRecoveryScreenActive) {
             super.onStop();
@@ -1484,6 +1558,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     @Override protected void onDestroy() {
+        stopMetaFrameObservation();
         for (TvSaveCueRequest token : tvSaveCueBindings.values()) token.cancel();
         tvSaveCueBindings.clear();
         finishProfileConfirmToHomeTrace();
@@ -2497,6 +2572,7 @@ public final class OrbitShellActivity extends Activity implements
         homeProviderFeedTelevision = true;
         homeProviderFeedsHost = viewport;
         adapter.submitRows(initialRows);
+        if (bufferedMetaEnabled()) scheduleMetaCatalogBuffer();
         return viewport;
     }
 
@@ -2572,21 +2648,7 @@ public final class OrbitShellActivity extends Activity implements
                     }));
         }
 
-        List<SavedTitle> continueWatching = libraryStore.getContinueWatching(profile.id, 8);
-        rows.add(new TvHomeRowSpec("home:continue", "Continue Watching", null,
-                "home_continue_", "continue:" + homeContinueWatchingSignature(continueWatching, profile.id), 18, 13,
-                () -> {
-                    LinearLayout content = column();
-                    sectionHeading(content, "Continue Watching", continueWatching.isEmpty()
-                            ? "Your local progress will appear here." : null);
-                    if (continueWatching.isEmpty()) {
-                        addHomeContinueWatchingEmptyState(content, true,
-                                "Nothing to continue yet. Partially watched titles will appear here after a supported player records progress.");
-                    } else {
-                        addHomeContinueWatchingRail(content, continueWatching, true, profile.id);
-                    }
-                    return content;
-                }));
+        rows.add(buildContinueWatchingTvRow(profile.id, libraryStore.getContinueWatching(profile.id, 8)));
 
         rows.add(new TvHomeRowSpec("home:lists", "My Lists", null,
                 "home_list_category_", "lists:" + selectedHomeList, 0, 10,
@@ -2656,6 +2718,65 @@ public final class OrbitShellActivity extends Activity implements
             if (title != null) signature.append(title.stableId).append('|');
         }
         return signature.toString();
+    }
+
+    private TvHomeRowSpec buildContinueWatchingTvRow(String profileId, List<SavedTitle> titles) {
+        return new TvHomeRowSpec("home:continue", "Continue Watching", null,
+                "home_continue_", "continue:" + homeContinueWatchingSignature(titles, profileId), 18, 13,
+                () -> {
+                    LinearLayout content = column();
+                    sectionHeading(content, "Continue Watching", titles.isEmpty()
+                            ? "Your local progress will appear here." : null);
+                    if (titles.isEmpty()) {
+                        addHomeContinueWatchingEmptyState(content, true,
+                                "Nothing to continue yet. Partially watched titles will appear here after a supported player records progress.");
+                    } else {
+                        addHomeContinueWatchingRail(content, titles, true, profileId);
+                    }
+                    return content;
+                });
+    }
+
+    /** Refresh only Continue Watching; do not republish catalog rows. */
+    private void refreshMetaContinueWatching(String profileId, Set<String> changedKeys) {
+        if (!providerActivityStarted || !profileConfirmed || !isCurrentProviderProfileScope(profileId)
+                || !isVirtualizedTelevisionHome() || isFinishing() || isDestroyed()
+                || libraryStore == null || homeFeedRowsAdapter == null || homeFeedRowsViewport == null
+                || !homeFeedRowsViewport.isAttachedToWindow()) return;
+        if (homeFeedRowsViewport.isComputingLayout()) {
+            final TvHomeRowsAdapter expectedAdapter = homeFeedRowsAdapter;
+            final int generation = providerCatalogCardRequestGeneration;
+            homeFeedRowsViewport.post(() -> {
+                if (homeFeedRowsAdapter == expectedAdapter
+                        && generation == providerCatalogCardRequestGeneration)
+                    refreshMetaContinueWatching(profileId, changedKeys);
+            });
+            return;
+        }
+        List<SavedTitle> titles = libraryStore.getContinueWatching(profileId, 8);
+        if (changedKeys != null) {
+            boolean affected = false;
+            for (SavedTitle title : titles) {
+                if (changedKeys.contains(OrbitApplication.providerCatalogDisplayKey(
+                        profileId, title.sourceId, title.stableId))) {
+                    affected = true;
+                    break;
+                }
+            }
+            if (!affected) return;
+        }
+        TvHomeRowsAdapter adapter = homeFeedRowsAdapter;
+        int index = adapter.positionForAnchor("home:continue");
+        if (index == RecyclerView.NO_POSITION) return;
+        TvHomeRowSpec next = buildContinueWatchingTvRow(profileId, titles);
+        if (adapter.sameRowContent(adapter.rows.get(index), next)) return;
+        View focused = getCurrentFocus();
+        String focusTag = focused != null && focused.getTag() instanceof String
+                ? (String) focused.getTag() : "";
+        adapter.rows.set(index, next);
+        adapter.notifyItemChanged(index);
+        if (focusTag.startsWith("home_continue_") && expandedHomeRailDialog == null)
+            scheduleHomeContinueFocusRestoreAfterRowLayout(homeFeedRowsViewport, focusTag);
     }
 
     private String homeContinueWatchingSignature(List<SavedTitle> titles, String profileId) {
@@ -5101,7 +5222,7 @@ public final class OrbitShellActivity extends Activity implements
             homeFeaturedMetadataPrefetches.put(key, request);
             started++;
             try {
-                request.batch = providerOperationCoordinator.loadDetails(candidate.provider,
+                request.batch = providerOperationCoordinator.loadBackgroundDetails(candidate.provider,
                         candidate.item.detailUrl, 30_000L, outcomes ->
                                 providerUiHandler.post(() ->
                                         completeHomeFeaturedMetadataPrefetch(request, outcomes)));
@@ -5257,7 +5378,7 @@ public final class OrbitShellActivity extends Activity implements
             return;
         }
         try {
-            requestState.detailsBatch = providerOperationCoordinator.loadDetails(provider,
+            requestState.detailsBatch = providerOperationCoordinator.loadBackgroundDetails(provider,
                     item.detailUrl, 30_000L, outcomes -> providerUiHandler.post(() -> {
                         com.auras.orbit.providers.ProviderOutcome<com.auras.orbit.providers.MediaItem> outcome =
                                 outcomes == null || outcomes.isEmpty() ? null : outcomes.get(0);
@@ -6064,7 +6185,14 @@ public final class OrbitShellActivity extends Activity implements
         @Override public ProviderDescriptor descriptor() { return descriptor; }
         @Override public String profileScopeId() { return profileId; }
         @Override public List<HomeSection> loadHome(HomeRequest request) throws Exception {
-            return delegate.loadHome(request);
+            return metaEnabled() ? delegate.loadHomePage(request, profileId).sections
+                    : delegate.loadHome(request);
+        }
+        @Override public HomePage loadHomePage(HomeRequest request) throws Exception {
+            // The default MediaProvider method discards provider-level cursors.
+            // Forward the complete page on Meta TV; the control retains the old path.
+            return metaEnabled() ? delegate.loadHomePage(request, profileId)
+                    : MediaProvider.super.loadHomePage(request);
         }
         @Override public List<com.auras.orbit.providers.MediaItem> search(SearchRequest request)
                 throws Exception { return delegate.search(request); }
@@ -6092,11 +6220,16 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void invalidateHomeProviderData() {
+        metaInitialHomeCacheAvailable = false;
+        if (providerOperationCoordinator != null) providerOperationCoordinator.clearMetaHomeSessionCache();
         clearHomeProviderBatch();
         clearHomeQuickSearchState();
     }
 
     private void clearHomeProviderBatch() {
+        providerUiHandler.removeCallbacks(metaBufferTick);
+        metaLastDownMs = -1L;
+        metaBufferPressureRetries = 0;
         homeProviderBatchGeneration++;
         if (homeProviderBatchWaitTrace != null
                 || homeFirstSuccessfulContentWaitTrace != null) {
@@ -6347,6 +6480,16 @@ public final class OrbitShellActivity extends Activity implements
         Profile active = profileStore == null ? null : profileStore.getActiveProfile();
         if (active == null || !TextUtils.equals(active.id, profileId)) return;
         ((TvHomeRowsAdapter) viewport.getAdapter()).submitRows(buildTelevisionHomeRows(active));
+        if (bufferedMetaEnabled()) scheduleMetaCatalogBuffer();
+        if (predictiveMetaEnabled() && !metaFullyDrawnReported && firstHomeSuccessfulContentCaptured) {
+            viewport.postOnAnimation(() -> viewport.post(() -> {
+                if (metaFullyDrawnReported || !viewport.isAttachedToWindow()
+                        || !isCurrentHomeProviderBatch(generation, profileId, key)
+                        || !isVirtualizedTelevisionHome() || getCurrentFocus() == null) return;
+                metaFullyDrawnReported = true;
+                reportFullyDrawn();
+            }));
+        }
         if (!featuredChanged) return;
         AspectRatioFrameLayout featuredHost = homeFeaturedContentHost;
         if (featuredHost != null && featuredHost.isAttachedToWindow()
@@ -6378,8 +6521,11 @@ public final class OrbitShellActivity extends Activity implements
         }
         homeProviderBatchKey = key;
         final int generation = homeProviderBatchGeneration;
+        HomeRequest initial = metaEnabled() && metaInitialHomeCacheAvailable
+                ? HomeRequest.forSessionHome() : new HomeRequest(1, null, Collections.<MediaKind>emptyList());
+        metaInitialHomeCacheAvailable = false;
         homeProviderBatch = providerOperationCoordinator.loadHomePages(providers,
-                new HomeRequest(1, null, Collections.<MediaKind>emptyList()), 30000L,
+                initial, 30000L,
                 outcomes -> providerUiHandler.post(() -> {
                     if (!isCurrentHomeProviderBatch(generation, profileId, key)) return;
                     homeProviderOutcomes = outcomes == null
@@ -6559,9 +6705,10 @@ public final class OrbitShellActivity extends Activity implements
             hint.setMinHeight(dp(television ? 48 : 56));
             parent.addView(hint, fullWidth());
         }
-        // The remote cannot initiate a captured finger drag. Give TV users
-        // an explicit continuation action without changing touch-scroll gates.
-        if (television && !state.loading && !state.failed && !state.retryAvailable
+        // Legacy TV modes retain the manual control. Buffered TV uses foreground Down
+        // at the catalog boundary, even if speculative admission is unavailable.
+        if (television && !bufferedMetaEnabled()
+                && !state.loading && !state.failed && !state.retryAvailable
                 && !state.terminalError && !state.exhausted
                 && !TextUtils.isEmpty(state.nextCursor)) {
             String providerName = safeProviderDisplayName(state.provider.descriptor().name);
@@ -6737,6 +6884,18 @@ public final class OrbitShellActivity extends Activity implements
 
     private void requestHomeCatalogContinuation(HomeCatalogContinuationState state,
             long gestureId) {
+        requestHomeCatalogContinuation(state, gestureId, false);
+    }
+
+    private void requestHomeCatalogContinuation(HomeCatalogContinuationState state,
+            long gestureId, boolean speculative) {
+        if (speculative && predictiveMetaEnabled() && !metaSpeculationAvailable()) return;
+        if (predictiveMetaEnabled() && !speculative && isCurrentHomeCatalogContinuation(state)
+                && state.loading) {
+            ProviderBatch<AttributedHomePage> pending = homeCatalogContinuationBatches.get(state.key);
+            if (pending != null) pending.promoteMetaForeground();
+            return;
+        }
         if (!isCurrentHomeCatalogContinuation(state) || state.loading || state.exhausted
                 || TextUtils.isEmpty(state.nextCursor)) return;
         MediaProvider provider = findProvider(state.profileId, state.provider.descriptor().id);
@@ -6746,6 +6905,7 @@ public final class OrbitShellActivity extends Activity implements
         final String batchKey = homeProviderBatchKey;
         final int requestGeneration = ++state.requestGeneration;
         final String cursor = state.nextCursor;
+        if (state.failed) state.metaEmptyPages = 0;
         state.loading = true;
         state.failed = false;
         state.retryAvailable = false;
@@ -6765,7 +6925,7 @@ public final class OrbitShellActivity extends Activity implements
         try {
             batch = providerOperationCoordinator.loadHomePages(Collections.singletonList(provider),
                     HomeRequest.forProviderContinuation(cursor,
-                            Collections.<MediaKind>emptyList()), 30000L,
+                            Collections.<MediaKind>emptyList()).asSpeculative(speculative), 30000L,
                     outcomes -> providerUiHandler.post(() -> {
                         if (state.requestGeneration != requestGeneration
                                 || homeCatalogContinuationStates.get(state.key) != state
@@ -6863,23 +7023,28 @@ public final class OrbitShellActivity extends Activity implements
                         }
                         String nextCursor = returnedCursor;
                         state.consumedCursors.add(cursor);
-                        if (!HomeContinuationTriggerPolicy.shouldContinueAfterPage(
-                                added, cursor, nextCursor, state.consumedCursors)) {
+                        boolean advancing = metaEnabled()
+                                ? HomeContinuationTriggerPolicy.hasAdvancingCursor(cursor, nextCursor, state.consumedCursors)
+                                : HomeContinuationTriggerPolicy.shouldContinueAfterPage(
+                                        added, cursor, nextCursor, state.consumedCursors);
+                        if (!advancing) {
                             state.nextCursor = "";
                             state.exhausted = true;
                         } else {
                             state.nextCursor = nextCursor;
                         }
-                        state.failed = false;
-                        state.retryAvailable = false;
+                        state.metaEmptyPages = added == 0 ? state.metaEmptyPages + 1 : 0;
+                        state.failed = metaEnabled() && advancing && state.metaEmptyPages >= 3;
+                        state.retryAvailable = state.failed;
                         state.terminalError = false;
-                        state.error = "";
+                        state.error = state.failed ? "Several catalog pages contained no new shelves. Retry to continue." : "";
                         state.hasMoreProviderSections = nextPage.hasMoreProviderSections;
                         if (profileConfirmed && shellState != null
                                 && shellState.getRoute() == ShellRoute.HOME
                                 && !providerTitleDetailsOpen) {
                             resetHomeScrollGestureTracking();
                             renderProviderResultsPreservingViewport();
+                            scheduleMetaCatalogBuffer();
                         }
                     }));
         } catch (RuntimeException error) {
@@ -6933,6 +7098,7 @@ public final class OrbitShellActivity extends Activity implements
         if (!state.seeded) {
             state.seeded = true;
             appendHomeRailItems(state, attributed.section.items);
+            state.metaLastPageSize = state.items.size();
             state.nextCursor = attributed.section.nextCursor;
             state.exhausted = TextUtils.isEmpty(state.nextCursor);
         }
@@ -6980,6 +7146,16 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void requestNextHomeRailPage(HomeRailState state) {
+        requestNextHomeRailPage(state, false);
+    }
+
+    private void requestNextHomeRailPage(HomeRailState state, boolean speculative) {
+        if (speculative && predictiveMetaEnabled() && !metaSpeculationAvailable()) return;
+        if (predictiveMetaEnabled() && !speculative && isCurrentHomeRailState(state) && state.loading) {
+            ProviderBatch<List<AttributedHomeSection>> pending = homeRailBatches.get(state.key);
+            if (pending != null) pending.promoteMetaForeground();
+            return;
+        }
         if (!isCurrentHomeRailState(state) || state.loading || state.exhausted
                 || TextUtils.isEmpty(state.nextCursor)) return;
         MediaProvider currentProvider = findProvider(state.profileId, state.provider.descriptor().id);
@@ -6993,8 +7169,10 @@ public final class OrbitShellActivity extends Activity implements
         final String profileId = state.profileId;
         final int requestGeneration = ++state.requestGeneration;
         final int previousItemCount = state.items.size();
+        final long metaStarted = android.os.SystemClock.elapsedRealtime();
         final boolean statusWasVisible = state.loading || state.failed;
         final boolean television = homeProviderFeedTelevision;
+        if (state.failed) state.metaEmptyPages = 0;
         state.loading = true;
         state.failed = false;
         state.error = "";
@@ -7006,7 +7184,7 @@ public final class OrbitShellActivity extends Activity implements
             batch = providerOperationCoordinator.loadHome(
                 Collections.singletonList(currentProvider),
                 HomeRequest.forSection(state.sectionId, requestedPage, cursor,
-                        Collections.<MediaKind>emptyList()),
+                        Collections.<MediaKind>emptyList()).asSpeculative(speculative),
                 30000L,
                 outcomes -> providerUiHandler.post(() -> {
                     if (state.requestGeneration != requestGeneration
@@ -7040,7 +7218,19 @@ public final class OrbitShellActivity extends Activity implements
                     int added = nextSection == null ? 0
                             : appendHomeRailItems(state, nextSection.items);
                     String nextCursor = nextSection == null ? "" : nextSection.nextCursor;
-                    if (added == 0) {
+                    boolean meta = television && !com.auras.orbit.BuildConfig.META_LOOKAHEAD.equals("baseline");
+                    long elapsed = android.os.SystemClock.elapsedRealtime() - metaStarted;
+                    state.metaLookahead.recordPage(elapsed);
+                    android.util.Log.d("MetaTiming", "catalogPageMs=" + elapsed + " added=" + added);
+                    if (meta) {
+                        state.metaConsumedCursors.add(cursor);
+                        boolean advance = nextSection != null && !nextCursor.isEmpty()
+                                && !state.metaConsumedCursors.contains(nextCursor);
+                        state.page = requestedPage;
+                        state.nextCursor = advance ? nextCursor : "";
+                        state.exhausted = !advance;
+                        state.metaEmptyPages = added == 0 ? state.metaEmptyPages + 1 : 0;
+                    } else if (added == 0) {
                         state.nextCursor = "";
                         state.exhausted = true;
                     } else {
@@ -7052,8 +7242,25 @@ public final class OrbitShellActivity extends Activity implements
                             state.nextCursor = nextCursor;
                         }
                     }
-                    state.failed = false;
+                    state.failed = meta && !state.exhausted && state.metaEmptyPages >= 3;
+                    if (state.failed) {
+                        state.error = "Several pages contained no new titles. Retry to continue.";
+                        notifyHomeRailFailed(state, previousItemCount, television);
+                        return;
+                    }
                     notifyHomeRailPageChanged(state, previousItemCount, added, television);
+                    if (added > 0) state.metaLastPageSize = added;
+                    scheduleMetaCatalogBuffer();
+                    if (meta && added == 0 && !state.exhausted && state.metaEmptyPages < 3) {
+                        providerUiHandler.post(() -> {
+                            if (isCurrentHomeRailState(state) && !state.loading && !state.failed
+                                    && (expandedHomeRailState == state
+                                    || (homeRailViews.get(state.key) != null
+                                    && homeRailViews.get(state.key).hasFocus()))) {
+                                requestNextHomeRailPage(state);
+                            }
+                        });
+                    }
                     if (added > 0 && expandedHomeRailState == state
                             && expandedHomeRailList != null) {
                         expandedHomeRailList.post(() -> maybeLoadExpandedHomeRail(state));
@@ -7088,6 +7295,164 @@ public final class OrbitShellActivity extends Activity implements
                 && isProviderAvailableForProfile(state.profileId, state.provider);
     }
 
+    private boolean metaEnabled() {
+        return isTelevision && !com.auras.orbit.BuildConfig.META_LOOKAHEAD.equals("baseline");
+    }
+
+    private final com.auras.orbit.performance.MetaFrameBudget metaFrameBudget =
+            new com.auras.orbit.performance.MetaFrameBudget();
+    private android.view.Window.OnFrameMetricsAvailableListener metaFrameListener;
+    private boolean metaFullyDrawnReported;
+
+    private void startMetaFrameObservation() {
+        if (!predictiveMetaEnabled() || android.os.Build.VERSION.SDK_INT < 24
+                || metaFrameListener != null) return;
+        android.view.Display display = getWindowManager().getDefaultDisplay();
+        final long deadline = (long)(1_000_000_000.0 / Math.max(30.0, display.getRefreshRate()));
+        metaFrameListener = (window, metrics, dropped) -> {
+            if (metrics.getMetric(android.view.FrameMetrics.FIRST_DRAW_FRAME) == 1L) return;
+            long duration = metrics.getMetric(android.view.FrameMetrics.TOTAL_DURATION);
+            long actualDeadline = android.os.Build.VERSION.SDK_INT >= 31
+                    ? metrics.getMetric(android.view.FrameMetrics.DEADLINE) : deadline;
+            if (duration > 0 && actualDeadline > 0) metaFrameBudget.record(duration > actualDeadline,
+                    android.os.SystemClock.elapsedRealtime());
+        };
+        getWindow().addOnFrameMetricsAvailableListener(metaFrameListener, providerUiHandler);
+    }
+
+    private void stopMetaFrameObservation() {
+        if (android.os.Build.VERSION.SDK_INT >= 24 && metaFrameListener != null) {
+            getWindow().removeOnFrameMetricsAvailableListener(metaFrameListener);
+            metaFrameListener = null;
+        }
+        metaFrameBudget.reset();
+    }
+
+    private boolean metaRenderingPressure() {
+        return predictiveMetaEnabled() && metaFrameBudget.underPressure(
+                android.os.SystemClock.elapsedRealtime());
+    }
+
+    private void prepareMetaPoster(Bitmap bitmap) {
+        if (bitmap == null || !predictiveMetaEnabled() || metaRenderingPressure()
+                || !metaFrameBudget.hasRecentSamples(android.os.SystemClock.elapsedRealtime())
+                || bitmap.getByteCount() > 2 * 1024 * 1024) return;
+        try { bitmap.prepareToDraw(); } catch (RuntimeException ignored) { }
+    }
+
+    private boolean predictiveMetaEnabled() {
+        return isTelevision && (com.auras.orbit.BuildConfig.META_LOOKAHEAD.equals("predictive")
+                || com.auras.orbit.BuildConfig.META_LOOKAHEAD.equals("buffered"));
+    }
+
+    private boolean bufferedMetaEnabled() {
+        return isTelevision && com.auras.orbit.BuildConfig.META_LOOKAHEAD.equals("buffered");
+    }
+
+    private final Runnable metaBufferTick = this::replenishMetaCatalogBuffer;
+    private long metaLastDownMs = -1L;
+    private int metaBufferPressureRetries;
+
+    private com.auras.orbit.providers.MetaCatalogBufferPolicy metaBufferPolicy() {
+        return com.auras.orbit.providers.MetaCatalogBufferPolicy.forWorkers(
+                orbitApplication.getTvPerformancePolicy().providerWorkers);
+    }
+
+    private boolean metaBufferBudgetAvailable() {
+        if (!bufferedMetaEnabled()) return true;
+        if (!providerActivityStarted || artworkBudgetPercent < 100) return false;
+        long retained = 0;
+        for (HomeRailState state : homeRailStates.values()) retained += state.items.size();
+        return metaBufferPolicy().allowsSpeculation(retained, homeRailStates.size());
+    }
+
+    private boolean metaSpeculationAvailable() {
+        return homeRailBatches.isEmpty() && homeCatalogContinuationBatches.isEmpty()
+                && !providerTitleDetailsOpen && !isFinishing() && !isDestroyed()
+                && metaBufferBudgetAvailable();
+    }
+
+    private void scheduleMetaCatalogBuffer() {
+        if (!bufferedMetaEnabled()) return;
+        providerUiHandler.removeCallbacks(metaBufferTick);
+        metaBufferPressureRetries = 5;
+        providerUiHandler.postDelayed(metaBufferTick, 180L);
+    }
+
+    /** Only one actual page is admitted per decision, using its real provider cursor. */
+    private void replenishMetaCatalogBuffer() {
+        if (!bufferedMetaEnabled() || !isVirtualizedTelevisionHome()
+                || !profileConfirmed || !providerActivityStarted || isFinishing() || isDestroyed()
+                || homeFeedRowsViewport == null || homeFeedRowsAdapter == null
+                || homeProviderBatch == null || !homeProviderBatch.isComplete()) return;
+        // Retry briefly after transient startup/render pressure, never poll forever.
+        if (!homeFeedRowsViewport.isAttachedToWindow()) {
+            if (artworkBudgetPercent == 100 && metaBufferPressureRetries-- > 0)
+                providerUiHandler.postDelayed(metaBufferTick, 1100L);
+            return;
+        }
+        if (!metaSpeculationAvailable()) return;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (expandedHomeRailState != null && expandedHomeRailDialog != null
+                && expandedHomeRailDialog.isShowing()) {
+            maybeLoadExpandedHomeRail(expandedHomeRailState);
+            return;
+        }
+        View focused = getCurrentFocus();
+        // Horizontal demand owns the speculative slot while the user moves right.
+        for (HomeRailState state : homeRailStates.values()) {
+            RecyclerView rail = homeRailViews.get(state.key);
+            if (rail == null || !rail.hasFocus() || !rail.isAttachedToWindow()
+                    || state.failed || state.exhausted || state.loading
+                    || TextUtils.isEmpty(state.nextCursor) || now > state.metaForwardUntil) continue;
+            View card = focused == null ? null : rail.findContainingItemView(focused);
+            if (card == null) continue;
+            int position = rail.getChildAdapterPosition(card);
+            if (position < 0) continue;
+            if (metaBufferPolicy().needsTitles(state.items.size() - 1 - position,
+                    state.metaLookahead.predictiveDistance(), state.metaLastPageSize)) {
+                requestNextHomeRailPage(state, true);
+                return;
+            }
+        }
+        final boolean renderPressure = metaRenderingPressure();
+        RecyclerView viewport = homeFeedRowsViewport;
+        View rowView = focused == null ? null : viewport.findContainingItemView(focused);
+        int position = rowView == null ? -1 : viewport.getChildAdapterPosition(rowView);
+        // Initial idle fill is measured from the first row; a navigation request
+        // counts only actual catalog shelves, not headings or status controls.
+        int usableAhead = 0;
+        for (int i = Math.max(0, position + 1); i < homeFeedRowsAdapter.rows.size(); i++) {
+            TvHomeRowSpec row = homeFeedRowsAdapter.rows.get(i);
+            if (row.railState != null && !row.railState.items.isEmpty()) usableAhead++;
+            if (row.railState != null) continue;
+            for (HomeCatalogContinuationState state : homeCatalogContinuationStates.values()) {
+                if (!row.key.equals("home:provider:" + state.provider.descriptor().id + ":continuation")
+                        || !isCurrentHomeCatalogContinuation(state) || state.loading || state.failed
+                        || state.retryAvailable || state.terminalError || state.exhausted
+                        || TextUtils.isEmpty(state.nextCursor)) continue;
+                boolean recentDown = metaLastDownMs >= 0 && now - metaLastDownMs <= 2500L;
+                if (!metaBufferPolicy().needsShelves(usableAhead, recentDown)) return;
+                // At most one useful next shelf may be retrieved during transient
+                // rendering pressure; suppress deeper optional fill until recovery.
+                if (renderPressure && usableAhead > 0
+                        && !(usableAhead == 1 && position < 0)) {
+                    if (metaBufferPressureRetries-- > 0)
+                        providerUiHandler.postDelayed(metaBufferTick, 1100L);
+                    return;
+                }
+                requestHomeCatalogContinuation(state, homeScrollGestureId, true);
+                return;
+            }
+        }
+    }
+
+    private int metaLookaheadDistance(HomeRailState state) {
+        if (predictiveMetaEnabled()) return state.metaLookahead.predictiveDistance();
+        return com.auras.orbit.BuildConfig.META_LOOKAHEAD.equals("fixed")
+                ? 12 : state.metaLookahead.distance();
+    }
+
     private void maybeLoadHorizontalHomeRail(RecyclerView recyclerView,
             LinearLayoutManager layoutManager, ProviderMediaRailAdapter adapter,
             HomeRailState state) {
@@ -7095,12 +7460,31 @@ public final class OrbitShellActivity extends Activity implements
                 || state.exhausted || TextUtils.isEmpty(state.nextCursor)
                 || !isCurrentHomeRailState(state)) return;
         int count = adapter.getItemCount();
-        int continuationWindowStart = Math.max(0, count - 7);
+        // This callback runs after real horizontal movement. At the original
+        // continuation boundary, an unfocused RTL/touch rail still has demand.
+        boolean predictive = predictiveMetaEnabled();
+        boolean atBoundary = layoutManager.findLastVisibleItemPosition() >= Math.max(0, count - 7);
+        boolean speculative = predictive && !atBoundary;
+        if (speculative && (!recyclerView.hasFocus() || !metaSpeculationAvailable())) return;
+        int lookahead = 7;
+        if (homeProviderFeedTelevision && metaEnabled()
+                && recyclerView.hasFocus() && homeRailBatches.isEmpty()
+                && homeCatalogContinuationBatches.isEmpty()) {
+            int lastVisible = layoutManager.findLastVisibleItemPosition();
+            if (!predictiveMetaEnabled()) {
+                state.metaLookahead.recordPosition(lastVisible, android.os.SystemClock.elapsedRealtime());
+            }
+            lookahead = metaLookaheadDistance(state);
+            if (bufferedMetaEnabled() && state.metaForwardUntil >= android.os.SystemClock.elapsedRealtime()) {
+                lookahead = metaBufferPolicy().titleTarget(lookahead, state.metaLastPageSize);
+            }
+        }
+        int continuationWindowStart = Math.max(0, count - lookahead);
         for (int position = continuationWindowStart; position < count; position++) {
             // Adapter positions, rather than physical left/right coordinates, also work for
             // RTL and reverse-layout rails.
             if (layoutManager.findViewByPosition(position) != null) {
-                requestNextHomeRailPage(state);
+                requestNextHomeRailPage(state, speculative);
                 return;
             }
         }
@@ -7116,8 +7500,17 @@ public final class OrbitShellActivity extends Activity implements
         if (layoutManager == null) return;
         int count = adapter.getItemCount();
         int lastVisible = layoutManager.findLastCompletelyVisibleItemPosition();
-        if (!list.canScrollVertically(1) || (lastVisible >= 0 && lastVisible >= count - 7)) {
-            requestNextHomeRailPage(state);
+        boolean atEnd = !list.canScrollVertically(1);
+        int lookahead = 7;
+        if (predictiveMetaEnabled()) {
+            state.metaLookahead.recordPosition(lastVisible, android.os.SystemClock.elapsedRealtime());
+            lookahead = metaLookaheadDistance(state);
+            if (bufferedMetaEnabled()) lookahead = metaBufferPolicy()
+                    .titleTarget(lookahead, state.metaLastPageSize);
+            if (!atEnd && (!list.hasFocus() || !metaSpeculationAvailable())) return;
+        }
+        if (atEnd || (lastVisible >= 0 && lastVisible >= count - lookahead)) {
+            requestNextHomeRailPage(state, predictiveMetaEnabled() && !atEnd);
         }
     }
 
@@ -7172,14 +7565,35 @@ public final class OrbitShellActivity extends Activity implements
             boolean rightToLeft = rail.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
             int logicalStartDirection = rightToLeft ? View.FOCUS_RIGHT : View.FOCUS_LEFT;
             int logicalEndDirection = rightToLeft ? View.FOCUS_LEFT : View.FOCUS_RIGHT;
+            if (bufferedMetaEnabled()) {
+                if (direction == logicalEndDirection) {
+                    homeRailState.metaForwardUntil = android.os.SystemClock.elapsedRealtime() + 2500L;
+                    scheduleMetaCatalogBuffer();
+                } else if (direction == logicalStartDirection) homeRailState.metaForwardUntil = 0L;
+            }
             if (direction == logicalStartDirection && position == 0) {
                 View homeNavigation = findTaggedView(getWindow().getDecorView(), "nav_HOME");
                 return homeNavigation == null ? focused : homeNavigation;
             }
+            if (direction == logicalEndDirection && position < itemCount - 1
+                    && metaEnabled()) {
+                homeRailState.metaLookahead.recordPosition(position, android.os.SystemClock.elapsedRealtime());
+                if (itemCount - 1 - position <= metaLookaheadDistance(homeRailState)
+                        && homeRailBatches.isEmpty() && homeCatalogContinuationBatches.isEmpty()
+                        && !homeRailState.failed && !homeRailState.loading && !homeRailState.exhausted) {
+                    rail.post(() -> {
+                        if (rail.isAttachedToWindow() && rail.hasFocus()
+                                && homeRailBatches.isEmpty() && homeCatalogContinuationBatches.isEmpty()
+                                && !homeRailState.failed && !homeRailState.loading
+                                && !homeRailState.exhausted) requestNextHomeRailPage(homeRailState, predictiveMetaEnabled());
+                    });
+                }
+            }
             if (direction == logicalEndDirection && position == itemCount - 1) {
                 // A rightward D-pad attempt is also the continuation trigger. This covers short
                 // pages that fit in the viewport and therefore never emit a non-zero scroll delta.
-                if (!homeRailState.loading && !homeRailState.failed && !homeRailState.exhausted
+                if ((!homeRailState.loading || predictiveMetaEnabled())
+                        && !homeRailState.failed && !homeRailState.exhausted
                         && !TextUtils.isEmpty(homeRailState.nextCursor)) {
                     requestNextHomeRailPage(homeRailState);
                 }
@@ -7212,10 +7626,39 @@ public final class OrbitShellActivity extends Activity implements
                         }
                     }
                     // Keep focus in the rail while a virtualized neighbor is being attached.
+                    if (predictiveMetaEnabled()) {
+                        resolveMetaNeighbor(rail, adjacentPosition, tvDirectionalFocus.generation(),
+                                rail.getAdapter(), 4);
+                    }
+                    return focused;
+                }
+                if (predictiveMetaEnabled()) {
+                    resolveMetaNeighbor(rail, adjacentPosition, tvDirectionalFocus.generation(),
+                            rail.getAdapter(), 4);
                     return focused;
                 }
             }
             return null;
+        }
+
+        private void resolveMetaNeighbor(RecyclerView rail, int position, long generation,
+                RecyclerView.Adapter<?> adapter, int attempts) {
+            if (attempts <= 0) return;
+            rail.postOnAnimation(() -> {
+                if (generation != tvDirectionalFocus.generation() || attachedRail != rail
+                        || !rail.isAttachedToWindow() || !rail.hasFocus()
+                        || rail.getAdapter() != adapter || !isCurrentHomeRailState(homeRailState)
+                        || providerTitleDetailsOpen || position < 0
+                        || position >= adapter.getItemCount()) return;
+                View item = findViewByPosition(position);
+                if (item instanceof ViewGroup && ((ViewGroup)item).getChildCount() > 0) {
+                    View card = ((ViewGroup)item).getChildAt(0);
+                    if (card instanceof ProviderMediaRailTile && card.isShown()
+                            && card.isFocusable() && card.isEnabled() && card.requestFocus()) return;
+                }
+                if (attempts == 4) rail.scrollToPosition(position);
+                resolveMetaNeighbor(rail, position, generation, adapter, attempts - 1);
+            });
         }
     }
 
@@ -7376,7 +7819,11 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private String homeRailStatusSignature(HomeRailState state, boolean television) {
-        String effectiveStatus = state.loading ? "loading" : state.failed ? "failed" : "ready";
+        // Both normal loading and ready have no inline child. Do not request
+        // a parent layout just to change an invisible state marker.
+        String effectiveStatus = bufferedMetaEnabled() && !state.items.isEmpty()
+                ? (state.failed && !state.loading ? "failed" : "ready")
+                : state.loading ? "loading" : state.failed ? "failed" : "ready";
         String message = state.failed && !state.loading
                 ? (TextUtils.isEmpty(state.error) ? "Could not load more titles." : state.error)
                 : "";
@@ -7546,8 +7993,10 @@ public final class OrbitShellActivity extends Activity implements
         ProviderMediaRailAdapter horizontal = homeRailAdapters.get(state.key);
         if (horizontal != null && appendedCount > 0) {
             RecyclerView rail = homeRailViews.get(state.key);
-            HomeRailViewportAnchor anchor = captureHomeRailViewportAnchor(rail,
-                    previousItemCount);
+            // Appending at the tail does not require resetting an actively browsed
+            // viewport. A delayed old scroll offset can undo a remote focus move.
+            HomeRailViewportAnchor anchor = predictiveMetaEnabled() && rail != null && rail.hasFocus()
+                    ? null : captureHomeRailViewportAnchor(rail, previousItemCount);
             horizontal.notifyItemRangeInserted(previousItemCount, appendedCount);
             homeRailSynchronizedItemCounts.put(state.key, state.items.size());
             restoreHomeRailViewportAnchor(rail, horizontal, anchor);
@@ -7588,8 +8037,11 @@ public final class OrbitShellActivity extends Activity implements
     private void restoreHomeRailViewportAnchor(RecyclerView rail,
             ProviderMediaRailAdapter adapter, HomeRailViewportAnchor anchor) {
         if (rail == null || anchor == null) return;
+        final long generation = tvDirectionalFocus.generation();
         rail.post(() -> {
             if (!rail.isAttachedToWindow() || rail.getAdapter() != adapter) return;
+            if (predictiveMetaEnabled() && (generation != tvDirectionalFocus.generation()
+                    || rail.hasFocus())) return;
             RecyclerView.LayoutManager manager = rail.getLayoutManager();
             if (manager instanceof LinearLayoutManager) {
                 ((LinearLayoutManager) manager).scrollToPositionWithOffset(
@@ -7705,6 +8157,15 @@ public final class OrbitShellActivity extends Activity implements
                 || adapter.getItemViewType(0) != ProviderExpandedHomeAdapter.VIEW_TYPE_ITEM) {
             return;
         }
+        View focusedPoster = list.findFocus();
+        if (focusedPoster != null && focusedPoster != list) {
+            View selectedItem = list.findContainingItemView(focusedPoster);
+            if (selectedItem != null) {
+                int selected = list.getChildAdapterPosition(selectedItem);
+                if (selected != RecyclerView.NO_POSITION
+                        && adapter.getItemViewType(selected) == ProviderExpandedHomeAdapter.VIEW_TYPE_ITEM) return;
+            }
+        }
         RecyclerView.ViewHolder firstHolder = list.findViewHolderForAdapterPosition(0);
         View firstPoster = firstHolder == null ? null : findFirstFocusable(firstHolder.itemView);
         if (firstPoster != null && firstPoster.isShown() && firstPoster.requestFocus()) return;
@@ -7795,6 +8256,7 @@ public final class OrbitShellActivity extends Activity implements
         boolean exhausted;
         long lastTriggeredGestureId = -1L;
         int requestGeneration;
+        int metaEmptyPages;
 
         HomeCatalogContinuationState(String key, String profileId, MediaProvider provider) {
             this.key = key;
@@ -7826,6 +8288,12 @@ public final class OrbitShellActivity extends Activity implements
         final Map<String, Integer> focusTagPositions = new HashMap<>();
         int page = 1;
         int requestGeneration;
+        final com.auras.orbit.providers.MetaLookaheadPolicy metaLookahead =
+                new com.auras.orbit.providers.MetaLookaheadPolicy();
+        final Set<String> metaConsumedCursors = new LinkedHashSet<>();
+        long metaForwardUntil;
+        int metaLastPageSize;
+        int metaEmptyPages;
         String nextCursor = "";
         String error = "";
         boolean seeded;
@@ -8098,6 +8566,7 @@ public final class OrbitShellActivity extends Activity implements
             if (requestGeneration != providerCatalogCardRequestGeneration
                     || !TextUtils.equals(providerCatalogCardProfileId, profileId)) return;
             boolean changed = false;
+            Set<String> changedDisplayKeys = new HashSet<>();
             if (update != null) {
                 for (String key : update.completedKeys) {
                     if (!requestKeys.contains(key)) continue;
@@ -8113,6 +8582,7 @@ public final class OrbitShellActivity extends Activity implements
                     OrbitApplication.ProviderCatalogCardDisplay record = entry.getValue();
                     if (record != null && providerCatalogCardRecords.get(key) != record) {
                         providerCatalogCardRecords.put(key, record);
+                        changedDisplayKeys.add(key);
                         changed = true;
                     }
                 }
@@ -8137,9 +8607,56 @@ public final class OrbitShellActivity extends Activity implements
                             shellState.getRoute(), isCurrentProviderProfileScope(profileId),
                             providerActivityStarted, providerTitleDetailsOpen)
                     && !isFinishing() && !isDestroyed()) {
-                renderProviderResultsPreservingViewport();
+                if (bufferedMetaEnabled() && isVirtualizedTelevisionHome()) {
+                    scheduleMetaCardUpdates(profileId, requestGeneration, changedDisplayKeys);
+                } else renderProviderResultsPreservingViewport();
             }
         });
+    }
+
+    private final Set<String> metaPendingCardKeys = new HashSet<>();
+    private boolean metaCardUpdateScheduled;
+    private int metaPendingCardGeneration = -1;
+    private String metaPendingCardProfile = "";
+
+    private void scheduleMetaCardUpdates(String profileId, int generation, Set<String> keys) {
+        if (keys.isEmpty()) return;
+        if (metaPendingCardGeneration != generation || !TextUtils.equals(metaPendingCardProfile, profileId)) {
+            metaPendingCardKeys.clear();
+            metaPendingCardGeneration = generation;
+            metaPendingCardProfile = profileId;
+        }
+        metaPendingCardKeys.addAll(keys);
+        if (metaCardUpdateScheduled) return;
+        metaCardUpdateScheduled = true;
+        providerUiHandler.post(() -> {
+            metaCardUpdateScheduled = false;
+            Set<String> affected = new HashSet<>(metaPendingCardKeys);
+            metaPendingCardKeys.clear();
+            String owner = metaPendingCardProfile;
+            if (metaPendingCardGeneration != providerCatalogCardRequestGeneration
+                    || !isCurrentProviderProfileScope(owner)
+                    || !isVirtualizedTelevisionHome() || !providerActivityStarted) return;
+            publishMetaHomeCardUpdates(affected);
+            refreshMetaContinueWatching(owner, affected);
+        });
+    }
+
+    private static final String META_CARD_FIELDS = "meta-card-fields";
+
+    /** Metadata must not invalidate Home or notify an unrelated catalog. */
+    private void publishMetaHomeCardUpdates(Set<String> keys) {
+        if (keys.isEmpty()) return;
+        for (ProviderMediaRailAdapter adapter : new ArrayList<>(homeRailAdapters.values())) {
+            adapter.notifyMetaCardFields(keys);
+        }
+        if (expandedHomeRailAdapter != null) expandedHomeRailAdapter.notifyMetaCardFields(keys);
+    }
+
+    private boolean metaCardAffected(String profileId, ProviderRailItem item, Set<String> keys) {
+        return item != null && item.item != null && item.provider != null
+                && keys.contains(OrbitApplication.providerCatalogDisplayKey(profileId,
+                        item.provider.descriptor().id, item.item.stableId));
     }
 
     private void rememberProviderCatalogCard(String profileId, String providerId,
@@ -8693,6 +9210,7 @@ public final class OrbitShellActivity extends Activity implements
             }
         }
 
+        private String metaBoundArtworkIdentity = "";
         private void bindProviderRailArtwork(MediaProvider provider,
                 com.auras.orbit.providers.MediaItem item) {
             String profileId = provider == null ? "" : provider.profileScopeId();
@@ -8704,6 +9222,7 @@ public final class OrbitShellActivity extends Activity implements
                             item.posterUrl, orbitApplication.getMetadataMode(profileId));
             String posterUrl = posterFact == null ? item.posterUrl : posterFact.value;
             if (!hasPosterUrl(posterUrl)) {
+                metaBoundArtworkIdentity = "";
                 cancelDeferredArtworkRequest(poster);
                 clearPendingProviderArtworkResult(poster);
                 poster.setTag(null);
@@ -8730,7 +9249,18 @@ public final class OrbitShellActivity extends Activity implements
             }
             boolean sameArtwork = !TextUtils.isEmpty(expectedBitmapKey)
                     && expectedBitmapKey.equals(poster.getTag());
-            if (!sameArtwork) poster.setImageDrawable(null);
+            // Preserve a valid same-source bitmap through metadata-only changes and
+            // transient layout size changes. A changed provider/header identity must clear it.
+            boolean catalogPosterIdentity = posterFact != null && posterFact.origin
+                    == com.auras.orbit.metadata.MetadataFieldPolicy.Origin.CATALOG;
+            String artworkIdentity = profileId + "\\u001f" + providerId + "\\u001f" + item.stableId
+                    + "\\u001f" + posterUrl + "\\u001f" + catalogPosterIdentity
+                    + "\\u001f" + (catalogPosterIdentity ? "" : item.posterHeaders.toString());
+            boolean retain = bufferedMetaEnabled() && artworkIdentity.equals(metaBoundArtworkIdentity)
+                    && poster.getDrawable() != null;
+            metaBoundArtworkIdentity = artworkIdentity;
+            if (!sameArtwork && !retain) poster.setImageDrawable(null);
+            if (retain) return;
             if (sameArtwork && poster.getDrawable() != null) return;
             if (provider != null) {
                 boolean catalogPoster = posterFact != null && posterFact.origin
@@ -8744,6 +9274,7 @@ public final class OrbitShellActivity extends Activity implements
         }
 
         void unbind() {
+            metaBoundArtworkIdentity = "";
             unregisterHomeFocusIndicator();
             setOnClickListener(null);
             setOnLongClickListener(null);
@@ -8832,6 +9363,21 @@ public final class OrbitShellActivity extends Activity implements
                 this.tvHomeRailCardSizingPolicy = null;
             }
             this.homeRailState = homeRailState;
+        }
+
+        void notifyMetaCardFields(Set<String> keys) {
+            for (int position = 0; position < getItemCount(); position++) {
+                if (metaCardAffected(profileId, items.get(start + position), keys)) {
+                    notifyItemChanged(position, META_CARD_FIELDS);
+                }
+            }
+        }
+
+        @Override public void onBindViewHolder(ProviderMediaRailViewHolder holder, int position,
+                List<Object> payloads) {
+            if (payloads.contains(META_CARD_FIELDS) && holder.tile != null) {
+                holder.tile.bind(items.get(start + position));
+            } else super.onBindViewHolder(holder, position, payloads);
         }
 
         @Override public ProviderMediaRailViewHolder onCreateViewHolder(
@@ -8965,6 +9511,21 @@ public final class OrbitShellActivity extends Activity implements
             this.television = television;
         }
 
+        void notifyMetaCardFields(Set<String> keys) {
+            for (int position = 0; position < state.items.size(); position++) {
+                if (metaCardAffected(state.profileId, state.items.get(position), keys)) {
+                    notifyItemChanged(position, META_CARD_FIELDS);
+                }
+            }
+        }
+
+        @Override public void onBindViewHolder(ProviderMediaRailViewHolder holder, int position,
+                List<Object> payloads) {
+            if (payloads.contains(META_CARD_FIELDS) && holder.tile != null && position < state.items.size()) {
+                holder.tile.bind(state.items.get(position));
+            } else super.onBindViewHolder(holder, position, payloads);
+        }
+
         @Override public int getItemViewType(int position) {
             return position < state.items.size() ? VIEW_TYPE_ITEM : VIEW_TYPE_STATUS;
         }
@@ -8980,13 +9541,20 @@ public final class OrbitShellActivity extends Activity implements
         }
 
         @Override public void onBindViewHolder(ProviderMediaRailViewHolder holder, int position) {
+            if (bufferedMetaEnabled() && position < state.items.size() && holder.tile != null) {
+                queueProviderCatalogCardForBoundItem(state.profileId, state.items.get(position));
+                holder.tile.bind(state.items.get(position));
+                return;
+            }
+            if (holder.tile != null) holder.tile.unbind();
+            holder.tile = null;
             holder.content.removeAllViews();
             if (position < state.items.size()) {
                 queueProviderCatalogCardForBoundItem(state.profileId,
                         state.items.get(position));
-                FrameLayout tile = createProviderMediaRailTile(
+                holder.tile = createProviderMediaRailTile(
                         state.items.get(position), television, true, true);
-                holder.content.addView(tile, new FrameLayout.LayoutParams(
+                holder.content.addView(holder.tile, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
                 return;
             }
@@ -21271,6 +21839,7 @@ public final class OrbitShellActivity extends Activity implements
                 }
                 if (loaded == null) return;
                 final Bitmap result = loaded;
+                if (binding.get()) owner.prepareMetaPoster(result);
                 POSTER_CACHE.put(bitmapKey, result);
                 POSTER_MAIN_HANDLER.post(() -> {
                     ImageView target = imageRef.get();
@@ -21380,7 +21949,10 @@ public final class OrbitShellActivity extends Activity implements
                         loaded = TextUtils.isEmpty(cachedReference)
                                 ? null : activity.loadProviderArtworkBitmap(
                                         cachedReference, targetWidth, targetHeight);
-                        if (loaded != null) POSTER_CACHE.put(bitmapKey, loaded);
+                        if (loaded != null) {
+                            activity.prepareMetaPoster(loaded);
+                            POSTER_CACHE.put(bitmapKey, loaded);
+                        }
                     }
                 } catch (RuntimeException ignored) {
                     // A bad provider image is never allowed to permanently block its pending key.
@@ -26363,7 +26935,7 @@ public final class OrbitShellActivity extends Activity implements
                 stremioProviderLoadBusy ? "Refreshing installed manifests…"
                         : stremioInstalledAddons.size() + " installed · capabilities are checked against each manifest.");
         Button refresh = actionButton(stremioProviderLoadBusy ? "Refreshing…" : "Refresh manifests", false,
-                this::reloadStremioProviders);
+                () -> reloadStremioProviders(true));
         refresh.setTag("stremio_refresh_manifests");
         refresh.setEnabled(!stremioProviderLoadBusy && !stremioOperationBusy);
         page.addView(refresh, fullWidthHeight(televisionHeight(38, 42)));
@@ -26528,12 +27100,18 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void reloadStremioProviders() {
+        reloadStremioProviders(false);
+    }
+
+    private void reloadStremioProviders(boolean manual) {
+        final boolean invalidateMeta = manual && metaEnabled();
         if (stremioWorker == null || stremioProviderLoadBusy || stremioOperationBusy) return;
         stremioProviderLoadBusy = true;
         int generation = ++stremioProviderGeneration;
         if (isStremioSettingsVisible()) renderProviderResultsPreservingViewport();
         try {
             stremioWorker.execute(() -> {
+                if (invalidateMeta) stremioAddonService.invalidateMetaCatalogSnapshots();
                 StremioProviderSnapshot snapshot = readStremioProviderSnapshot();
                 runOnUiThread(() -> {
                     if (generation != stremioProviderGeneration || isFinishing() || isDestroyed()) return;
@@ -26551,7 +27129,7 @@ public final class OrbitShellActivity extends Activity implements
                     if (snapshot.registryError != null) stremioStatus = snapshot.registryError;
                     else if (snapshot.errors.isEmpty()) stremioStatus = null;
                     else stremioStatus = snapshot.errors.size() + " installed add-on(s) could not be refreshed. Review their status below.";
-                    onStremioProvidersChanged(providerConfigurationChanged);
+                    onStremioProvidersChanged(providerConfigurationChanged || invalidateMeta);
                 });
             });
         } catch (RuntimeException error) {

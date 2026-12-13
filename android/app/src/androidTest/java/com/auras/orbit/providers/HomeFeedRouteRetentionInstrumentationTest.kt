@@ -111,8 +111,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
     @Before
     fun launchIsolatedShell() {
         target = instrumentation.targetContext
-        assertEquals("the Home retention fixture must use the isolated queueRender app",
-            "com.auras.orbit.queuerender", target.packageName)
+        assertTrue("the Home retention fixture must use an isolated app",
+            target.packageName in setOf("com.auras.orbit.queuerender", "com.auras.orbit.meta", "com.auras.orbit.metabench"))
         assertFalse("the focused feed test must not enable the CS3 canary",
             BuildConfig.CS3_CANARY_BUILD)
         application = target.applicationContext as OrbitApplication
@@ -568,6 +568,412 @@ class HomeFeedRouteRetentionInstrumentationTest {
         }
     }
 
+    private fun installMetaCatalogFixture() {
+        val profileId = fixtureProfileId ?: throw AssertionError("fixture profile missing")
+        val pluginId = FIXTURE_PLUGIN_ID
+        assertFalse(extensionManager.getInstalledPlugin(pluginId) != null)
+        fixtureApi.firstHomePageHasNext = true
+        fixtureApi.failFirstSecondHomePage = false
+        val directory = File(target.cacheDir, FIXTURE_DIRECTORY_NAME)
+        assertTrue(directory.mkdirs() || directory.isDirectory)
+        fixtureMarker = File(directory, "registration.fixture-marker")
+        assertTrue(fixtureMarker!!.createNewFile())
+        fixtureExtensionWritten = true
+        addFixtureExtensionGrant(profileId, pluginId)
+        val plugin = object : BasePlugin() { }
+        fixtureTransaction = hostServices.beginPluginLoad(pluginId, fixtureMarker!!.absolutePath, plugin)
+        plugin.registerMainAPI(fixtureApi)
+        fixtureTransaction!!.commit()
+        seedLoadedPluginHandle(plugin, fixtureMarker!!, fixtureTransaction!!, pluginId)
+        assertEquals(Cs3ProviderRegistry.MetadataReadiness.READY,
+            registry.awaitProviderMetadata(profileId, pluginId, 0, 5_000L))
+        val providerId = "$PROVIDER_ID_PREFIX$pluginId:provider-0"
+        fixtureSelectionWritten = true
+        selectionStore.setOrderedProviderIds(profileId, listOf(providerId))
+        selectionStore.setSelectedProviderIds(profileId, listOf(providerId), listOf(providerId))
+        onMain { invokeRender(shell!!) }
+    }
+
+    private fun focusMetaRail(title: String, expectedCount: Int): RecyclerView {
+        await("fixture catalog row becomes available") {
+            val viewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+                ?: return@await false
+            val rows = readField(viewport.adapter ?: return@await false, "rows") as? List<*>
+                ?: return@await false
+            rows.any { it != null && readField(it, "title") == title }
+        }
+        scrollHomeShelfIntoView(shell!!, title)
+        var result: RecyclerView? = null
+        await("fixture rail becomes attached") {
+            onMainValue {
+                result = findHomeRailAttached(shell!!, title)
+                result?.adapter?.itemCount == expectedCount
+            }
+        }
+        val rail = result ?: throw AssertionError("fixture rail missing")
+        onMain {
+            rail.layoutDirection = View.LAYOUT_DIRECTION_LTR
+            (rail.layoutManager as LinearLayoutManager).scrollToPosition(0)
+        }
+        await("first fixture card is laid out") {
+            onMainValue { (rail.layoutManager as LinearLayoutManager).findViewByPosition(0)
+                ?.let { it.isLaidOut && it.width > 0 } == true }
+        }
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT)
+        val firstCard = onMainValue {
+            val first = (rail.layoutManager as LinearLayoutManager).findViewByPosition(0)
+                ?: throw AssertionError("first card missing")
+            findView(first) { it.isFocusable && it.isClickable }
+                ?: throw AssertionError("focusable card missing")
+        }
+        awaitHomeRailFocusReady(shell!!, rail, firstCard, 0, "Meta fixture card is focusable")
+        onMain { assertTrue(firstCard.requestFocus()) }
+        return rail
+    }
+
+    private fun metaFocusedPosition(rail: RecyclerView): Int = onMainValue {
+        val focused = shell!!.currentFocus ?: return@onMainValue RecyclerView.NO_POSITION
+        val item = rail.findContainingItemView(focused) ?: return@onMainValue RecyclerView.NO_POSITION
+        rail.getChildAdapterPosition(item)
+    }
+
+    @Test
+    fun metaCatalogEdgeBenchmark() {
+        fixtureApi.metaSecondPageDelayMs = 1800L
+        installMetaCatalogFixture()
+        val rail = focusMetaRail(LONG_SHELF_TITLE, HOME_ITEM_COUNT)
+        assertEquals(0, metaFocusedPosition(rail))
+        val start = SystemClock.elapsedRealtime()
+        for (position in 1 until HOME_ITEM_COUNT) {
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+            await("D-pad retains exact horizontal focus at $position") {
+                metaFocusedPosition(rail) == position
+            }
+            SystemClock.sleep(110L)
+        }
+        val edge = SystemClock.elapsedRealtime()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        await("catalog continuation appends the next page") {
+            rail.adapter?.itemCount == HOME_ITEM_COUNT + HOME_NEXT_PAGE_ITEM_COUNT
+        }
+        val ready = SystemClock.elapsedRealtime()
+        if (metaFocusedPosition(rail) == HOME_ITEM_COUNT - 1) {
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        }
+        await("first appended card receives focus") { metaFocusedPosition(rail) == HOME_ITEM_COUNT }
+        assertEquals("exactly one continuation", 2, fixtureApi.homeRequests.size)
+        Log.i("MetaBenchmark", "mode=${BuildConfig.META_LOOKAHEAD} edgeWaitMs=${ready-edge} " +
+                "browseMs=${ready-start} requestCount=${fixtureApi.homeRequests.size}")
+    }
+
+    @Test
+    fun metaBufferedAppendDoesNotNotifyUnrelatedRail() {
+        assumeTrue(BuildConfig.META_LOOKAHEAD == "buffered")
+        fixtureApi.pauseSecondHomePage = true
+        heroArtworkFixture = HeroArtworkFixtureServer()
+        fixtureApi.railPosterUrls = (0 until HOME_ITEM_COUNT).map { index ->
+            heroArtworkFixture!!.url("/rail-poster-$index.png")
+        }
+        installMetaCatalogFixture()
+        val shortRail = focusMetaRail(SHELF_TITLE, 1)
+        val longRail = onMainValue { findHomeRailAttached(shell!!, LONG_SHELF_TITLE) }
+            ?: run {
+                scrollHomeShelfIntoView(shell!!, LONG_SHELF_TITLE)
+                await("neighboring rail is mounted") {
+                    onMainValue { findHomeRailAttached(shell!!, LONG_SHELF_TITLE) != null }
+                }
+                onMainValue { findHomeRailAttached(shell!!, LONG_SHELF_TITLE) }!!
+            }
+        val longAdapter = longRail.adapter ?: error("neighbor adapter missing")
+        val parent = findTagged(shell!!, "route_page_scroll") as RecyclerView
+        val parentAdapter = parent.adapter ?: error("parent adapter missing")
+        val unrelatedUpdates = AtomicInteger()
+        val parentUpdates = AtomicInteger()
+        fun observer(count: AtomicInteger) = object : RecyclerView.AdapterDataObserver() {
+            override fun onChanged() { count.incrementAndGet() }
+            override fun onItemRangeChanged(start: Int, size: Int) { count.incrementAndGet() }
+            override fun onItemRangeInserted(start: Int, size: Int) { count.incrementAndGet() }
+            override fun onItemRangeRemoved(start: Int, size: Int) { count.incrementAndGet() }
+            override fun onItemRangeMoved(from: Int, to: Int, size: Int) { count.incrementAndGet() }
+        }
+        val neighborObserver = observer(unrelatedUpdates)
+        val parentObserver = observer(parentUpdates)
+        onMain {
+            longAdapter.registerAdapterDataObserver(neighborObserver)
+            parentAdapter.registerAdapterDataObserver(parentObserver)
+        }
+        try {
+            val shortState = (readField(shell!!, "homeRailStates") as Map<*, *>).values
+                .filterNotNull().first { readField(it, "title") == SHELF_TITLE }
+            val request = shell!!.javaClass.getDeclaredMethod("requestNextHomeRailPage",
+                shortState.javaClass).apply { isAccessible = true }
+            onMain { request.invoke(shell!!, shortState) }
+            await("one continuation starts") { fixtureApi.homeRequests.size == 2 }
+            var poster: ImageView? = null
+            await("unrelated visible poster is loaded") {
+                onMainValue {
+                    val holder = longRail.findViewHolderForAdapterPosition(0)
+                    poster = holder?.itemView?.let { findView(it) { view -> view is ImageView } } as? ImageView
+                    val visible = Rect()
+                    poster?.let { it.drawable is BitmapDrawable && it.getGlobalVisibleRect(visible)
+                            && visible.width() >= 20 && visible.height() >= 20 } == true
+                }
+            }
+            val roi = onMainValue {
+                Rect().also { assertTrue(poster!!.getGlobalVisibleRect(it)); it.inset(4, 4) }
+            }
+            fun pixels(): IntArray {
+                val screenshot = instrumentation.uiAutomation.takeScreenshot()
+                    ?: throw AssertionError("compositor screenshot unavailable")
+                val result = IntArray(roi.width() * roi.height())
+                try { screenshot.getPixels(result, 0, roi.width(), roi.left, roi.top,
+                    roi.width(), roi.height()) } finally { screenshot.recycle() }
+                return result
+            }
+            val reference = pixels()
+            assertTrue("unrelated poster crop is not uniform black", reference.any { it != Color.BLACK })
+            fixtureApi.releaseSecondHomePage()
+            var captured = 0
+            val captureUntil = SystemClock.elapsedRealtime() + 1000L
+            do {
+                assertTrue("visible unrelated poster pixels remain unchanged during append",
+                    reference.contentEquals(pixels()))
+                captured++
+            } while (SystemClock.elapsedRealtime() < captureUntil || captured < 5)
+            Log.i("MetaPixelIsolation", "samples=$captured pixels=${reference.size} changed=0")
+            await("only requested rail receives an appended card") {
+                shortRail.adapter?.itemCount == 2
+            }
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(300L)
+            onMain {
+                assertSame("unrelated rail keeps its adapter", longAdapter, longRail.adapter)
+                assertEquals("unrelated adapter receives no notifications", 0, unrelatedUpdates.get())
+                assertEquals("parent adapter receives no notifications", 0, parentUpdates.get())
+                assertEquals(HOME_ITEM_COUNT, longAdapter.itemCount)
+            }
+        } finally {
+            fixtureApi.releaseSecondHomePage()
+            onMain {
+                longAdapter.unregisterAdapterDataObserver(neighborObserver)
+                parentAdapter.unregisterAdapterDataObserver(parentObserver)
+            }
+        }
+    }
+
+    @Test
+    fun metaContinueArtworkChangeOnlyNotifiesContinueRow() {
+        assumeTrue(BuildConfig.META_LOOKAHEAD == "buffered")
+        val profileId = fixtureProfileId ?: error("fixture profile missing")
+        val title = LocalLibraryStore.SavedTitle("meta-cw-isolation", "fixture", "Resume fixture",
+            "Series", "", "", "", "")
+        LocalLibraryStore(target).use { store ->
+            try {
+                assertTrue(store.recordPlaybackProgress(profileId, title, 23000L, 120000L,
+                    "e1", "First", 1, 1, ""))
+                installMetaCatalogFixture()
+                val rail = focusMetaRail(LONG_SHELF_TITLE, HOME_ITEM_COUNT)
+                val parent = findTagged(shell!!, "route_page_scroll") as RecyclerView
+                val adapter = parent.adapter ?: error("parent adapter missing")
+                val catalogAdapter = rail.adapter ?: error("catalog adapter missing")
+                val rowIndex = onMainValue {
+                    val rows = readField(adapter, "rows") as List<*>
+                    rows.indexOfFirst { it != null && readField(it, "key") == "home:continue" }
+                }
+                assertTrue(rowIndex >= 0)
+                val changed = java.util.concurrent.CopyOnWriteArrayList<Int>()
+                val structural = AtomicInteger()
+                val unrelated = AtomicInteger()
+                val parentObserver = object : RecyclerView.AdapterDataObserver() {
+                    override fun onItemRangeChanged(start: Int, size: Int) {
+                        for (i in start until start + size) changed.add(i)
+                    }
+                    override fun onChanged() { structural.incrementAndGet() }
+                    override fun onItemRangeInserted(start: Int, size: Int) { structural.incrementAndGet() }
+                    override fun onItemRangeRemoved(start: Int, size: Int) { structural.incrementAndGet() }
+                    override fun onItemRangeMoved(from: Int, to: Int, size: Int) { structural.incrementAndGet() }
+                }
+                val railObserver = object : RecyclerView.AdapterDataObserver() {
+                    override fun onChanged() { unrelated.incrementAndGet() }
+                    override fun onItemRangeChanged(start: Int, size: Int) { unrelated.incrementAndGet() }
+                    override fun onItemRangeInserted(start: Int, size: Int) { unrelated.incrementAndGet() }
+                    override fun onItemRangeRemoved(start: Int, size: Int) { unrelated.incrementAndGet() }
+                    override fun onItemRangeMoved(from: Int, to: Int, size: Int) { unrelated.incrementAndGet() }
+                }
+                onMain {
+                    adapter.registerAdapterDataObserver(parentObserver)
+                    catalogAdapter.registerAdapterDataObserver(railObserver)
+                }
+                try {
+                    val snapshot = store.getPlaybackProgress(profileId, title.stableId)
+                        ?: error("playback snapshot missing")
+                    val reference = "orbit-library-artwork:" + "a".repeat(64) + ":" + "b".repeat(64)
+                    assertTrue(store.compareAndSetResumeArtworkRef(profileId, title.stableId,
+                        snapshot.sourceId, snapshot.updatedAt, snapshot.resumeEpisodeId,
+                        snapshot.resumeEpisodeTitle, snapshot.resumeSeason, snapshot.resumeEpisodeNumber,
+                        snapshot.resumeArtworkRef, reference))
+                    await("artwork listener invalidates Continue Watching") { changed.contains(rowIndex) }
+                    instrumentation.waitForIdleSync()
+                    SystemClock.sleep(300)
+                    assertEquals(listOf(rowIndex), changed.toList())
+                    assertEquals(0, structural.get())
+                    assertEquals(0, unrelated.get())
+                    onMain { assertSame(catalogAdapter, rail.adapter) }
+                } finally {
+                    onMain {
+                        adapter.unregisterAdapterDataObserver(parentObserver)
+                        catalogAdapter.unregisterAdapterDataObserver(railObserver)
+                    }
+                }
+            } finally { store.clearContinueWatching(profileId) }
+        }
+    }
+
+    @Test
+    fun metaVerticalBoundaryBenchmark() {
+        assumeTrue(BuildConfig.META_LOOKAHEAD in setOf("predictive", "buffered"))
+        fixtureApi.metaExtraDescriptors = 6
+        fixtureApi.metaVerticalDelayMs = 1800L
+        installMetaCatalogFixture()
+        focusMetaRail(SHELF_TITLE, 1)
+        // Same dwell time and first-shelf boundary for both modes.
+        SystemClock.sleep(2300L)
+        fun hasShelf(): Boolean = onMainValue {
+            val viewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+                ?: return@onMainValue false
+            val rows = readField(viewport.adapter ?: return@onMainValue false, "rows") as? List<*>
+                ?: return@onMainValue false
+            rows.any { it != null && readField(it, "title") == "Buffer shelf 0" }
+        }
+        val start = SystemClock.elapsedRealtime()
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+        if (!hasShelf()) {
+            // Use the original explicit continuation action only if the shelf has not
+            // arrived and no provider request is already in flight.
+            if (BuildConfig.META_LOOKAHEAD != "buffered"
+                    && !fixtureApi.homeRequests.contains("1:Buffer catalog 0")) {
+                onMain {
+                    val viewport = findTagged(shell!!, "route_page_scroll") as RecyclerView
+                    val rows = readField(viewport.adapter!!, "rows") as List<*>
+                    val index = rows.indexOfFirst {
+                        it != null && (readField(it, "key") as? String)?.endsWith(":continuation") == true
+                    }
+                    assertTrue("continuation row exists", index >= 0)
+                    (viewport.layoutManager as LinearLayoutManager).scrollToPositionWithOffset(index, 0)
+                }
+                var button: View? = null
+                await("manual continuation control is available") {
+                    onMainValue {
+                        button = findView(shell!!.window.decorView) {
+                            it is Button && it.text.toString() == "Load more catalogs"
+                        }
+                        button != null || hasShelf()
+                    }
+                }
+                onMain { button?.performClick() }
+            }
+            await("next usable catalog arrives at boundary") { hasShelf() }
+        }
+        Log.i("MetaVerticalBenchmark", "mode=${BuildConfig.META_LOOKAHEAD} boundaryMs=${SystemClock.elapsedRealtime()-start} requests=${fixtureApi.homeRequests.size}")
+        assertTrue(hasShelf())
+    }
+
+    @Test
+    fun metaBufferedVerticalFillsWithoutManualLoadMore() {
+        assumeTrue(BuildConfig.META_LOOKAHEAD == "buffered")
+        fixtureApi.metaExtraDescriptors = 6
+        installMetaCatalogFixture()
+        await("idle fill retrieves an upcoming catalog descriptor") {
+            fixtureApi.homeRequests.any { it == "1:Buffer catalog 0" }
+        }
+        await("the upcoming shelf becomes part of Home") {
+            val viewport = findTagged(shell!!, "route_page_scroll") as? RecyclerView
+                ?: return@await false
+            val rows = readField(viewport.adapter ?: return@await false, "rows") as? List<*>
+                ?: return@await false
+            rows.any { it != null && readField(it, "title") == "Buffer shelf 0" }
+        }
+        SystemClock.sleep(750L)
+        assertTrue("idle fill stops before loading the entire provider",
+            fixtureApi.homeRequests.size < 7)
+        assertEquals("each requested descriptor is unique",
+            fixtureApi.homeRequests.size, fixtureApi.homeRequests.distinct().size)
+    }
+
+    @Test
+    fun metaVerticalDownContinuesWhenSpeculationIsDisabled() {
+        assumeTrue(BuildConfig.META_LOOKAHEAD == "buffered")
+        fixtureApi.metaExtraDescriptors = 2
+        fixtureApi.metaVerticalDelayMs = 1800L
+        val budget = OrbitShellActivity::class.java.getDeclaredField("artworkBudgetPercent")
+            .apply { isAccessible = true }
+        val original = budget.getInt(null)
+        try {
+            onMain { budget.setInt(null, 50) }
+            installMetaCatalogFixture()
+            val rail = focusMetaRail(SHELF_TITLE, 1)
+            SystemClock.sleep(500)
+            assertFalse("no speculative catalog while the budget is restricted",
+                fixtureApi.homeRequests.contains("1:Buffer catalog 0"))
+            val oldFocus = onMainValue { shell!!.currentFocus }
+            repeat(3) { instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN) }
+            await("Down requests the next provider catalog without Select") {
+                fixtureApi.homeRequests.contains("1:Buffer catalog 0")
+            }
+            onMain {
+                assertSame("focus remains on the original card while loading", oldFocus, shell!!.currentFocus)
+            }
+            await("new shelf appended") {
+                onMainValue {
+                    val viewport = findTagged(shell!!, "route_page_scroll") as RecyclerView
+                    val rows = readField(viewport.adapter!!, "rows") as List<*>
+                    rows.any { it != null && readField(it, "title") == "Buffer shelf 0" }
+                }
+            }
+            assertEquals(1, fixtureApi.homeRequests.count { it == "1:Buffer catalog 0" })
+            assertEquals(0, metaFocusedPosition(rail))
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+            await("Down enters the newly appended rail") {
+                onMainValue { findHomeRailAttached(shell!!, "Buffer shelf 0")?.hasFocus() == true }
+            }
+            onMain {
+                assertNull("no manual Load more catalogs action in buffered TV mode",
+                    findView(shell!!.window.decorView) { it is Button && it.text.toString() == "Load more catalogs" })
+            }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+            await("next boundary also loads without Select") {
+                fixtureApi.homeRequests.contains("1:Buffer catalog 1")
+            }
+            await("final catalog appended") {
+                onMainValue {
+                    val viewport = findTagged(shell!!, "route_page_scroll") as RecyclerView
+                    val rows = readField(viewport.adapter!!, "rows") as List<*>
+                    rows.any { it != null && readField(it, "title") == "Buffer shelf 1" }
+                }
+            }
+            assertEquals(1, fixtureApi.homeRequests.count { it == "1:Buffer catalog 1" })
+        } finally {
+            onMain { budget.setInt(null, original) }
+        }
+    }
+
+    @Test
+    fun metaDuplicateOnlyPageWithAdvancingCursorKeepsBrowsing() {
+        assumeTrue(BuildConfig.META_LOOKAHEAD != "baseline")
+        fixtureApi.metaDuplicateSecondPage = true
+        installMetaCatalogFixture()
+        val rail = focusMetaRail(SHELF_TITLE, 1)
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        await("duplicate-only page two advances to page three") {
+            rail.adapter?.itemCount == 2
+        }
+        assertEquals(listOf("1:$MAIN_PAGE_NAME", "2:$MAIN_PAGE_NAME", "3:$MAIN_PAGE_NAME"),
+            fixtureApi.homeRequests.toList())
+        assertEquals(0, metaFocusedPosition(rail))
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        await("new card receives focus") { metaFocusedPosition(rail) == 1 }
+    }
+
     @Test
     fun nonScrollableHomeRailLoadsNextPageOnDpadRightAndKeepsFocus() {
         Log.i("OrbitNonScrollableRail", "stage=start")
@@ -967,6 +1373,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
         }
         awaitHomeRailFocusReady(shell!!, rail, targetCard, targetIndex,
             "the target card is ready for D-pad focus")
+        // Leave touch mode without moving to another rail.
+        instrumentation.setInTouchMode(false)
         onMain {
             assertTrue("the loaded target card receives remote focus; " +
                     homeRailFocusDiagnostics(shell!!, rail, targetCard),
@@ -3671,6 +4079,10 @@ class HomeFeedRouteRetentionInstrumentationTest {
         @Volatile var pauseSecondHomePage = false
         @Volatile var pauseSecondHomePageRetry = false
         @Volatile var pauseSelectedHeroDetails = false
+        @Volatile var metaSecondPageDelayMs = 0L
+        @Volatile var metaDuplicateSecondPage = false
+        @Volatile var metaExtraDescriptors = 0
+        @Volatile var metaVerticalDelayMs = 0L
 
         fun releaseFirstHomePage() {
             firstHomePageReleasedAtMs.compareAndSet(0L, SystemClock.elapsedRealtime())
@@ -3688,10 +4100,18 @@ class HomeFeedRouteRetentionInstrumentationTest {
         override fun getSupportedTypes(): Set<TvType> = setOf(TvType.Movie)
         override fun getHasMainPage(): Boolean = true
         override fun getMainPage(): List<MainPageData> =
-            listOf(MainPageData(MAIN_PAGE_NAME, "home-retention-feed", true))
+            listOf(MainPageData(MAIN_PAGE_NAME, "home-retention-feed", true)) +
+                (0 until metaExtraDescriptors).map { MainPageData("Buffer catalog $it", "buffer-$it", true) }
 
         override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
             homeRequests.add("$page:${request.name}")
+            if (request.name.startsWith("Buffer catalog ")) {
+                if (metaVerticalDelayMs > 0) SystemClock.sleep(metaVerticalDelayMs)
+                val index = request.name.substringAfterLast(" ")
+                val item = MovieSearchResponse("Buffer title $index", "$FIXTURE_TITLE_URL/buffer-$index",
+                    PROVIDER_NAME, TvType.Movie, null, 2026, null, null, emptyMap(), null)
+                return HomePageResponse(listOf(HomePageList("Buffer shelf $index", listOf(item), true)), false)
+            }
             val pageTwoAttempt = if (page == 2) secondHomePageAttempts.incrementAndGet() else 0
             if (page == 1 && pauseFirstHomePage) {
                 check(firstHomePageGate.await(30, TimeUnit.SECONDS)) {
@@ -3711,8 +4131,12 @@ class HomeFeedRouteRetentionInstrumentationTest {
             if (pageTwoAttempt == 1 && failFirstSecondHomePage) {
                 throw IllegalStateException("fixture page-two failure before retry")
             }
-            val shortPageSuffix = if (page == 1) "" else " Page $page"
-            val shortPageUrl = if (page == 1) "$FIXTURE_TITLE_URL/short"
+            if (page == 2 && metaSecondPageDelayMs > 0) {
+                SystemClock.sleep(metaSecondPageDelayMs)
+            }
+            val duplicate = page == 2 && metaDuplicateSecondPage
+            val shortPageSuffix = if (page == 1 || duplicate) "" else " Page $page"
+            val shortPageUrl = if (page == 1 || duplicate) "$FIXTURE_TITLE_URL/short"
                 else "$FIXTURE_TITLE_URL/short-$page"
             val shortItem = MovieSearchResponse(
                 "$TITLE Short$shortPageSuffix", shortPageUrl, PROVIDER_NAME, TvType.Movie,
@@ -3729,7 +4153,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
             }
             val sections = ArrayList<HomePageList>()
             sections.add(HomePageList(SHELF_TITLE, listOf(shortItem), true))
-            sections.add(HomePageList(LONG_SHELF_TITLE, items, true))
+            if (metaExtraDescriptors == 0) sections.add(HomePageList(LONG_SHELF_TITLE, items, true))
             for (index in 0 until additionalHomeShelfCount) {
                 val extra = MovieSearchResponse(
                     "$TITLE Extra $index", "$FIXTURE_TITLE_URL/extra-$index",
@@ -3738,7 +4162,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
                 sections.add(HomePageList("$EXTRA_SHELF_PREFIX $index", listOf(extra), true))
             }
             lastReturnedHomeSectionCount = sections.size
-            return HomePageResponse(sections, page == 1 && firstHomePageHasNext)
+            return HomePageResponse(sections, (page == 1 && firstHomePageHasNext) || duplicate)
         }
 
         override suspend fun load(url: String): LoadResponse? {

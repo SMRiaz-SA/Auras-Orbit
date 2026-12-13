@@ -100,6 +100,10 @@ public final class StremioMediaProvider implements MediaProvider {
     }
 
     @Override public HomePage loadHomePage(HomeRequest request) throws IOException {
+        return loadHomePage(request, null);
+    }
+
+    public HomePage loadHomePage(HomeRequest request, String metaProfileId) throws IOException {
         if (request == null) throw new IllegalArgumentException("A Home request is required.");
         if (!descriptor.homeFeed) return new HomePage(Collections.emptyList(), "");
         long skip = resolveHomeSkip(request);
@@ -135,7 +139,7 @@ public final class StremioMediaProvider implements MediaProvider {
                 if (!budget.tryStartCall()) break;
                 attempted.add(failedIndex);
                 try {
-                    sections.add(loadHomeSection(eligibleCatalogs.get(failedIndex), skip));
+                    sections.add(loadHomeSection(eligibleCatalogs.get(failedIndex), skip, metaProfileId));
                 } catch (IOException error) {
                     stillFailed.add(failedIndex);
                 }
@@ -149,7 +153,7 @@ public final class StremioMediaProvider implements MediaProvider {
                 if (!budget.tryStartCall()) break;
                 boolean failed = false;
                 try {
-                    sections.add(loadHomeSection(catalog, skip));
+                    sections.add(loadHomeSection(catalog, skip, metaProfileId));
                 } catch (IOException error) {
                     if (request.isSectionRequest()) throw error;
                     failed = true;
@@ -180,11 +184,13 @@ public final class StremioMediaProvider implements MediaProvider {
                 hasMoreProviderSections, retryAvailable);
     }
 
-    private HomeSection loadHomeSection(StremioModels.CatalogDefinition catalog, long skip)
-            throws IOException {
+    private HomeSection loadHomeSection(StremioModels.CatalogDefinition catalog, long skip,
+                                        String metaProfileId) throws IOException {
         Map<String, String> args = catalogArguments(catalog, null, skip, false);
         if (args == null) throw new IOException("The Stremio catalog is not available for Home.");
-        StremioModels.CatalogResponse response = service.getHomeCatalog(addon, manifest, catalog, args);
+        StremioModels.CatalogResponse response = metaProfileId == null
+                ? service.getHomeCatalog(addon, manifest, catalog, args)
+                : service.getScopedHomeCatalog(metaProfileId, addon, manifest, catalog, args);
         List<MediaItem> items = mapPreviews(response.metas, MAX_ITEMS_PER_SECTION);
         MediaKind kind = mediaKind(catalog.type);
         String title = safeDisplay(catalog.name, fallbackTypeTitle(kind), 160);

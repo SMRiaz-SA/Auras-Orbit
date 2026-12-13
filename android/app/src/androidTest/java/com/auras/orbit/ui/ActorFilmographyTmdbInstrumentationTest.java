@@ -59,7 +59,7 @@ public final class ActorFilmographyTmdbInstrumentationTest {
         instrumentation = InstrumentationRegistry.getInstrumentation();
         target = instrumentation.getTargetContext();
         assertEquals("actor metadata UI tests must use the isolated queueRender application",
-                "com.auras.orbit.queuerender", target.getPackageName());
+                "com.auras.orbit.meta", target.getPackageName());
         OrbitApplication application = (OrbitApplication) target.getApplicationContext();
         if (application.getLocalProfileStore().getActiveProfile() == null) {
             com.auras.orbit.profile.LocalProfileStore.Profile fixture =

@@ -60,7 +60,7 @@
         android:appCategory="video"
         android:banner="@drawable/orbit_tv_banner"
         android:icon="@mipmap/ic_launcher"
-        android:label="Auras Orbit"
+        android:label="Meta (Experimental)"
         android:usesCleartextTraffic="true"
         android:supportsRtl="true"
         android:theme="@style/OrbitTheme"

@@ -28,7 +28,7 @@ public final class OrbitPosterArtworkActivityOwnershipInstrumentationTest {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         Context target = instrumentation.getTargetContext();
         assertEquals("the ownership probe must use the isolated QueueRender app",
-                "com.auras.orbit.queuerender", target.getPackageName());
+                "com.auras.orbit.meta", target.getPackageName());
 
         OrbitShellActivity firstActivity = launch(instrumentation, target);
         AtomicReference<OrbitShellActivity> firstOwner = new AtomicReference<>();

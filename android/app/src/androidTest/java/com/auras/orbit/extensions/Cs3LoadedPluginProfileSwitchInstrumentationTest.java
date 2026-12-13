@@ -100,7 +100,7 @@ public final class Cs3LoadedPluginProfileSwitchInstrumentationTest {
     public void prepareIsolatedFixture() throws Exception {
         target = InstrumentationRegistry.getInstrumentation().getTargetContext();
         assertEquals("the profile-switch fixture runs only in the isolated queueRender package",
-                "com.auras.orbit.queuerender", target.getPackageName());
+                "com.auras.orbit.meta", target.getPackageName());
         assertFalse("the ordinary fixture build keeps its canary gate closed", BuildConfig.CS3_CANARY_BUILD);
 
         application = (OrbitApplication) target.getApplicationContext();
@@ -125,11 +125,9 @@ public final class Cs3LoadedPluginProfileSwitchInstrumentationTest {
         assertTrue("the fixture must start without another outstanding host transaction",
                 hostServices.getOutstandingPluginIds().isEmpty());
 
-        oldProfile = findBaselineProfile();
-        if (oldProfile == null) {
-            oldProfile = profileStore.createProfile("Temporary profile-switch fixture");
-            assertNotNull("the fixture must create a disposable baseline profile", oldProfile);
-        }
+        // This test must never inherit a live provider from the preceding test.
+        oldProfile = profileStore.createProfile("Temporary profile-switch fixture");
+        assertNotNull("the fixture must create a disposable baseline profile", oldProfile);
         profileStore.selectProfile(oldProfile.id);
         reconcileAndAwait(oldProfile.id);
         assertEquals("the baseline profile is live before staging the fake provider",

@@ -13,6 +13,8 @@ public final class HomeRequest {
     /** Provider-level continuation token; separate from each section's item cursor. */
     public final String providerCursor;
     public final List<MediaKind> mediaKinds;
+    public final boolean allowSessionHomeCache;
+    public final boolean speculative;
 
     public HomeRequest(int page, String cursor, List<MediaKind> mediaKinds) {
         this(page, cursor, "", "", mediaKinds);
@@ -24,6 +26,18 @@ public final class HomeRequest {
 
     private HomeRequest(int page, String cursor, String sectionId, String providerCursor,
                         List<MediaKind> mediaKinds) {
+        this(page, cursor, sectionId, providerCursor, mediaKinds, false);
+    }
+
+    private HomeRequest(int page, String cursor, String sectionId, String providerCursor,
+                        List<MediaKind> mediaKinds, boolean allowSessionHomeCache) {
+        this(page, cursor, sectionId, providerCursor, mediaKinds, allowSessionHomeCache, false);
+    }
+
+    private HomeRequest(int page, String cursor, String sectionId, String providerCursor,
+                        List<MediaKind> mediaKinds, boolean allowSessionHomeCache, boolean speculative) {
+        this.speculative = speculative;
+        this.allowSessionHomeCache = allowSessionHomeCache;
         if (page < 1) throw new IllegalArgumentException("page must be at least 1");
         this.page = page;
         this.cursor = cursor == null ? "" : cursor;
@@ -47,6 +61,16 @@ public final class HomeRequest {
             throw new IllegalArgumentException("providerCursor is required for a continuation request");
         }
         return new HomeRequest(1, "", "", providerCursor, mediaKinds);
+    }
+
+    /** Initial unfiltered Home for a newly created activity, not an explicit refresh. */
+    public static HomeRequest forSessionHome() {
+        return new HomeRequest(1, "", "", "", Collections.emptyList(), true);
+    }
+
+    public HomeRequest asSpeculative(boolean value) {
+        return new HomeRequest(page, cursor, sectionId, providerCursor, mediaKinds,
+                allowSessionHomeCache, value);
     }
 
     public boolean isSectionRequest() { return !sectionId.isEmpty(); }

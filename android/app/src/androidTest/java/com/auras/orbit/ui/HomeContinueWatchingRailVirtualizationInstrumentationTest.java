@@ -50,7 +50,7 @@ public final class HomeContinueWatchingRailVirtualizationInstrumentationTest {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         Context target = instrumentation.getTargetContext();
         assertEquals("the test must use the isolated QueueRender app",
-                "com.auras.orbit.queuerender", target.getPackageName());
+                "com.auras.orbit.meta", target.getPackageName());
         OrbitShellActivity activity = (OrbitShellActivity) instrumentation.startActivitySync(
                 new Intent(target, OrbitShellActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         assertNotNull("OrbitShellActivity must launch", activity);
@@ -308,7 +308,7 @@ public final class HomeContinueWatchingRailVirtualizationInstrumentationTest {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         Context target = instrumentation.getTargetContext();
         assertEquals("the test must use the isolated QueueRender app",
-                "com.auras.orbit.queuerender", target.getPackageName());
+                "com.auras.orbit.meta", target.getPackageName());
         OrbitShellActivity activity = (OrbitShellActivity) instrumentation.startActivitySync(
                 new Intent(target, OrbitShellActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         assertNotNull("OrbitShellActivity must launch", activity);

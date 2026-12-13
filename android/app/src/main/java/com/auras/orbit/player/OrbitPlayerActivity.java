@@ -1888,11 +1888,11 @@ public final class OrbitPlayerActivity extends Activity {
         if (backChevron != null) {
             backChevron = backChevron.mutate();
             backChevron.setTint(Color.WHITE);
-            ImageView backGlyph = playerNavigationGlyph(backChevron, dp(20), dp(20));
+            ImageView backGlyph = playerNavigationGlyph(backChevron, dp(PlayerNavigationStyle.ICON_DP), dp(PlayerNavigationStyle.ICON_DP));
             backButton.addView(backGlyph);
         }
-        LinearLayout.LayoutParams backParams = new LinearLayout.LayoutParams(dp(56), dp(56));
-        backParams.leftMargin = dp(5);
+        LinearLayout.LayoutParams backParams = PlayerNavigationStyle.layout(this, television, 5, 0);
+        if (television) navActions.setMinimumHeight(dp(56));
         navActions.addView(backButton, backParams);
         if (television) {
             FrameLayout televisionReplayButton = playerNavigationButton(
@@ -1903,22 +1903,18 @@ public final class OrbitPlayerActivity extends Activity {
                 televisionReplayIcon = televisionReplayIcon.mutate();
                 televisionReplayIcon.setTint(Color.WHITE);
                 televisionReplayButton.addView(playerNavigationGlyph(
-                        televisionReplayIcon, dp(20), dp(20)));
+                        televisionReplayIcon, dp(PlayerNavigationStyle.ICON_DP), dp(PlayerNavigationStyle.ICON_DP)));
             }
             restartButton = televisionReplayButton;
-            LinearLayout.LayoutParams replayParams = new LinearLayout.LayoutParams(dp(32), dp(32));
-            replayParams.leftMargin = dp(2);
-            replayParams.rightMargin = dp(8);
+            LinearLayout.LayoutParams replayParams = PlayerNavigationStyle.layout(this, true, 6, 8);
+
             navActions.addView(televisionReplayButton, replayParams);
 
             nextEpisodeButton = createNextEpisodeNavigationButton();
-            LinearLayout.LayoutParams nextParams = new LinearLayout.LayoutParams(dp(32), dp(32));
-            nextParams.rightMargin = dp(10);
+            LinearLayout.LayoutParams nextParams = PlayerNavigationStyle.layout(this, true, 0, 10);
             navActions.addView(nextEpisodeButton, nextParams);
             episodeCatalogueButton = createEpisodeCatalogueNavigationButton();
-            LinearLayout.LayoutParams catalogueParams =
-                    new LinearLayout.LayoutParams(dp(32), dp(32));
-            catalogueParams.rightMargin = dp(7);
+            LinearLayout.LayoutParams catalogueParams = PlayerNavigationStyle.layout(this, true, 0, 7);
             navActions.addView(episodeCatalogueButton, catalogueParams);
             updateEpisodeCatalogueButton();
         } else {
@@ -1928,16 +1924,13 @@ public final class OrbitPlayerActivity extends Activity {
             if (replayIcon != null) {
                 replayIcon = replayIcon.mutate();
                 replayIcon.setTint(Color.WHITE);
-                replayButton.addView(playerNavigationGlyph(replayIcon, dp(20), dp(20)));
+                replayButton.addView(playerNavigationGlyph(replayIcon, dp(PlayerNavigationStyle.ICON_DP), dp(PlayerNavigationStyle.ICON_DP)));
             }
-            LinearLayout.LayoutParams replayParams = new LinearLayout.LayoutParams(dp(30), dp(30));
-            replayParams.leftMargin = -dp(8);
-            replayParams.rightMargin = dp(10);
+            LinearLayout.LayoutParams replayParams = PlayerNavigationStyle.layout(this, false, 0, 4);
             navActions.addView(replayButton, replayParams);
 
             nextEpisodeButton = createNextEpisodeNavigationButton();
-            LinearLayout.LayoutParams nextParams = new LinearLayout.LayoutParams(dp(48), dp(48));
-            nextParams.rightMargin = dp(10);
+            LinearLayout.LayoutParams nextParams = PlayerNavigationStyle.layout(this, false, 0, 4);
             navActions.addView(nextEpisodeButton, nextParams);
         }
         updateNextEpisodeButton();
@@ -5314,13 +5307,7 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private FrameLayout playerNavigationButton(String description, View.OnClickListener action) {
-        FrameLayout control = new FrameLayout(this);
-        control.setContentDescription(description);
-        stylePlayerNavigationFocus(control);
-        control.setClickable(true);
-        control.setFocusable(true);
-        control.setOnClickListener(action);
-        return control;
+        return PlayerNavigationStyle.create(this, television, description, action);
     }
 
     private FrameLayout createNextEpisodeNavigationButton() {
@@ -5331,7 +5318,7 @@ public final class OrbitPlayerActivity extends Activity {
         if (icon != null) {
             icon = icon.mutate();
             icon.setTint(Color.WHITE);
-            button.addView(playerNavigationGlyph(icon, dp(20), dp(20)));
+            button.addView(playerNavigationGlyph(icon, dp(PlayerNavigationStyle.ICON_DP), dp(PlayerNavigationStyle.ICON_DP)));
         }
         return button;
     }
@@ -5344,7 +5331,7 @@ public final class OrbitPlayerActivity extends Activity {
         if (icon != null) {
             icon = icon.mutate();
             icon.setTint(Color.WHITE);
-            button.addView(playerNavigationGlyph(icon, dp(19), dp(19)));
+            button.addView(playerNavigationGlyph(icon, dp(PlayerNavigationStyle.ICON_DP), dp(PlayerNavigationStyle.ICON_DP)));
         }
         return button;
     }
@@ -5358,19 +5345,7 @@ public final class OrbitPlayerActivity extends Activity {
         episodeCatalogueButton.setFocusable(available);
     }
 
-    private void stylePlayerNavigationFocus(FrameLayout control) {
-        if (!television) {
-            control.setBackground(playerIconRipple());
-            return;
-        }
-        control.setBackground(oval(Color.TRANSPARENT));
-        control.setForeground(playerIconRipple());
-        control.setOnFocusChangeListener((view, focused) -> {
-            view.setBackground(oval(focused ? 0xFF343B40 : Color.TRANSPARENT));
-            view.setScaleX(focused ? 1.13f : 1f);
-            view.setScaleY(focused ? 1.13f : 1f);
-        });
-    }
+
 
     private void openEpisodeDrawer() {
         if (!television || request == null || request.episodeCatalogue.isEmpty()

@@ -207,6 +207,17 @@ public final class OrbitShellActivityBackNavigationInstrumentationTest {
     }
 
     @Test public void systemBackClosesSeededHomeQuickSearchAndReturnsTvFocus() {
+        OrbitApplication app = (OrbitApplication) target.getApplicationContext();
+        String profileId = app.getLocalProfileStore().getActiveProfileId();
+        java.util.List<String> available = new java.util.ArrayList<>();
+        for (com.auras.orbit.providers.MediaProvider p : app.getMediaProvidersForProfile(profileId)) {
+            available.add(p.descriptor().id);
+        }
+        java.util.List<String> original = app.getProviderSelectionStore()
+                .getSelectedProviderIds(profileId, available);
+        app.getProviderSelectionStore().setSelectedProviderIds(profileId,
+                java.util.Collections.emptyList(), available);
+        try {
         setBooleanField("homeSearchOpen", true);
         invokeRender();
 
@@ -225,6 +236,9 @@ public final class OrbitShellActivityBackNavigationInstrumentationTest {
         assertNull("the quick-search empty-state message must be removed",
                 findText(emptyState));
         assertTvFocusReturnsTo("home_header_search");
+        } finally {
+            app.getProviderSelectionStore().setSelectedProviderIds(profileId, original, available);
+        }
     }
 
     @Test public void systemBackClosesSettingsDetailAndReturnsTvFocus() {
@@ -451,7 +465,7 @@ public final class OrbitShellActivityBackNavigationInstrumentationTest {
 
     private void prepareDisposableQueueRenderProfile() {
         assertEquals("back-navigation coverage must target the disposable QueueRender package",
-                "com.auras.orbit.queuerender", target.getPackageName());
+                "com.auras.orbit.meta", target.getPackageName());
         assertFalse("the CS3 canary gate must remain disabled", BuildConfig.CS3_CANARY_BUILD);
         assertTrue("the QueueRender target must expose its OrbitApplication instance",
                 target.getApplicationContext() instanceof OrbitApplication);

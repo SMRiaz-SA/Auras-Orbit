@@ -204,7 +204,7 @@ class Cs3ProviderFlowInstrumentationTest {
     fun prepareIsolatedOrbitAndCaptureState() {
         target = instrumentation.targetContext
         assertEquals("provider flow must run in the isolated queueRender application",
-            "com.auras.orbit.queuerender", target.packageName)
+            "com.auras.orbit.meta", target.packageName)
         assertFalse("provider fixture must not enable the CS3 canary", BuildConfig.CS3_CANARY_BUILD)
         application = target.applicationContext as OrbitApplication
         registerPlaybackLifecycleCallback()
@@ -719,22 +719,57 @@ class Cs3ProviderFlowInstrumentationTest {
                 await("TV initial catalog or continuation row appears for $providerId") {
                     tvHomeRows(activity).any { it.key == key || it.title == shelfTitle }
                 }
-                if (tvHomeRows(activity).none { it.title == shelfTitle }) {
-                    scrollTvHomeToRow(activity, key)
-                    val tag = "home_provider_continuation_$providerId"
-                    await("TV continuation is visible and focusable for $providerId") {
-                        onMain {
-                            val control = findTagged(activity, tag)
-                            control != null && control.isShown && control.isFocusable && control.isEnabled
-                        }
-                    }
+                // Buffered Home may replace the continuation row while the fixture
+                // is scrolling to it. Observe the actual shelf or activate the
+                // still-present control in one main-thread transaction.
+                val tag = "home_provider_continuation_$providerId"
+                var activated = false
+                await("TV continuation loads or remains remotely actionable for $providerId",
+                    failureDetails = {
+                        homeFeedFailureSummary(activity, profileId, selectedProviderIds, provider,
+                            secondaryProvider)
+                    }) {
                     onMain {
-                        assertTrue("remote can focus the catalog continuation",
-                            findTagged(activity, tag)!!.requestFocus())
-                    }
-                    instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
-                    await("remote activation loads the next catalog $shelfTitle") {
-                        tvHomeRows(activity).any { it.title == shelfTitle }
+                        val adapter = readField(activity, "homeFeedRowsAdapter")
+                        val rows = adapter?.let { readField(it, "rows") as? List<*> }.orEmpty()
+                        if (rows.any { it != null && readField(it, "title") == shelfTitle }) {
+                            true
+                        } else if (activated) {
+                            false
+                        } else {
+                            val control = findTagged(activity, tag)
+                            if (control != null && control.isShown && control.isFocusable && control.isEnabled) {
+                                assertTrue("remote can focus the catalog continuation", control.requestFocus())
+                                activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER))
+                                activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER))
+                                activated = true
+                            } else {
+                                val index = rows.indexOfFirst { it != null && readField(it, "key") == key }
+                                val viewport = readField(activity, "homeFeedRowsViewport") as? RecyclerView
+                                if (index >= 0 && BuildConfig.META_LOOKAHEAD == "buffered") {
+                                    val previous = viewport?.findViewHolderForAdapterPosition(index - 1)?.itemView
+                                    val rail = previous?.let { findView(it) { v ->
+                                        v is RecyclerView && (v.layoutManager as? LinearLayoutManager)
+                                            ?.orientation == RecyclerView.HORIZONTAL
+                                    } } as? RecyclerView
+                                    val card = rail?.let { findView(it) { v ->
+                                        v !== rail && v.isShown && v.isFocusable && v.isClickable
+                                    } }
+                                    if (card != null && card.requestFocus()) {
+                                        activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN))
+                                        activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_DOWN))
+                                        activated = true
+                                    } else if (index > 0) {
+                                        (viewport?.layoutManager as? LinearLayoutManager)
+                                            ?.scrollToPositionWithOffset(index - 1, 0)
+                                    }
+                                } else if (index >= 0) {
+                                    (viewport?.layoutManager as? LinearLayoutManager)
+                                        ?.scrollToPositionWithOffset(index, 0)
+                                }
+                            }
+                            false
+                        }
                     }
                 }
             }

@@ -75,12 +75,16 @@ public final class OrbitApplication extends Application {
 
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+                && level != android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+                && providerOperationCoordinator != null) providerOperationCoordinator.clearMetaHomeSessionCache();
         java.util.function.IntConsumer trimmer = tvArtworkTrimmer;
         if (trimmer != null) trimmer.accept(getTvPerformancePolicy().trimPercent(level));
     }
 
     @Override public void onLowMemory() {
         super.onLowMemory();
+        if (providerOperationCoordinator != null) providerOperationCoordinator.clearMetaHomeSessionCache();
         java.util.function.IntConsumer trimmer = tvArtworkTrimmer;
         if (trimmer != null) trimmer.accept(25);
     }
@@ -216,7 +220,9 @@ public final class OrbitApplication extends Application {
                         reconcilePluginsForProfile(profileId);
                     }
                 }));
-            providerOperationCoordinator = new ProviderOperationCoordinator(getTvPerformancePolicy().providerWorkers);
+            providerOperationCoordinator = new ProviderOperationCoordinator(getTvPerformancePolicy().providerWorkers,
+                    getTvPerformancePolicy().isTelevision() && !BuildConfig.META_LOOKAHEAD.equals("baseline"),
+                    getTvPerformancePolicy().isTelevision() && (BuildConfig.META_LOOKAHEAD.equals("predictive") || BuildConfig.META_LOOKAHEAD.equals("buffered")));
             cs3ProviderRegistry = new Cs3ProviderRegistry(hostServices, cloudStreamExtensionManager,
                 providerSelectionStore, providerOperationCoordinator, cs3PluginRuntime);
             cs3PluginRuntime.setPluginCleanupBarrier(new CS3PluginRuntime.PluginCleanupBarrier() {

@@ -13,15 +13,25 @@ import java.util.Map;
 public final class StremioAddonService {
     private final StremioAddonClient client;
     private final StremioAddonRegistry registry;
+    private final MetaCatalogSnapshots metaSnapshots;
 
     public StremioAddonService(Context context) {
-        this(new StremioAddonClient(), new StremioAddonRegistry(context));
+        this(new StremioAddonClient(), new StremioAddonRegistry(context),
+                !com.auras.orbit.BuildConfig.META_LOOKAHEAD.equals("baseline")
+                        && com.auras.orbit.performance.TvPerformancePolicy.detect(context).isTelevision()
+                        ? MetaCatalogSnapshots.shared(context) : null);
     }
 
     public StremioAddonService(StremioAddonClient client, StremioAddonRegistry registry) {
+        this(client, registry, null);
+    }
+
+    StremioAddonService(StremioAddonClient client, StremioAddonRegistry registry,
+                        MetaCatalogSnapshots snapshots) {
         if (client == null || registry == null) throw new IllegalArgumentException("Stremio services are required.");
         this.client = client;
         this.registry = registry;
+        this.metaSnapshots = snapshots;
     }
 
     /** Fetch a manifest for review without persisting or enabling it. */
@@ -40,7 +50,9 @@ public final class StremioAddonService {
     /** Installs a previously reviewed preview. Calling this method is the explicit install action. */
     public StremioAddonRegistry.InstalledAddon install(Preview preview) throws IOException {
         if (preview == null) throw new IOException("Preview a Stremio manifest before installing it.");
-        return registry.install(preview.manifestUrl, preview.manifest);
+        StremioAddonRegistry.InstalledAddon installed = registry.install(preview.manifestUrl, preview.manifest);
+        invalidateMetaCatalogSnapshots();
+        return installed;
     }
 
     public List<StremioAddonRegistry.InstalledAddon> getInstalledAddons() throws IOException {
@@ -49,6 +61,12 @@ public final class StremioAddonService {
 
     public void uninstall(String installationId) throws IOException {
         registry.remove(installationId);
+        invalidateMetaCatalogSnapshots();
+    }
+
+    /** Worker-thread only. Does not touch library, profile or provider credentials. */
+    public void invalidateMetaCatalogSnapshots() {
+        if (metaSnapshots != null) { try { metaSnapshots.clear(); } catch (RuntimeException ignored) { /* Cache must not block provider operations. */ } }
     }
 
     public StremioModels.Manifest refresh(StremioAddonRegistry.InstalledAddon addon) throws IOException {
@@ -65,6 +83,29 @@ public final class StremioAddonService {
             StremioAddonRegistry.InstalledAddon addon, StremioModels.Manifest manifest,
             StremioModels.CatalogDefinition catalog, Map<String, String> extraArgs) throws IOException {
         return client.getHomeCatalog(addon, manifest, catalog, extraArgs);
+    }
+
+    StremioModels.CatalogResponse getScopedHomeCatalog(
+            String profileId, StremioAddonRegistry.InstalledAddon addon,
+            StremioModels.Manifest manifest, StremioModels.CatalogDefinition catalog,
+            Map<String, String> extraArgs) throws IOException {
+        if (metaSnapshots == null || profileId == null || profileId.isEmpty()
+                || addon == null || !MetaCatalogCachePolicy.publicManifest(addon.manifestUrlInternal())
+                || manifest == null || catalog == null || !manifest.catalogs.contains(catalog)
+                || !addon.manifestId.equals(manifest.id)
+                || !manifest.supports("catalog", catalog.type, catalog.id)) {
+            return getHomeCatalog(addon, manifest, catalog, extraArgs);
+        }
+        String fingerprint = StremioProviderConfigurationFingerprint.create(
+                java.util.Collections.emptyList(), java.util.Collections.singletonMap(addon.installationId, manifest));
+        String key = MetaCatalogSnapshots.key(profileId, addon.installationId, fingerprint,
+                manifest.version, catalog.type, catalog.id, extraArgs);
+        long generation = metaSnapshots.generation();
+        StremioModels.CatalogResponse cached = metaSnapshots.read(key, System.currentTimeMillis());
+        if (cached != null) return cached;
+        StremioModels.CatalogResponse fetched = getHomeCatalog(addon, manifest, catalog, extraArgs);
+        try { metaSnapshots.write(key, fetched, System.currentTimeMillis(), generation); } catch (RuntimeException ignored) { /* Return live results even if persistence fails. */ }
+        return fetched;
     }
 
     public StremioModels.MetaResponse getMetadata(
