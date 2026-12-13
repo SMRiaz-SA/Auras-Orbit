@@ -4,9 +4,9 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
-- Android TV shows a cinematic Finding links screen with title artwork, live playable-link counts, discovered quality and track information, and equal-sized remote-friendly Skip Loading and Back controls. Link discovery and phone layout are unchanged.
-
 ## [1.0.0.20] - 2026-12-13
+
+- Android TV Finding links uses cinematic title artwork, live playable-link counts, quality and track information, and matching Skip Loading and Back controls. Discovery, Retry and cancellation retain stable remote focus; playback Back/Replay navigation remains consistent. Artwork fallback does not forward credentials. Phone layout is unchanged.
 
 - Android TV predictive catalog lookahead and continuous, bounded vertical shelf, horizontal rail and expanded-grid buffering prioritize foreground actions, deduplicate continuation cursors and preserve explicit browsing.
 - Android TV loads additional plugin catalog rows when pressing Down; no Load more catalogs selection is required. Focus is retained while loading, and Retry remains available on errors.
