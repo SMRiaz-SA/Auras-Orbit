@@ -282,6 +282,8 @@ public final class OrbitPlayerActivity extends Activity {
     private ProviderOperationCoordinator providerOperationCoordinator;
     private ProviderBatch<ProviderLinkResult> providerLinksBatch;
     private Button skipLinkLoadingButton;
+    private TvLinkDiscoveryView tvLinkDiscoveryView;
+    private EpisodeArtworkLoad tvLinkArtworkLoad;
     private Button queuedSkipLinkLoadingButton;
     private boolean initialLinkHandoffStarted;
     private String activeLinkPayload;
@@ -1135,6 +1137,11 @@ public final class OrbitPlayerActivity extends Activity {
     private void showProviderResolutionState(String status, boolean loading) {
         DeferredProviderPlayback pending = deferredProviderPlayback;
         DeferredTrailerPlayback trailer = deferredTrailerPlayback;
+        clearTvLinkDiscovery();
+        if (television && pending != null) {
+            showTvLinkDiscovery(pending, status, loading);
+            return;
+        }
         root = new FrameLayout(this);
         root.setBackgroundColor(SCREEN);
         LinearLayout message = new LinearLayout(this);
@@ -1177,6 +1184,118 @@ public final class OrbitPlayerActivity extends Activity {
         root.addView(message, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
         back.requestFocus();
+    }
+
+    private void showTvLinkDiscovery(DeferredProviderPlayback pending, String status, boolean loading) {
+        TvLinkDiscoveryView screen = new TvLinkDiscoveryView(this, pending.media, pending.episode,
+                pending.provider.descriptor().name, status, loading, () -> {
+                    if (loading) skipInitialLinkDiscovery();
+                    else if (isDeferredProviderContextCurrent()) {
+                        showProviderResolutionState("Finding links…", true);
+                        startDeferredProviderResolution();
+                    }
+                }, () -> finishPlayback(StopReason.USER_EXIT));
+        tvLinkDiscoveryView = screen;
+        skipLinkLoadingButton = loading ? screen.primary : null;
+        root = screen;
+        setContentView(root);
+        (loading ? screen.back : screen.primary).requestFocus();
+        if (isDeferredProviderContextCurrent()) loadTvLinkDiscoveryArtwork(pending, screen);
+    }
+
+    private void clearTvLinkDiscovery() {
+        if (tvLinkArtworkLoad != null) tvLinkArtworkLoad.cancel();
+        tvLinkArtworkLoad = null;
+        tvLinkDiscoveryView = null;
+    }
+
+    /** Artwork is optional; it never delays, restarts or participates in link discovery. */
+    private void loadTvLinkDiscoveryArtwork(DeferredProviderPlayback pending, TvLinkDiscoveryView screen) {
+        final EpisodeArtworkLoad load = new EpisodeArtworkLoad();
+        tvLinkArtworkLoad = load;
+        try {
+            load.setFuture(LOGO_EXECUTOR.submit(() -> {
+                Bitmap poster = tvDiscoveryArtwork(pending, pending.media.posterUri,
+                        "", ArtworkRepository.Role.POSTER, load);
+                Bitmap backdrop = tvDiscoveryArtwork(pending, pending.media.resumeArtworkRef,
+                        pending.media.providerFallbackArtworkUrl, ArtworkRepository.Role.BACKDROP, load);
+                if (load.isCancelled()) return;
+                final Bitmap posterResult = poster != null ? poster : backdrop;
+                final Bitmap backdropResult = backdrop != null ? backdrop : poster;
+                main.post(() -> {
+                    if (load.isCancelled() || tvLinkDiscoveryView != screen
+                            || deferredProviderPlayback != pending || isFinishing() || isDestroyed()
+                            || !isDeferredProviderContextCurrent()) return;
+                    if (posterResult != null) screen.poster.setImageBitmap(posterResult);
+                    if (backdropResult != null) screen.backdrop.setImageBitmap(backdropResult);
+                });
+            }));
+        } catch (RuntimeException busy) {
+            load.cancel();
+        }
+    }
+
+    private Bitmap tvDiscoveryArtwork(DeferredProviderPlayback pending, String reference,
+            String fallback, ArtworkRepository.Role role, EpisodeArtworkLoad load) {
+        if (load.isCancelled()) return null;
+        if (ArtworkRepository.isLibraryReferenceForProfile(pending.profileId, reference)) {
+            Bitmap cached = decodeTvDiscoveryFile(
+                    ArtworkRepository.retainedFile(getApplicationContext(), reference));
+            if (cached != null) return cached;
+        }
+        String url = PlaybackRequest.isSafeProviderArtworkFallbackUrl(reference)
+                ? reference : fallback;
+        if (!PlaybackRequest.isSafeProviderArtworkFallbackUrl(url) || load.isCancelled()) return null;
+        try {
+            // Retained and source-cache artwork already uses the shell's authenticated
+            // pipeline. A fallback URL alone does not establish a credential origin.
+            ArtworkRepository.Candidate candidate = ArtworkRepository.Candidate.provider(role,
+                    pending.media.providerId, url, "", Collections.emptyMap());
+            Bitmap cached = decodeTvDiscoveryFile(ArtworkRepository.sourceCacheFile(
+                    getApplicationContext(), ArtworkRepository.sourceReference(pending.profileId, candidate)));
+            if (cached != null || load.isCancelled()) return cached;
+            byte[] bytes = ArtworkRepository.fetch(candidate, MAX_EPISODE_STILL_LOAD_MS,
+                    new ArtworkRepository.FetchObserver() {
+                        @Override public boolean isCancelled() { return load.isCancelled(); }
+                        @Override public void onConnectionOpened(HttpURLConnection connection) {
+                            load.attachConnection(connection);
+                        }
+                        @Override public void onConnectionClosed(HttpURLConnection connection) {
+                            load.clearConnection(connection);
+                        }
+                    });
+            if (bytes == null || bytes.length > MAX_EPISODE_STILL_BYTES || load.isCancelled()) return null;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+            BitmapFactory.Options options = tvDiscoveryDecodeOptions(bounds);
+            return options == null ? null : BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+        } catch (RuntimeException invalidArtwork) {
+            return null;
+        }
+    }
+
+    private static Bitmap decodeTvDiscoveryFile(File file) {
+        if (file == null || !file.isFile() || file.length() <= 0L
+                || file.length() > MAX_EPISODE_STILL_BYTES) return null;
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+            BitmapFactory.Options options = tvDiscoveryDecodeOptions(bounds);
+            return options == null ? null : BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+        } catch (RuntimeException invalidArtwork) {
+            return null;
+        }
+    }
+
+    private static BitmapFactory.Options tvDiscoveryDecodeOptions(BitmapFactory.Options bounds) {
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = 1;
+        while (bounds.outWidth / options.inSampleSize > 1280
+                || bounds.outHeight / options.inSampleSize > 720) options.inSampleSize *= 2;
+        return options;
     }
 
     private void startDeferredTrailerResolution() {
@@ -1537,7 +1656,9 @@ public final class OrbitPlayerActivity extends Activity {
         }
         if (initialLinkHandoffStarted) return;
         if (outcome != null && outcome.status == ProviderOutcome.Status.LOADING) {
-            int count = initialPlayableSourceCount(outcome.value);
+            List<PlaybackRequest.Source> sources = initialPlayableSources(outcome.value);
+            int count = sources.size();
+            if (tvLinkDiscoveryView != null) tvLinkDiscoveryView.updateSources(sources);
             updateSkipLinkButton(skipLinkLoadingButton, count);
             if (count > 0 && !firstDeferredProviderLinkMarked) {
                 firstDeferredProviderLinkMarked = true;
@@ -1564,13 +1685,17 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private int initialPlayableSourceCount(ProviderLinkResult result) {
+        return initialPlayableSources(result).size();
+    }
+
+    private List<PlaybackRequest.Source> initialPlayableSources(ProviderLinkResult result) {
         DeferredProviderPlayback pending = deferredProviderPlayback;
-        if (pending == null || result == null) return 0;
+        if (pending == null || result == null) return Collections.emptyList();
         try {
             return PlaybackRequest.fromProviderLinkResult(pending.profileId, "", pending.media,
                     pending.episode, result, pending.provider.descriptor().name,
-                    pending.initialPositionMs, pending.queue).sources.size();
-        } catch (RuntimeException invalid) { return 0; }
+                    pending.initialPositionMs, pending.queue).sources;
+        } catch (RuntimeException invalid) { return Collections.emptyList(); }
     }
 
     private void updateSkipLinkButton(Button button, int count) {
@@ -1839,6 +1964,7 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private void buildPlayerSurface() {
+        clearTvLinkDiscovery();
         root = new FrameLayout(this);
         root.setClipChildren(false);
         root.setClipToPadding(false);
@@ -1906,6 +2032,10 @@ public final class OrbitPlayerActivity extends Activity {
                         televisionReplayIcon, dp(PlayerNavigationStyle.ICON_DP), dp(PlayerNavigationStyle.ICON_DP)));
             }
             restartButton = televisionReplayButton;
+            backButton.setId(View.generateViewId());
+            televisionReplayButton.setId(View.generateViewId());
+            backButton.setNextFocusRightId(televisionReplayButton.getId());
+            televisionReplayButton.setNextFocusLeftId(backButton.getId());
             LinearLayout.LayoutParams replayParams = PlayerNavigationStyle.layout(this, true, 6, 8);
 
             navActions.addView(televisionReplayButton, replayParams);
@@ -7127,6 +7257,7 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private void finishPlayback(StopReason reason) {
+        clearTvLinkDiscovery();
         cancelDeferredTrailerResolution();
         cancelNextLinkPreload();
         cancelRecoveryLinks();
@@ -8512,7 +8643,7 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        if (youtubeTrailerWebView != null) return super.dispatchKeyEvent(event);
+        if (tvLinkDiscoveryView != null || youtubeTrailerWebView != null) return super.dispatchKeyEvent(event);
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
             if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) { togglePlayPause(); return true; }
@@ -8644,6 +8775,7 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        clearTvLinkDiscovery();
         cancelNextLinkPreload();
         cancelRecoveryLinks();
         cancelDeferredProviderResolutionTrace();

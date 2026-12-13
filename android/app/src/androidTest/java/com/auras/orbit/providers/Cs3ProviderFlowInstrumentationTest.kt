@@ -1683,6 +1683,20 @@ class Cs3ProviderFlowInstrumentationTest {
                         && readField(playerActivity, "player") == null
                 }
             }
+            if (onMain { playerActivity.window.decorView.findViewWithTag<View>("player_tv_link_discovery") != null }) {
+                instrumentation.waitForIdleSync()
+                SystemClock.sleep(1200L)
+                instrumentation.waitForIdleSync()
+                val frame = instrumentation.uiAutomation.takeScreenshot()
+                assertNotNull("cinematic movie discovery screenshot", frame)
+                try {
+                    val file = File(fixtureOutputDirectory!!, "tv-finding-links.png")
+                    FileOutputStream(file).use { output ->
+                        assertTrue(frame!!.compress(Bitmap.CompressFormat.PNG, 100, output))
+                    }
+                    Log.i(TAG, "TV_DISCOVERY_SCREENSHOT " + file.absolutePath + "")
+                } finally { frame?.recycle() }
+            }
         } finally {
             provider.allowFirstLinkCallback.countDown()
             provider.allowLinkResolutionReturn.countDown()

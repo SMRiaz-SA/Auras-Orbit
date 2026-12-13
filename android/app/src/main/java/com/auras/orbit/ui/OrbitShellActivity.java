@@ -12286,7 +12286,8 @@ public final class OrbitShellActivity extends Activity implements
                             provider.descriptor().id, movie.title, "Movie", movie.year,
                             movie.overview, titlePosterRef, "", resumeArtworkRef, movie.imdbId,
                             providerMediaMalId(movie), movie.detailUrl, "", movie.score,
-                            movie.logoUrl, movie.posterHeaders, providerSeriesFallbackArtworkUrl(movie));
+                            movie.logoUrl, movie.posterHeaders, movie.posterUrl,
+                            movie.posterHeaders, providerSeriesFallbackArtworkUrl(movie));
             com.auras.orbit.player.PlaybackRequest.EpisodeMetadata episode =
                     new com.auras.orbit.player.PlaybackRequest.EpisodeMetadata("", "", -1, -1);
             final int detailsGeneration = providerDetailsGeneration;

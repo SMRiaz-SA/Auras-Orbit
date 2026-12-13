@@ -609,6 +609,102 @@ public final class JellyfinUiPlayerInstrumentationTest {
         verifyDeferredLinkGate(true);
     }
 
+    @Test public void tvDiscoveryFailureRetryAndBackCancel() throws Exception {
+        org.junit.Assume.assumeTrue(television);
+        shellActivity = startNormalOrbitShell();
+        final CountDownLatch firstStarted = new CountDownLatch(1);
+        final CountDownLatch firstRelease = new CountDownLatch(1);
+        final CountDownLatch retryStarted = new CountDownLatch(1);
+        final CountDownLatch retryRelease = new CountDownLatch(1);
+        final CountDownLatch retryCancelled = new CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        final String id = "discovery-failure-" + UUID.randomUUID();
+        final com.auras.orbit.providers.MediaProvider provider = new com.auras.orbit.providers.MediaProvider() {
+            @Override public com.auras.orbit.providers.ProviderDescriptor descriptor() {
+                return new com.auras.orbit.providers.ProviderDescriptor(id, "Retry Fixture",
+                        false, false, false, true, false);
+            }
+            @Override public String profileScopeId() { return fixtureProfileId; }
+            @Override public boolean isRegistrationCurrent() { return true; }
+            @Override public com.auras.orbit.providers.ProviderLinkResult resolveLinks(
+                    String payload, boolean casting, LinkProgressListener listener) throws Exception {
+                if (calls.incrementAndGet() == 1) {
+                    firstStarted.countDown();
+                    if (!firstRelease.await(30, TimeUnit.SECONDS)) throw new AssertionError("first gate timed out");
+                } else {
+                    retryStarted.countDown();
+                    try {
+                        if (!retryRelease.await(30, TimeUnit.SECONDS)) throw new AssertionError("retry gate timed out");
+                    } catch (InterruptedException expected) { retryCancelled.countDown(); }
+                }
+                return new com.auras.orbit.providers.ProviderLinkResult(false,
+                        Collections.emptyList(), Collections.emptyList(), "Fixture has no links");
+            }
+        };
+        android.app.Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        android.app.Instrumentation.ActivityMonitor monitor = instrumentation.addMonitor(
+                OrbitPlayerActivity.class.getName(), null, false);
+        OrbitPlayerActivity activity = null;
+        try {
+            PlaybackRequest.MediaMetadata media = new PlaybackRequest.MediaMetadata(id, id,
+                    "A very long episode series title used to exercise the discovery layout",
+                    "Series", "2026", "", "");
+            PlaybackRequest.EpisodeMetadata episode = new PlaybackRequest.EpisodeMetadata(
+                    "episode-1", "A long episode title for the fixture", 2, 5);
+            target.startActivity(OrbitPlayerActivity.createDeferredProviderPlaybackIntent(
+                    target, fixtureProfileId, provider, "fixture-data", media, episode, 0L,
+                    (profile, candidate) -> fixtureProfileId.equals(profile) && candidate == provider)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            activity = (OrbitPlayerActivity) instrumentation.waitForMonitorWithTimeout(monitor, UI_WAIT_MS);
+            assertNotNull(activity);
+            assertTrue(firstStarted.await(UI_WAIT_MS, TimeUnit.MILLISECONDS));
+            final OrbitPlayerActivity launched = activity;
+            awaitExact("Skip Loading (0)", UI_WAIT_MS);
+            awaitDiscoveryFocus(launched, "player_discovery_back");
+            instrumentation.runOnMainSync(() -> {
+                View screen = launched.findViewById(android.R.id.content).findViewWithTag("player_tv_link_discovery");
+                View skip = screen.findViewWithTag("player_skip_link_loading");
+                View back = screen.findViewWithTag("player_discovery_back");
+                assertFalse(skip.isEnabled());
+                assertTrue(back.hasFocus());
+            });
+            firstRelease.countDown();
+            awaitExact("Retry", UI_WAIT_MS);
+            awaitExact("No links found", UI_WAIT_MS);
+            awaitDiscoveryFocus(launched, "player_discovery_retry");
+            instrumentation.runOnMainSync(() -> assertEquals("player_discovery_retry",
+                    launched.getCurrentFocus().getTag()));
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+            assertTrue("Retry starts a new lookup", retryStarted.await(UI_WAIT_MS, TimeUnit.MILLISECONDS));
+            awaitExact("Skip Loading (0)", UI_WAIT_MS);
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            assertTrue("Back cancels outstanding provider work", retryCancelled.await(UI_WAIT_MS, TimeUnit.MILLISECONDS));
+            assertEquals("exactly two lookups", 2, calls.get());
+            finishAndAwaitDestroyed(launched);
+        } finally {
+            firstRelease.countDown();
+            retryRelease.countDown();
+            finishTestPlayer(activity);
+            instrumentation.removeMonitor(monitor);
+        }
+    }
+
+    private void awaitDiscoveryFocus(OrbitPlayerActivity activity, String expectedTag) {
+        android.app.Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        long deadline = SystemClock.elapsedRealtime() + UI_WAIT_MS;
+        AtomicReference<String> actual = new AtomicReference<>();
+        do {
+            instrumentation.runOnMainSync(() -> {
+                View focused = activity.getCurrentFocus();
+                actual.set(activity.hasWindowFocus() && focused != null
+                        ? String.valueOf(focused.getTag()) : "window not focused");
+            });
+            if (expectedTag.equals(actual.get())) return;
+            SystemClock.sleep(40L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        assertEquals("Discovery action receives focus without injected navigation", expectedTag, actual.get());
+    }
+
     private void verifyDeferredLinkGate(boolean skip) throws Exception {
         shellActivity = startNormalOrbitShell();
         final CountDownLatch first = new CountDownLatch(1);
@@ -676,8 +772,47 @@ public final class JellyfinUiPlayerInstrumentationTest {
                     assertEquals("no decoder before handoff", null, playerField.get(launched));
                 } catch (IllegalAccessException e) { throw new AssertionError(e); }
             });
+            if (television) {
+                awaitDiscoveryFocus(launched, "player_skip_link_loading");
+                instrumentation.runOnMainSync(() -> {
+                    View screen = launched.findViewById(android.R.id.content)
+                            .findViewWithTag("player_tv_link_discovery");
+                    assertNotNull("TV discovery uses the cinematic screen", screen);
+                    android.widget.TextView counter = screen.findViewWithTag("player_discovery_count");
+                    android.widget.TextView providerStatus = screen.findViewWithTag("player_discovery_provider_status");
+                    android.widget.TextView quality = screen.findViewWithTag("player_discovery_qualities");
+                    View skipButton = screen.findViewWithTag("player_skip_link_loading");
+                    View back = screen.findViewWithTag("player_discovery_back");
+                    assertTrue(counter.getText().toString().startsWith("1 link found"));
+                    assertTrue(providerStatus.getText().toString().contains("1 link"));
+                    assertTrue(quality.getText().toString().contains("360p"));
+                    assertTrue("skip is available and focused", skipButton.isEnabled() && skipButton.hasFocus());
+                    assertEquals(skipButton.getWidth(), back.getWidth());
+                    assertEquals(skipButton.getHeight(), back.getHeight());
+                    Rect screenBounds = new Rect();
+                    assertTrue(screen.getGlobalVisibleRect(screenBounds));
+                    for (View visible : new View[]{counter, providerStatus, quality, skipButton, back}) {
+                        Rect bounds = new Rect();
+                        assertTrue(visible.getGlobalVisibleRect(bounds));
+                        assertTrue("discovery element fits screen", screenBounds.contains(bounds));
+                    }
+                });
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
+                instrumentation.runOnMainSync(() -> assertEquals("player_discovery_back",
+                        launched.getCurrentFocus().getTag()));
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+                instrumentation.runOnMainSync(() -> assertEquals("player_skip_link_loading",
+                        launched.getCurrentFocus().getTag()));
+                SystemClock.sleep(1200L);
+                instrumentation.waitForIdleSync();
+                capture(skip ? "discovery-skip" : "discovery-complete");
+            } else {
+                instrumentation.runOnMainSync(() -> assertEquals(null,
+                        launched.findViewById(android.R.id.content).findViewWithTag("player_tv_link_discovery")));
+            }
             if (skip) {
-                clickPlayerViewField(launched, "skipLinkLoadingButton");
+                if (television) instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+                else clickPlayerViewField(launched, "skipLinkLoadingButton");
                 assertTrue("worker receives cancellation", cancelled.await(UI_WAIT_MS, TimeUnit.MILLISECONDS));
             } else {
                 release.countDown();
@@ -1505,6 +1640,10 @@ public final class JellyfinUiPlayerInstrumentationTest {
     private void assertTvNavigationFocusSize(OrbitPlayerActivity activity) {
         android.app.Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         instrumentation.setInTouchMode(false);
+        // Accessibility inspection can outlast the normal auto-hide deadline. A real
+        // remote key reveals or refreshes the controls before asserting focus.
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
+        awaitExact("Stop playback and return to title details", UI_WAIT_MS);
         AtomicReference<View> previous = new AtomicReference<>();
         instrumentation.runOnMainSync(() -> {
             previous.set(activity.getCurrentFocus());
