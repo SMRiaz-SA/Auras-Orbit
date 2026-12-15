@@ -39,6 +39,11 @@ public final class LocalPluginPickerFixtureActivity extends Activity {
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (!"com.auras.orbit.queuerender".equals(getCallingPackage())) {
+            setResult(RESULT_CANCELED);
+            finish();
+            return;
+        }
         Intent request = getIntent();
         observedAction = request == null ? null : request.getAction();
         observedType = request == null ? null : request.getType();

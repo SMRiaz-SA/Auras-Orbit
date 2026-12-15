@@ -10,16 +10,21 @@ plugins {
 }
 
 
+// Resolve root catalog values before entering subproject/plugin configuration receivers.
+val orbitDesktopJacksonVersion = libs.versions.desktopJackson.get()
+val orbitDesktopJacksonAnnotationsVersion = libs.versions.desktopJacksonAnnotations.get()
+val orbitDesktopJsonVersion = libs.versions.json.get()
+
 subprojects {
     // Only apply Spotless and desktop Java 21 targets to our custom modules, NEVER to the upstream android-reference
     if (project.name != "library") {
         configurations.configureEach {
             resolutionStrategy.force(
-                "com.fasterxml.jackson.module:jackson-module-kotlin:2.21.9",
-                "com.fasterxml.jackson.core:jackson-databind:2.21.9",
-                "com.fasterxml.jackson.core:jackson-core:2.21.9",
-                "com.fasterxml.jackson.core:jackson-annotations:2.21",
-                "org.json:json:20260719",
+                "com.fasterxml.jackson.module:jackson-module-kotlin:${orbitDesktopJacksonVersion}",
+                "com.fasterxml.jackson.core:jackson-databind:${orbitDesktopJacksonVersion}",
+                "com.fasterxml.jackson.core:jackson-core:${orbitDesktopJacksonVersion}",
+                "com.fasterxml.jackson.core:jackson-annotations:${orbitDesktopJacksonAnnotationsVersion}",
+                "org.json:json:${orbitDesktopJsonVersion}",
             )
         }
         plugins.withType<JavaPlugin> {

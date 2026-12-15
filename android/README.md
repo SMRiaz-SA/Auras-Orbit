@@ -21,9 +21,25 @@ Choose a provider link under **Sources**, then select available video and audio 
 
 Optional peer-to-peer torrent streaming is off by default. When enabled, other peers in the swarm can see your public IP address. Only access content you are authorized to watch.
 
+### Local version 1.0.0.22
+
+The locally closed 1.0.0.22 build uses an icon-first phone toolbar with source counts, speed and subtitle timing. It keeps the toolbar on one row where space permits. The player centers the transport controls, aligns elapsed and total time with the seek bar, and shows a time label and thumbnail while scrubbing. Published downloads remain at 1.0.0.20.
+
+The local build requires Android 8.0 (API 26) or later and targets API 36. An isolated target-37 test build exposes a local-network consent action under Connections. Android 17 grant and denial behavior remains unverified. Installed extensions share the app's local-network permission, so grant it only when you trust your extensions.
+
+The local build uses Jackson 2.21.10 (annotations 2.21) and Guava 33.8.0-android. Its resolved Android dependencies matched the earlier 248-coordinate scan, which reported zero known OSV matches at the time. No fresh online advisory lookup was performed.
+
+TV local-plugin import uses the application-document chooser and verifies read grants. Selection and cancellation passed in the recorded checks. Phone playback was accepted by the user after confirming torrent playback.
+
+### Release signing
+
+Android release builds require a signer through the AURAS_RELEASE_* environment variables or an ignored local signing properties file. The local 1.0.0.22 APK uses a test certificate compatible with the locally preserved 1.0.0.20 APK. Production signing identity remains unconfirmed and was accepted as non-blocking for local closure. Android updates still require a compatible signing identity. Never share signing keys or passwords.
+
 ## Profiles and privacy
 
 Profiles, saved titles, playback progress, history, settings, and extension data are stored in local app data. Orbit has no Auras watch-tracking account or cross-device sync. Catalog browsing and stream lookup send the necessary search text or title IDs to the extensions and add-ons you select.
+
+Use HTTPS for Jellyfin and repository connections whenever possible. Plain HTTP can expose or alter traffic in transit. Install extensions only from sources you trust because they can use the app’s permissions.
 
 The `.orbitlib` library export contains saved titles, provider URLs, statuses, and playback progress. Keep exported files private. The export does not contain account credentials or extension settings.
 

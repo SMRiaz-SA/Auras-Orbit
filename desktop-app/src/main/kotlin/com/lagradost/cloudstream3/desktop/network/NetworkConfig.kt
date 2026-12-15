@@ -347,7 +347,7 @@ object NetworkConfig {
         _imageClient = imgBuilder.build()
 
         java.util.logging.Logger.getLogger(OkHttpClient::class.java.name).level = java.util.logging.Level.ALL
-        java.util.logging.Logger.getLogger(okhttp3.internal.platform.Platform::class.java.name).level = java.util.logging.Level.ALL
+        // Keep networking diagnostics on the public OkHttp logger.
 
         AppLogger.i("Initialized global NiceHttp clients with DoH Provider: ${provider.title}")
 

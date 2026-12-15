@@ -29,7 +29,8 @@ public final class JellyfinCredentialStoreInstrumentationTest {
 
     @Before public void prepareIsolatedStore() throws Exception {
         target = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        assertEquals(TARGET_PACKAGE, target.getPackageName());
+        assertTrue("isolated test application required", TARGET_PACKAGE.equals(target.getPackageName())
+                || "com.auras.orbit.queuerender".equals(target.getPackageName()));
         store = new JellyfinCredentialStore(target);
         // This package is the existing disposable test variant; reset only its Jellyfin key/blob.
         store.disconnect();

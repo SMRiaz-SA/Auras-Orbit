@@ -16,6 +16,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 
 /** Touch-first discovery screen; activity retains playback and cancellation ownership. */
+// Programmatic-only: the constructor requires a complete playback request and actions.
+@android.annotation.SuppressLint("ViewConstructor")
 final class PhoneLinkDiscoveryView extends FrameLayout {
     private static final int BG = 0xff050709, WHITE = 0xfff3f4f1;
     private static final int MUTED = 0xffa2acb2, TEAL = 0xff55ceb8;

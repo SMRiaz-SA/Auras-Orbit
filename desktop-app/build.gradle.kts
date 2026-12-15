@@ -2,8 +2,8 @@ import org.gradle.api.tasks.Copy
 
 plugins {
     kotlin("jvm")
-    id("org.jetbrains.compose") version "1.11.1"
-    id("org.jetbrains.kotlin.plugin.compose") version "2.4.20"
+    id("org.jetbrains.compose") version "1.13.0"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.5.0"
     alias(libs.plugins.kotlin.serialization)
 }
 
@@ -56,19 +56,18 @@ dependencies {
     // HTTP
     implementation(libs.nicehttp)
     implementation(libs.newpipeextractor)
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0")
+    implementation(libs.desktopOkhttp)
+    implementation(libs.desktopOkhttpDns)
 
     // JSON
-    implementation("com.google.code.gson:gson:2.11.0") // Required for plugins using JsonParser.parseString (matches Android app)
-    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.21.9")
+    implementation(libs.desktopGson) // Required for plugins using JsonParser.parseString (matches Android app)
+    implementation(libs.desktopJackson)
     implementation(kotlin("reflect")) // Required for Jackson to deserialize plugin Kotlin data classes
     implementation(libs.json) // Required for plugins using org.json (natively included on Android)
 
     // Coroutines (swing provides Dispatchers.Main on desktop JVM)
-    val coroutinesVersion = "1.10.2"
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:$coroutinesVersion")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:$coroutinesVersion")
+    implementation(libs.kotlinx.coroutines.core)
+    implementation(libs.desktopCoroutinesSwing)
 
     // Desktop counterpart of Android's WebView system (now native CDP).
     // Android's built-in AES-GCM crypto is not available on desktop JVM.
@@ -81,11 +80,11 @@ dependencies {
 
     // Compose Desktop UI
     implementation(compose.desktop.currentOs)
-    implementation("org.jetbrains.compose.material3:material3:1.9.0") // Match the existing Compose plugin alias.
+    implementation(libs.desktopMaterial3) // Match the existing Compose plugin alias.
     implementation("org.jetbrains.compose.material:material-icons-extended:1.7.3")
-    implementation("org.jetbrains.compose.ui:ui:1.11.1")
-    implementation("org.jetbrains.compose.foundation:foundation:1.11.1")
-    implementation("org.jetbrains.compose.components:components-resources:1.11.1")
+    implementation(libs.desktopComposeUi)
+    implementation(libs.desktopComposeFoundation)
+    implementation(libs.desktopComposeResources)
     implementation("dev.chrisbanes.haze:haze:1.3.1")
 
     // Decompose Navigation
@@ -99,7 +98,7 @@ dependencies {
 
     // Logging
     implementation(libs.slf4j.api)
-    implementation("ch.qos.logback:logback-classic:1.6.8")
+    implementation(libs.desktopLogback)
 
     testImplementation(kotlin("test"))
 

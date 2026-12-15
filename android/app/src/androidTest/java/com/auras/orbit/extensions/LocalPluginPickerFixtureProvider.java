@@ -8,6 +8,7 @@ import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.net.Uri;
 import android.os.Binder;
+import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
@@ -23,6 +24,36 @@ public final class LocalPluginPickerFixtureProvider extends ContentProvider {
     static void reset() {
         QUERY_COUNT.set(0);
         LAST_CALLING_PACKAGE = null;
+    }
+
+    // Test-APK-only control IPC. Production callers cannot manipulate the fixture.
+    // Document queries still require the real read URI grant.
+    @Override public Bundle call(String method, String arg, Bundle extras) {
+        String caller = getCallingPackage();
+        if (!"com.auras.orbit.queuerender".equals(caller)) {
+            throw new SecurityException("Only the isolated queue-render fixture may control this provider.");
+        }
+        Bundle result = new Bundle();
+        switch (method) {
+            case "prepareDocument":
+                reset();
+                LocalPluginPickerFixtureActivity.prepareDocumentResult();
+                break;
+            case "prepareCancel":
+                reset();
+                LocalPluginPickerFixtureActivity.prepareCancelResult();
+                break;
+            case "observe":
+                result.putString("action", LocalPluginPickerFixtureActivity.observedAction());
+                result.putString("type", LocalPluginPickerFixtureActivity.observedType());
+                result.putBoolean("openable", LocalPluginPickerFixtureActivity.observedOpenable());
+                result.putInt("queryCount", QUERY_COUNT.get());
+                result.putString("callingPackage", LAST_CALLING_PACKAGE);
+                break;
+            default:
+                throw new IllegalArgumentException("Unknown picker fixture command");
+        }
+        return result;
     }
 
     @Override public boolean onCreate() { return true; }

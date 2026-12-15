@@ -1,15 +1,14 @@
 package com.auras.orbit.player;
 
 import android.app.Activity;
-import android.app.Dialog;
 import android.app.Instrumentation;
 import android.content.Context;
 import android.content.Intent;
 import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
+import android.widget.ImageView;
 import android.widget.TextView;
 
 import androidx.media3.exoplayer.ExoPlayer;
@@ -29,62 +28,99 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeFalse;
 
-/** Checks that phone playback settings cycle in place instead of opening nested choice dialogs. */
+/** Checks that phone playback adjustments stay directly available in the player controls. */
 @RunWith(AndroidJUnit4.class)
 public final class PhonePlaybackSettingsInstrumentationTest {
     private static final long PLAYER_START_WAIT_MS = 60_000L;
 
-    @Test public void playbackSpeedCyclesInsideSettingsWithoutNestedDialog() throws Exception {
+    @Test public void playbackSpeedCyclesInlineWithoutSettingsButton() throws Exception {
         assumeFalse("phone playback settings are phone-only", isTelevision());
         Activity player = startPhonePlayer();
         try {
-            Dialog settings = openSettings(player);
-            Button speed = dialogButton(settings, "player_settings_speed");
-
+            Button speed = playerButton(player, "player_phone_speed");
+            assertEquals("1×", buttonText(speed));
             click(speed);
-            assertTrue("Playback settings stays open after a speed cycle", settings.isShowing());
             assertEquals("1.25×", buttonText(speed));
             assertEquals(1.25f, playbackSpeed(player), 0.001f);
-            assertNull("speed should cycle in place without a nested choice dialog",
-                    findExact("Close"));
             click(speed);
-            assertTrue("Playback settings stays open after a speed cycle", settings.isShowing());
             assertEquals("1.5×", buttonText(speed));
             assertEquals(1.5f, playbackSpeed(player), 0.001f);
             click(speed);
-            assertTrue("Playback settings stays open after a speed cycle", settings.isShowing());
             assertEquals("0.75×", buttonText(speed));
             assertEquals(0.75f, playbackSpeed(player), 0.001f);
             click(speed);
-            assertTrue("Playback settings stays open after a speed cycle", settings.isShowing());
             assertEquals("1×", buttonText(speed));
             assertEquals(1f, playbackSpeed(player), 0.001f);
+            assertNull("phone has no playback settings dialog", fieldValue(player,
+                    "televisionSubtitleDelayDialog"));
+            assertNull("phone has no Settings button", activityView(player, "Player settings"));
         } finally {
             finish(player);
         }
     }
 
-    @Test public void screenFitCyclesInsideSettingsWithoutNestedDialog() throws Exception {
+    @Test public void screenFitCyclesInlineWithoutSettingsDialog() throws Exception {
         assumeFalse("phone playback settings are phone-only", isTelevision());
         Activity player = startPhonePlayer();
         try {
-            Dialog settings = openSettings(player);
-            Button fit = dialogButton(settings, "player_settings_fit");
-
+            Button fit = playerButton(player, "player_phone_screen_fit");
+            assertEquals("", buttonText(fit));
+            assertTrue(contentDescription(fit).contains("Screen fit is Fit."));
             click(fit);
-            assertTrue("Playback settings stays open after a fit cycle", settings.isShowing());
-            assertEquals("Fill", buttonText(fit));
+            assertEquals("", buttonText(fit));
+            assertTrue(contentDescription(fit).contains("Screen fit is Fill."));
             assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FILL, screenFitMode(player));
-            assertNull("screen fit should cycle in place without a nested choice dialog",
-                    findExact("Close"));
             click(fit);
-            assertTrue("Playback settings stays open after a fit cycle", settings.isShowing());
-            assertEquals("Zoom", buttonText(fit));
+            assertEquals("", buttonText(fit));
+            assertTrue(contentDescription(fit).contains("Screen fit is Zoom."));
             assertEquals(AspectRatioFrameLayout.RESIZE_MODE_ZOOM, screenFitMode(player));
             click(fit);
-            assertTrue("Playback settings stays open after a fit cycle", settings.isShowing());
-            assertEquals("Fit", buttonText(fit));
+            assertEquals("", buttonText(fit));
+            assertTrue(contentDescription(fit).contains("Screen fit is Fit."));
             assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FIT, screenFitMode(player));
+        } finally {
+            finish(player);
+        }
+    }
+
+    @Test public void subtitleDelayAdjustsInlineInQuarterSecondSteps() throws Exception {
+        assumeFalse("phone playback settings are phone-only", isTelevision());
+        Activity player = startPhonePlayer();
+        try {
+            Button increase = playerButton(player, "player_phone_subtitle_delay_increase");
+            Button decrease = playerButton(player, "player_phone_subtitle_delay_decrease");
+            TextView value = playerText(player, "player_phone_subtitle_delay_value");
+
+            assertEquals("0.00s", text(value));
+            assertEquals("Subtitle delay, at video timing", contentDescription(value));
+            click(increase);
+            assertEquals("+0.25s", text(value));
+            assertEquals("Subtitle delay, +0.25 seconds", contentDescription(value));
+            click(decrease);
+            assertEquals("0.00s", text(value));
+            assertEquals("Subtitle delay, at video timing", contentDescription(value));
+        } finally {
+            finish(player);
+        }
+    }
+
+    @Test public void phonePlayerShowsAurasOrbitMarkAndNoSettingsAction() throws Exception {
+        assumeFalse("phone playback settings are phone-only", isTelevision());
+        Activity player = startPhonePlayer();
+        try {
+            View mark = activityView(player, "Auras Orbit");
+            assertTrue("phone player shows the Auras Orbit brand mark", mark instanceof ImageView);
+            final boolean[] hasDrawable = {false};
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() ->
+                    hasDrawable[0] = ((ImageView) mark).getDrawable() != null);
+            assertTrue("Auras Orbit brand mark has its app image", hasDrawable[0]);
+            assertNull("phone player exposes no Settings action",
+                    activityView(player, "Player settings"));
+            assertNotNull("speed control is visible", playerButton(player, "player_phone_speed"));
+            assertNotNull("screen fit control is visible",
+                    playerButton(player, "player_phone_screen_fit"));
+            assertNotNull("subtitle timing controls are visible",
+                    playerButton(player, "player_phone_subtitle_delay_increase"));
         } finally {
             finish(player);
         }
@@ -117,25 +153,36 @@ public final class PhonePlaybackSettingsInstrumentationTest {
         }
     }
 
-    private Dialog openSettings(Activity player) {
-        View settingsButton = activityView(player, "Player settings");
-        assertNotNull("player settings control is visible", settingsButton);
-        click(settingsButton);
-        Dialog dialog = (Dialog) fieldValue(player, "settingsDialog");
-        assertNotNull("playback settings sheet opens", dialog);
-        assertTrue("playback settings sheet is showing", dialog.isShowing());
-        return dialog;
+    private Button playerButton(Activity activity, String tag) {
+        View found = activityViewByTag(activity, tag);
+        assertTrue("phone player control is a Button: " + tag, found instanceof Button);
+        return (Button) found;
     }
 
-    private Button dialogButton(Dialog dialog, String tag) {
+    private TextView playerText(Activity activity, String tag) {
+        View found = activityViewByTag(activity, tag);
+        assertTrue("phone player value is a TextView: " + tag, found instanceof TextView);
+        return (TextView) found;
+    }
+
+    private View activityViewByTag(Activity activity, String tag) {
         final View[] found = new View[1];
-        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
-            if (dialog.getWindow() != null) {
-                found[0] = dialog.getWindow().getDecorView().findViewWithTag(tag);
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() ->
+                found[0] = findViewWithTag(activity.getWindow().getDecorView(), tag));
+        return found[0];
+    }
+
+    private View findViewWithTag(View view, String tag) {
+        if (view == null) return null;
+        if (tag.equals(view.getTag())) return view;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int index = 0; index < group.getChildCount(); index++) {
+                View found = findViewWithTag(group.getChildAt(index), tag);
+                if (found != null) return found;
             }
-        });
-        assertTrue("settings control is a Button: " + tag, found[0] instanceof Button);
-        return (Button) found[0];
+        }
+        return null;
     }
 
     private View activityView(Activity activity, String label) {
@@ -187,6 +234,20 @@ public final class PhonePlaybackSettingsInstrumentationTest {
         return text[0];
     }
 
+    private String text(TextView view) {
+        final String[] text = new String[1];
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() ->
+                text[0] = view.getText().toString());
+        return text[0];
+    }
+
+    private String contentDescription(View view) {
+        final String[] description = new String[1];
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() ->
+                description[0] = view.getContentDescription().toString());
+        return description[0];
+    }
+
     private float playbackSpeed(Activity activity) {
         Object value = fieldValue(activity, "player");
         assertTrue("the playback engine is initialized", value instanceof ExoPlayer);
@@ -206,11 +267,7 @@ public final class PhonePlaybackSettingsInstrumentationTest {
     }
 
     private void finish(Activity activity) {
-        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
-            Object value = fieldValue(activity, "settingsDialog");
-            if (value instanceof Dialog) ((Dialog) value).dismiss();
-            activity.finish();
-        });
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> activity.finish());
     }
 
     private boolean isTelevision() {
@@ -218,32 +275,4 @@ public final class PhonePlaybackSettingsInstrumentationTest {
                 .getPackageManager().hasSystemFeature("android.software.leanback");
     }
 
-    private AccessibilityNodeInfo findExact(String label) {
-        AccessibilityNodeInfo root = InstrumentationRegistry.getInstrumentation()
-                .getUiAutomation().getRootInActiveWindow();
-        AccessibilityNodeInfo found = findExact(root, label);
-        if (found != null) return found;
-        for (android.view.accessibility.AccessibilityWindowInfo window :
-                InstrumentationRegistry.getInstrumentation().getUiAutomation().getWindows()) {
-            found = findExact(window.getRoot(), label);
-            if (found != null) return found;
-        }
-        return null;
-    }
-
-    private AccessibilityNodeInfo findExact(AccessibilityNodeInfo node, String label) {
-        if (node == null) return null;
-        CharSequence text = node.getText();
-        CharSequence description = node.getContentDescription();
-        if (node.isVisibleToUser()
-                && ((text != null && label.contentEquals(text.toString().trim()))
-                    || (description != null && label.contentEquals(description.toString().trim())))) {
-            return node;
-        }
-        for (int index = 0; index < node.getChildCount(); index++) {
-            AccessibilityNodeInfo found = findExact(node.getChild(index), label);
-            if (found != null) return found;
-        }
-        return null;
-    }
 }

@@ -20,6 +20,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 
 /** TV-only, non-interactive discovery information with two remote-friendly actions. */
+// Programmatic-only: the constructor requires a complete playback request and actions.
+@android.annotation.SuppressLint("ViewConstructor")
 final class TvLinkDiscoveryView extends FrameLayout {
     private static final int BG = 0xff050709, WHITE = 0xfff3f4f1;
     private static final int MUTED = 0xffa2acb2, TEAL = 0xff55ceb8;
@@ -190,8 +192,8 @@ final class TvLinkDiscoveryView extends FrameLayout {
     void updateSources(List<PlaybackRequest.Source> sources) {
         if (!loading) return;
         int n = sources.size();
-        count.setText(n + (n == 1 ? " link found" : " links found") + "  •  scanning provider");
-        providerStatus.setText("Scanning…  •  " + n + (n == 1 ? " link" : " links"));
+        count.setText(getResources().getQuantityString(R.plurals.player_tv_discovery_links_found, n, n));
+        providerStatus.setText(getResources().getQuantityString(R.plurals.player_tv_discovery_scanning, n, n));
         LinkedHashSet<String> labels = new LinkedHashSet<>();
         boolean subtitles = false;
         boolean audio = false;

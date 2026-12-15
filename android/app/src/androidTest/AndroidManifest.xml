@@ -4,6 +4,8 @@
         <package android:name="com.auras.orbit" />
         <package android:name="com.auras.orbit.debug" />
     </queries>
+    <permission android:name="${applicationId}.permission.FIXTURE_DOCUMENT_READ"
+        android:protectionLevel="signature" />
     <application>
         <activity
             android:name="com.auras.orbit.extensions.LocalPluginPickerFixtureActivity"
@@ -11,7 +13,7 @@
             android:exported="true"
             android:label="Orbit Test Document Picker">
             <intent-filter android:priority="10">
-                <action android:name="android.intent.action.OPEN_DOCUMENT" />
+                <action android:name="android.intent.action.GET_CONTENT" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.OPENABLE" />
                 <data android:mimeType="*/*" />
@@ -20,6 +22,7 @@
         <provider
             android:name="com.auras.orbit.extensions.LocalPluginPickerFixtureProvider"
             android:authorities="${applicationId}.localpluginpicker"
+            android:readPermission="${applicationId}.permission.FIXTURE_DOCUMENT_READ"
             android:enabled="false"
             android:exported="true"
             android:grantUriPermissions="true"

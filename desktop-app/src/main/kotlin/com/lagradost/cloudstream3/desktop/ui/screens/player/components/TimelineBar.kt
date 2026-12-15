@@ -183,9 +183,14 @@ private fun TimelineScrubber(
     val trackHeight by animateDpAsState(if (isHovered || isDragging) 6.dp else 4.dp)
     val thumbSize by animateDpAsState(if (isHovered || isDragging) 14.dp else 0.dp)
 
+    val timelineState = rememberSliderState()
+    SideEffect {
+        if (!isDragging && timelineState.value != progress) timelineState.value = progress
+    }
     Slider(
-        value = progress,
+        state = timelineState,
         onValueChange = {
+            timelineState.value = it
             onDragStart((it * durationMs).toLong())
         },
         onValueChangeFinished = {

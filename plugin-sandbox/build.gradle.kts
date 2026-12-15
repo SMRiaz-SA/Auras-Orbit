@@ -25,7 +25,7 @@ dependencies {
     implementation(project(":common"))
     implementation(project(":player-abstraction"))
     implementation(libs.bcprov)
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation(libs.desktopOkhttp)
 
     // ASM for bytecode analysis
     implementation(libs.asm)
@@ -33,8 +33,8 @@ dependencies {
     implementation(libs.asm.commons)
 
     // JSON and Coroutines
-    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.18.3")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    implementation(libs.desktopJackson)
+    implementation(libs.kotlinx.coroutines.core)
 
     // For command line arguments (optional, but good for testers)
     implementation("com.github.ajalt.clikt:clikt:4.2.2")

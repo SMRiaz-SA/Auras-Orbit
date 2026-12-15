@@ -120,6 +120,8 @@ public final class OrbitStartupDiagnostics {
 
     private OrbitStartupDiagnostics() { }
 
+    // Ownership transfers to Section.close(); callers use finally or try-with-resources.
+    @android.annotation.SuppressLint("UnclosedTrace")
     public static Section beginSection(SectionStage stage) {
         if (stage == null) throw new IllegalArgumentException("A trace section stage is required");
         boolean started = false;
@@ -149,19 +151,15 @@ public final class OrbitStartupDiagnostics {
 
     public static void mark(InstantStage stage) {
         if (stage == null) throw new IllegalArgumentException("A trace marker stage is required");
-        boolean started = false;
         try {
             Trace.beginSection(stage.traceName);
-            started = true;
+            try {
+                // A marker intentionally has no body.
+            } finally {
+                Trace.endSection();
+            }
         } catch (RuntimeException ignored) {
             // Diagnostics must never break the work they are measuring.
-        }
-        if (started) {
-            try {
-                Trace.endSection();
-            } catch (RuntimeException ignored) {
-                // Diagnostics must never break the work they are measuring.
-            }
         }
     }
 

@@ -8,6 +8,8 @@ Auras Orbit brings the extensions you choose into one place to discover titles, 
 **Platforms:** Windows 10 or 11 (64-bit), Android phones, and Android TV<br>
 **Downloads:** [Windows and Android downloads for 1.0.0.20](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)
 
+Version 1.0.0.22 is closed locally. Its Android build requires Android 8.0 (API 26) or later. Published downloads remain at 1.0.0.20. Version 1.0.0.22 has not been published.
+
 ## What you can do
 
 - Browse Home shelves, extension catalogs, genres, and providers; search for titles or people.
@@ -39,7 +41,7 @@ These screens show a clean installation with no repositories or providers instal
 
 ### Windows
 
-The Windows package is version 1.0.0.20 to match the coordinated release; this release contains no Windows/Desktop code or behavior changes.
+The published Windows package is version 1.0.0.20. The local 1.0.0.22 installer has been verified for installation, upgrade, launch and uninstall. It is unsigned and is not available from the release link below.
 
 1. Download the Windows installer or portable ZIP from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20).
 2. Install Orbit, or extract the portable ZIP while keeping its folders together, then start **Auras-Orbit**.

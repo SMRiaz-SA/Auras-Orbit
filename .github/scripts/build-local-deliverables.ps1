@@ -196,9 +196,12 @@ $androidApk = Join-Path $outputDirectory 'Auras-Orbit.apk'
 $versionedAndroidApk = Join-Path $outputDirectory "$version.apk"
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 
+$bcCatalog = [IO.File]::ReadAllText((Join-Path $repoRoot 'gradle/libs.versions.toml'))
+$bcVersions = [regex]::Matches($bcCatalog, '(?m)^[ \t]*bouncycastle[ \t]*=[ \t]*"([^"]+)"')
+if ($bcVersions.Count -ne 1) { throw 'Expected one Bouncy Castle version in the Gradle catalog.' }
+$script:portableBcVersion = $bcVersions[0].Groups[1].Value
 $portableRequiredEntries = @(
     'Auras-Orbit/Auras-Orbit.exe',
-    'Auras-Orbit/app/bcprov-jdk18on-1.86-be141108af4f440b82b47194c72506b.jar',
     'Auras-Orbit/legal/AURAS-ORBIT-LICENSE.txt',
     'Auras-Orbit/legal/AURAS-ORBIT-NOTICE.txt',
     'Auras-Orbit/legal/THIRD-PARTY-NOTICES.txt',
@@ -302,6 +305,11 @@ function Assert-PortableArchive([string] $ArchivePath, [string] $DistributionDir
         }
         if ($entries -notcontains 'Auras-Orbit/') { throw 'Portable ZIP is missing its Auras-Orbit/ root directory.' }
         if ($entries -contains 'META-INF/MANIFEST.MF') { throw 'Portable ZIP contains an injected root JAR manifest.' }
+        $bcEntries = @($entries | Where-Object { $_ -match '^Auras-Orbit/app/bcprov-jdk18on-[^/]+\.jar$' })
+        $bcPattern = '^Auras-Orbit/app/bcprov-jdk18on-' + [regex]::Escape($script:portableBcVersion) + '(?:-[0-9a-fA-F]{32})?\.jar$'
+        if ($bcEntries.Count -ne 1 -or $bcEntries[0] -notmatch $bcPattern) {
+            throw "Portable ZIP must contain exactly one Bouncy Castle provider matching version $script:portableBcVersion."
+        }
         foreach ($requiredEntry in $script:portableRequiredEntries) {
             if ($entries -notcontains $requiredEntry) { throw "Portable ZIP is missing $requiredEntry" }
         }

@@ -457,7 +457,42 @@ class PluginProviderWorkerIntegrationTest {
         }
 
         override fun connection(): okhttp3.Connection? = null
-        override fun call(): okhttp3.Call = OkHttpClient().newCall(initialRequest)
+        private val fixtureClient = OkHttpClient()
+        override fun call(): okhttp3.Call = fixtureClient.newCall(initialRequest)
+
+        // OkHttp 5.5 exposes transport configuration on Chain. This in-memory
+        // fixture never opens a connection; reject unsupported reconfiguration.
+        private fun unsupported(): Nothing = error("Transport reconfiguration is not supported by the in-memory fixture")
+        override val followSslRedirects get() = fixtureClient.followSslRedirects
+        override val followRedirects get() = fixtureClient.followRedirects
+        override val dns get() = fixtureClient.dns
+        override val socketFactory get() = fixtureClient.socketFactory
+        override val retryOnConnectionFailure get() = fixtureClient.retryOnConnectionFailure
+        override val authenticator get() = fixtureClient.authenticator
+        override val cookieJar get() = fixtureClient.cookieJar
+        override val cache get() = fixtureClient.cache
+        override val proxy get() = fixtureClient.proxy
+        override val proxySelector get() = fixtureClient.proxySelector
+        override val proxyAuthenticator get() = fixtureClient.proxyAuthenticator
+        override val sslSocketFactoryOrNull: javax.net.ssl.SSLSocketFactory? get() = fixtureClient.sslSocketFactory
+        override val x509TrustManagerOrNull: javax.net.ssl.X509TrustManager? get() = fixtureClient.x509TrustManager
+        override val hostnameVerifier get() = fixtureClient.hostnameVerifier
+        override val certificatePinner get() = fixtureClient.certificatePinner
+        override val connectionPool get() = fixtureClient.connectionPool
+        override val eventListener get() = okhttp3.EventListener.NONE
+        override fun withDns(dns: okhttp3.Dns): Interceptor.Chain = unsupported()
+        override fun withSocketFactory(socketFactory: javax.net.SocketFactory): Interceptor.Chain = unsupported()
+        override fun withRetryOnConnectionFailure(retryOnConnectionFailure: Boolean): Interceptor.Chain = unsupported()
+        override fun withAuthenticator(authenticator: okhttp3.Authenticator): Interceptor.Chain = unsupported()
+        override fun withCookieJar(cookieJar: okhttp3.CookieJar): Interceptor.Chain = unsupported()
+        override fun withCache(cache: okhttp3.Cache?): Interceptor.Chain = unsupported()
+        override fun withProxy(proxy: java.net.Proxy?): Interceptor.Chain = unsupported()
+        override fun withProxySelector(proxySelector: java.net.ProxySelector): Interceptor.Chain = unsupported()
+        override fun withProxyAuthenticator(proxyAuthenticator: okhttp3.Authenticator): Interceptor.Chain = unsupported()
+        override fun withSslSocketFactory(sslSocketFactory: javax.net.ssl.SSLSocketFactory?, x509TrustManager: javax.net.ssl.X509TrustManager?): Interceptor.Chain = unsupported()
+        override fun withHostnameVerifier(hostnameVerifier: javax.net.ssl.HostnameVerifier): Interceptor.Chain = unsupported()
+        override fun withCertificatePinner(certificatePinner: okhttp3.CertificatePinner): Interceptor.Chain = unsupported()
+        override fun withConnectionPool(connectionPool: okhttp3.ConnectionPool): Interceptor.Chain = unsupported()
         override fun connectTimeoutMillis(): Int = 10_000
         override fun readTimeoutMillis(): Int = 10_000
         override fun writeTimeoutMillis(): Int = 10_000

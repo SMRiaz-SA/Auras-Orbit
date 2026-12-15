@@ -6,7 +6,7 @@ Auras Orbit for Windows brings your chosen extensions into a desktop app for dis
 **Supported system:** Windows 10 or 11, 64-bit<br>
 **Downloads:** [Windows installer and portable ZIP](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)
 
-**Release note:** The Windows package version is synchronized with Android; this release has no Windows/Desktop code or behavior changes.
+**Local version 1.0.0.22:** The Windows player timeline stays in sync with playback and dragging. The local installer passed installation, upgrade, launch and uninstall checks. The installer is unsigned, and signing is non-blocking for this local release. Published downloads remain at 1.0.0.20.
 
 ## Install and get started
 

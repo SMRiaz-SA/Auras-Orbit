@@ -105,6 +105,19 @@ val verifyOrbitReleaseSigningInputs = tasks.register("verifyOrbitReleaseSigningI
     }
 }
 
+// Modern Jackson and Guava are now the default for every build. Retain the
+// historical comparison switch only as an isolated test-variant selector.
+val orbitModernSecurityAndroidTest =
+    providers.gradleProperty("orbitModernSecurityAndroidTest").orNull == "true"
+val orbitLan37AndroidTest =
+    providers.gradleProperty("orbitLan37AndroidTest").orNull == "true"
+require(!orbitLan37AndroidTest || orbitModernSecurityAndroidTest) {
+    "Target 37 qualification requires the isolated modern-security queueRender lane."
+}
+require(!orbitModernSecurityAndroidTest || providers.gradleProperty("orbitQueueRenderAndroidTest").orNull == "true") {
+    "The modern security comparison may only be built with the isolated queueRender AndroidTest variant."
+}
+
 dependencies {
     // Match CloudStream's shared Compose runtime for standard plugin settings callbacks.
     implementation(libs.bundles.compose)
@@ -126,6 +139,7 @@ dependencies {
     implementation(libs.jackson.core)
     implementation(libs.jackson.databind)
     implementation(libs.jackson.kotlin)
+    implementation(libs.guava.android)
     implementation(libs.ksoup.android)
     implementation(libs.nicehttp)
     implementation(libs.newpipe.extractor)
@@ -227,7 +241,7 @@ android {
         }
         testInstrumentationRunner = "com.auras.orbit.testing.OrbitIsolatedAndroidJUnitRunner"
         minSdk = libs.versions.minSdk.get().toInt()
-        targetSdk = libs.versions.targetSdk.get().toInt()
+        targetSdk = if (orbitLan37AndroidTest) 37 else libs.versions.targetSdk.get().toInt()
         versionCode = orbitReleaseVersionCode
         versionName = orbitReleaseVersionName
         buildConfigField("boolean", "CS3_CANARY_BUILD", "false")
@@ -298,6 +312,10 @@ android {
         }
     }
 
+    if (orbitLan37AndroidTest) {
+        sourceSets.getByName("queueRender").manifest.srcFile("src/queueRenderLan37Manifest.xml")
+    }
+
     buildFeatures { buildConfig = true }
 
     compileOptions {
@@ -307,8 +325,7 @@ android {
     }
 
     lint {
-        // Baseline only dependency advisories that conflict with Android 23 support:
-        // Compose 1.13 needs API 24, and Jackson 2.14+ needs API 26.
+        // No legacy dependency advisory suppressions: Android now requires API 26.
         baseline = file("lint-baseline.xml")
         // Android 17 target SDK adds a runtime LAN permission needed by network provider plugins.
         disable += "OldTargetApi"
@@ -318,6 +335,9 @@ android {
 // Apply the updater-facing numeric version to the production release APK only;
 // Debug and isolated fixture variants keep their existing development version.
 androidComponents {
+    beforeVariants(selector().all()) { variant ->
+        if (orbitModernSecurityAndroidTest && variant.buildType != "queueRender") variant.enable = false
+    }
     onVariants(selector().withBuildType("release")) { variant ->
         variant.lifecycleTasks.registerPreBuild(verifyOrbitReleaseSigningInputs)
         variant.outputs.forEach { output ->

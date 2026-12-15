@@ -15,15 +15,15 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
 }
 
 dependencies {
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
-    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.21.9")
+    implementation(libs.kotlinx.coroutines.core)
+    implementation(libs.desktopJackson)
     implementation(libs.slf4j.api)
 
     implementation(libs.sqldelight.sqlite.driver)
     implementation(libs.sqldelight.coroutines.extensions)
 
     testImplementation(kotlin("test"))
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    testImplementation(libs.kotlinx.coroutines.test)
 }
 
 tasks.withType<Test> {

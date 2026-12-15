@@ -22,7 +22,9 @@ import static org.junit.Assert.*;
 public final class TvDirectionalFocusInstrumentationTest {
     @Test public void remoteVerticalAnchorSurvivesShortAndVirtualizedRows() throws Exception {
         Instrumentation i = InstrumentationRegistry.getInstrumentation();
-        assertEquals("com.auras.orbit.meta",i.getTargetContext().getPackageName());
+        assertTrue("isolated debug or queue-render application required",
+                java.util.Arrays.asList("com.auras.orbit.meta", "com.auras.orbit.queuerender")
+                        .contains(i.getTargetContext().getPackageName()));
         OrbitShellActivity activity = (OrbitShellActivity)i.startActivitySync(
                 new Intent(i.getTargetContext(),OrbitShellActivity.class)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));

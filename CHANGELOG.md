@@ -4,6 +4,20 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
+## 1.0.0.22 — 2026-12-15 (local closure)
+
+- The Windows player timeline keeps its position in sync with playback and dragging.
+- Windows portable packages verify the bundled security library across dependency updates.
+- Windows reports version 1.0.0.22 when launched without an explicit version setting.
+- Android 8.0 (API 26) or later is required. The Android build targets API 36.
+- Android uses updated Jackson and Guava versions to address previously identified dependency advisories.
+- Android TV local-plugin import uses the document chooser and checks read access to the selected file.
+- Android TV playback links Play/Pause and the timeline into one remote focus stop. Left/Right seeks immediately in 10-second steps, held arrows continue seeking, Center toggles playback, and seeking preserves playback state. Up from Sources returns directly to Play/Pause.
+- Android phone playback uses a compact, icon-first header with the Orbit mark, title and episode information, live source count, inline speed and subtitle timing, and state-aware captions and screen-fit icons. Square translucent controls retain touch targets and accessible labels. Narrow screens use an adaptive second row.
+- Android phone playback centers the transport, aligns timestamps with the seek bar, and displays a scrub-position thumbnail with an internal time label. Phone playback buttons follow playback intent during buffering. Isolated side taps reveal controls instead of resuming playback.
+
+Version 1.0.0.22 was closed locally and has not been published. Android 17 local-network permission behavior remains unverified. The local Android APK uses an update-compatible test certificate and the Windows installer is unsigned. Published downloads remain at 1.0.0.20.
+
 ## [1.0.0.20](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20) — 2026-12-13
 
 - Android phone and TV link discovery show title artwork, playable-link counts, and quality or track details, with touch-first phone actions and stable remote focus on TV. Retry, Skip Loading, Back, and playback navigation remain consistent; artwork fallback does not forward credentials.

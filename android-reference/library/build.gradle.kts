@@ -28,7 +28,7 @@ kotlin {
 
         compileSdk {
             version = release(libs.versions.compileSdk.get().toInt()) {
-                minorApiLevel = 0
+                minorApiLevel = libs.versions.compileSdkMinorApiLevel.get().toInt()
             }
         }
         minSdk = libs.versions.minSdk.get().toInt()

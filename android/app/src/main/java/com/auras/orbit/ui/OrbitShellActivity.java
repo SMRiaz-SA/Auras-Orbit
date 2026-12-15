@@ -494,6 +494,8 @@ public final class OrbitShellActivity extends Activity implements
     private static final int REQUEST_TORRENT_FILE = 75;
     private static final int REQUEST_APP_INSTALL_PERMISSION = 76;
     private static final int REQUEST_LOCAL_PLUGIN_UPDATE = 77;
+    private static final int REQUEST_LOCAL_NETWORK = 78;
+    private static final String LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK";
     private static final String ARCHIVE_MIME_TYPE = "application/vnd.auras.orbit-library";
     private OrbitApplication orbitApplication;
     private ShellState shellState;
@@ -24605,9 +24607,16 @@ public final class OrbitShellActivity extends Activity implements
             CloudStreamExtensionManager.InstalledPlugin target = pendingLocalPluginUpdate;
             pendingLocalPluginUpdate = null;
             Uri archive = resultCode == RESULT_OK && data != null ? data.getData() : null;
-            if (target != null && archive != null) {
+            if (target != null && archive != null
+                    && "content".equalsIgnoreCase(archive.getScheme())
+                    && (data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0
+                    && checkUriPermission(archive, android.os.Process.myPid(), android.os.Process.myUid(),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 confirmLocalPluginUpdateImport(target, archive);
             } else if (target != null) {
+                if (archive != null) {
+                    extensionOperationStatus = "The selected file did not provide a readable content URI.";
+                }
                 pendingFocusTag = "extension_import_local_" + safeExtensionTag(target.internalName);
                 render();
             }
@@ -25318,6 +25327,12 @@ public final class OrbitShellActivity extends Activity implements
                 break;
             case "Connections":
                 if (!isTelevision) sectionHeading(page, "Connections", "Media services for Orbit libraries and playback.");
+                if (requiresLocalNetworkPermission()) {
+                    settingsActionRow(page, "LAN", "Local network access",
+                            "Allow access to your local media servers, devices and trusted extensions. Extensions share Orbit's app permissions.",
+                            hasLocalNetworkPermission() ? "Manage" : "Allow",
+                            "settings_local_network_access", this::showLocalNetworkPermissionDialog);
+                }
                 addJellyfinConnectionSettings(page, isTelevision);
                 addAuthConnectionSettings(page, isTelevision, profile);
                 break;
@@ -25761,6 +25776,47 @@ public final class OrbitShellActivity extends Activity implements
                     worker.start();
                 })
                 .show();
+    }
+
+    private boolean requiresLocalNetworkPermission() {
+        return Build.VERSION.SDK_INT >= 37 && getApplicationInfo().targetSdkVersion >= 37;
+    }
+
+    private boolean hasLocalNetworkPermission() {
+        return !requiresLocalNetworkPermission() || checkSelfPermission(LOCAL_NETWORK_PERMISSION)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void showLocalNetworkPermissionDialog() {
+        if (!requiresLocalNetworkPermission()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Local network access")
+                .setMessage("Allow Orbit to reach local servers and devices, such as Jellyfin. Installed extensions share this permission. Only grant it if you trust your extensions. Public internet access does not need this permission.")
+                .setNegativeButton("Cancel", null)
+                .setNeutralButton("Android settings", (dialog, which) -> {
+                    try {
+                        startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", getPackageName(), null)));
+                    } catch (RuntimeException unavailable) {
+                        android.widget.Toast.makeText(this, "Open Android Settings to manage Orbit permissions.",
+                                android.widget.Toast.LENGTH_LONG).show();
+                    }
+                })
+                .setPositiveButton(hasLocalNetworkPermission() ? "OK" : "Allow", (dialog, which) -> {
+                    if (!hasLocalNetworkPermission()) {
+                        requestPermissions(new String[]{LOCAL_NETWORK_PERMISSION}, REQUEST_LOCAL_NETWORK);
+                    }
+                })
+                .show();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_LOCAL_NETWORK && shellState != null && !archiveRecoveryScreenActive) {
+            pendingFocusTag = "settings_local_network_access";
+            render();
+        }
     }
 
     private void addJellyfinConnectionSettings(LinearLayout page, boolean television) {
@@ -28312,17 +28368,31 @@ public final class OrbitShellActivity extends Activity implements
 
     private void launchLocalPluginUpdatePicker(CloudStreamExtensionManager.InstalledPlugin plugin) {
         if (plugin == null || extensionOperationBusy) return;
-        Intent open = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        // The plugin update is a one-time import, not an ongoing document link.
+        // Many TVs ship without DocumentsUI; GET_CONTENT permits a compatible file manager.
+        Intent open = new Intent(isTelevision ? Intent.ACTION_GET_CONTENT : Intent.ACTION_OPEN_DOCUMENT);
         open.addCategory(Intent.CATEGORY_OPENABLE);
-        open.setType("*/*");
+        open.setType(isTelevision ? "application/*" : "*/*");
+        open.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         pendingLocalPluginUpdate = plugin;
         try {
-            startActivityForResult(open, REQUEST_LOCAL_PLUGIN_UPDATE);
+            startActivityForResult(isTelevision ? Intent.createChooser(open, "Choose CS3 archive") : open,
+                    REQUEST_LOCAL_PLUGIN_UPDATE);
+            return;
+        } catch (android.content.ActivityNotFoundException unavailable) {
+            open.setAction(isTelevision ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_GET_CONTENT);
+            try {
+                startActivityForResult(open, REQUEST_LOCAL_PLUGIN_UPDATE);
+                return;
+            } catch (RuntimeException fallbackUnavailable) {
+                // Both picker actions are unavailable.
+            }
         } catch (RuntimeException unavailable) {
-            pendingLocalPluginUpdate = null;
-            extensionOperationStatus = "Orbit could not open a file picker for the CS3 update.";
-            render();
+            // Do not attempt another picker after an explicit platform security failure.
         }
+        pendingLocalPluginUpdate = null;
+        extensionOperationStatus = "No compatible file picker is available. Install or enable a trusted file manager and try again.";
+        render();
     }
 
     private void confirmLocalPluginUpdateImport(CloudStreamExtensionManager.InstalledPlugin plugin,

@@ -13,4 +13,14 @@
     <string name="player_source_and_subtitle_caption">%1$s%2$s</string>
     <string name="player_next_episode_prompt">Next · %1$s</string>
     <string name="player_speed_value">Speed %1$s</string>
+    <string name="player_skip_loading_count">Skip Loading (%1$d)</string>
+    <string name="player_initial_seek_time" translatable="false">0:00</string>
+    <plurals name="player_tv_discovery_links_found">
+        <item quantity="one">%d link found  •  scanning provider</item>
+        <item quantity="other">%d links found  •  scanning provider</item>
+    </plurals>
+    <plurals name="player_tv_discovery_scanning">
+        <item quantity="one">Scanning…  •  %d link</item>
+        <item quantity="other">Scanning…  •  %d links</item>
+    </plurals>
 </resources>

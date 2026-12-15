@@ -65,7 +65,7 @@ import static org.junit.Assert.assertTrue;
 /** Drives real Orbit Jellyfin UI and ExoPlayer against an isolated HTTPS test server. */
 @RunWith(AndroidJUnit4.class)
 public final class JellyfinUiPlayerInstrumentationTest {
-    private static final String TARGET_PACKAGE = "com.auras.orbit.meta";
+    private static final String TARGET_PACKAGE = "com.auras.orbit.queuerender";
     private static final String PROFILE_PREFERENCES = "orbit_shell_local_profiles_v1";
     private static final String PROFILES_JSON_KEY = "profiles_json";
     private static final String ACTIVE_PROFILE_KEY = "active_profile_id";
@@ -405,7 +405,7 @@ public final class JellyfinUiPlayerInstrumentationTest {
             InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
             awaitExact("Pause playback", UI_WAIT_MS);
         }
-        awaitExact("≋  Sources · 1", UI_WAIT_MS);
+        awaitExact(television ? "≋  Sources · 1" : "Sources · 1", UI_WAIT_MS);
         SystemClock.sleep(350L);
         capture("player-playing");
         assertTrue("Replay is exercised after playback has advanced beyond one second",
@@ -446,22 +446,22 @@ public final class JellyfinUiPlayerInstrumentationTest {
             clickExact("Fill");
             awaitExact("Zoom", UI_WAIT_MS);
         } else {
-        clickExact("Player settings");
-        awaitExact("Playback settings", UI_WAIT_MS);
-        awaitExact("Playback speed", UI_WAIT_MS);
-        awaitExact("Screen fit", UI_WAIT_MS);
-        SystemClock.sleep(400L);
-        System.out.println("JELLYFIN_PLAYER_SETTINGS_WINDOWS device=" + (television ? "tv" : "phone")
-                + " " + describeSettingsWindowRoots());
-        capture("player-settings");
-        assertPlaybackSettingsGeometry();
-        clickExact("1×");
-        clickExact("1.5×");
-        awaitExact("1.5×", UI_WAIT_MS);
-        clickExact("Fit");
-        clickExact("Zoom");
-        awaitExact("Zoom", UI_WAIT_MS);
-        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            assertEquals("phone player removes the settings button", null,
+                    findExact("Player settings"));
+            clickExact("1×");
+            awaitExact("1.25×", UI_WAIT_MS);
+            clickExact("1.25×");
+            awaitExact("1.5×", UI_WAIT_MS);
+            clickExact("Fit");
+            awaitExact("Fill", UI_WAIT_MS);
+            clickExact("Fill");
+            awaitExact("Zoom", UI_WAIT_MS);
+            clickExact("Move subtitles later by 0.25 seconds");
+            awaitExact("Subtitle delay, +0.25 seconds", UI_WAIT_MS);
+            clickExact("Move subtitles earlier by 0.25 seconds");
+            awaitExact("Subtitle delay, at video timing", UI_WAIT_MS);
+            SystemClock.sleep(300L);
+            capture("player-inline-controls");
         }
 
         CapturedRequest progress = awaitProgressAdvancingBeyond(
@@ -509,6 +509,89 @@ public final class JellyfinUiPlayerInstrumentationTest {
                 + " events=started,progress,stopped screenshots=" + screenshotNames());
     }
 
+    @Test public void phoneSeriesToolbarContainsDynamicLabelsAndPreservesTitleSpace() throws Exception {
+        org.junit.Assume.assumeFalse("phone toolbar is handheld-only", television);
+        shellActivity = startNormalOrbitShell();
+        TestPlaybackObserver observer = new TestPlaybackObserver();
+        String observerKey = OrbitPlayerActivity.registerPlaybackObserver(observer);
+        OrbitPlayerActivity activity = null;
+        try {
+            String title = "Dexter: Resurrection — Long Series Fixture";
+            PlaybackRequest.MediaMetadata media = new PlaybackRequest.MediaMetadata(
+                    "phone-toolbar-series", "fixture", title, "Series", "2026", "", "");
+            ArrayList<PlaybackRequest.Source> sources = new ArrayList<>();
+            for (int i=0; i<123; i++) {
+                sources.add(new PlaybackRequest.Source("toolbar-source-"+i,
+                        "Synthetic source "+i, fixture.directMp4Url(), "video/mp4",
+                        Collections.emptyMap(), Collections.emptyList()));
+            }
+            PlaybackRequest.QueueItem next = new PlaybackRequest.QueueItem("toolbar-next", media,
+                    new PlaybackRequest.EpisodeMetadata("toolbar-e2", "A second episode",1,2),
+                    Collections.singletonList(sources.get(0)),sources.get(0).id,Collections.emptyList());
+            PlaybackRequest request = new PlaybackRequest(fixtureProfileId, observerKey, media,
+                    new PlaybackRequest.EpisodeMetadata("toolbar-e1","A Beating Heart — Long Episode Fixture",1,1),
+                    sources,sources.get(0).id,Collections.emptyList(),Collections.singletonList(next),0L);
+            activity = startDirectFixturePlayer(request);
+            assertTrue("synthetic series plays",observer.awaitStarted(UI_WAIT_MS));
+            awaitSnapshotState(observer,true,UI_WAIT_MS);
+            clickExact("Pause playback");
+            awaitSnapshotState(observer,false,UI_WAIT_MS);
+            awaitExact("Sources · 123",UI_WAIT_MS);
+            clickExact("1×");
+            awaitExact("1.25×",UI_WAIT_MS);
+            clickExact("Screen fit is Fit. Tap to cycle screen fit.");
+            awaitExact("Screen fit is Fill. Tap to cycle screen fit.",UI_WAIT_MS);
+            clickExact("Move subtitles earlier by 0.25 seconds");
+            awaitExact("Subtitle delay, −0.25 seconds",UI_WAIT_MS);
+            OrbitPlayerActivity current = activity;
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+                for (String field : new String[]{"sourcesButton","captionsButton","phonePlaybackSpeedButton",
+                        "phoneScreenFitButton","pictureInPictureButton"}) {
+                    android.widget.TextView button = (android.widget.TextView) toolbarField(current,field);
+                    if (button == null) continue;
+                    assertTrue(field+" touch target height",button.getHeight()>=dpPixels(48));
+                    assertTrue(field+" touch target width",button.getWidth()>=dpPixels(48));
+                    assertTrue(field+" left padding survives background replacement",
+                            button.getPaddingLeft()>=dpPixels(6));
+                    assertTrue(field+" right padding survives background replacement",
+                            button.getPaddingRight()>=dpPixels(6));
+                    if (button.getText().length()>0) {
+                        float textWidth=button.getPaint().measureText(button.getText().toString());
+                        assertTrue(field+" text and compound icon fit with padding",
+                                textWidth<=button.getWidth()-button.getCompoundPaddingLeft()
+                                        -button.getCompoundPaddingRight()+1);
+                    }
+                }
+                android.widget.TextView titleView=(android.widget.TextView)toolbarField(current,"titleView");
+                android.widget.TextView episodeView=(android.widget.TextView)toolbarField(current,"episodeView");
+                assertTrue("title has meaningful reserved width",titleView.getWidth()>=dpPixels(150));
+                android.widget.LinearLayout header=(android.widget.LinearLayout)toolbarField(current,"topBar");
+                assertEquals("single-row on the 923dp phone",android.widget.LinearLayout.HORIZONTAL,header.getOrientation());
+                assertTrue("episode has meaningful reserved width",episodeView.getWidth()>=dpPixels(150));
+                assertNotNull("Next episode is present",toolbarField(current,"nextEpisodeButton"));
+                android.widget.TextView delay=(android.widget.TextView)toolbarField(current,"phoneSubtitleDelayValue");
+                assertTrue("timing value reserves largest signed number",
+                        delay.getWidth()>=delay.getPaint().measureText("−10.00s")+dpPixels(10));
+            });
+            SystemClock.sleep(2200L);
+            capture("icon-series-toolbar");
+        } finally {
+            finishTestPlayer(activity);
+            OrbitPlayerActivity.unregisterPlaybackObserver(observerKey);
+        }
+    }
+
+    private Object toolbarField(OrbitPlayerActivity activity,String name) {
+        try {
+            java.lang.reflect.Field field=OrbitPlayerActivity.class.getDeclaredField(name);
+            field.setAccessible(true);
+            return field.get(activity);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(name,error);
+        }
+    }
+
     @Test public void directHeaderlessMp4ScrubShowsFramesAndClearsThemOnRelease() throws Exception {
         org.junit.Assume.assumeFalse("seek-frame preview is phone-only", television);
         shellActivity = startNormalOrbitShell();
@@ -529,6 +612,18 @@ public final class JellyfinUiPlayerInstrumentationTest {
             awaitSnapshotState(observer, false, UI_WAIT_MS);
 
             Rect timeline = visibleBounds("Playback timeline");
+            Rect screen = playerWindowBounds(UI_WAIT_MS);
+            Rect play = visibleBounds("Resume playback");
+            Rect rewind = visibleBounds("Rewind 10 seconds");
+            Rect forward = visibleBounds("Forward 10 seconds");
+            assertTrue("transport is centered horizontally",
+                    Math.abs(play.centerX() - screen.centerX()) <= dpPixels(2));
+            assertTrue("transport is symmetric",
+                    Math.abs((play.centerX() - rewind.centerX()) - (forward.centerX() - play.centerX()))
+                            <= dpPixels(2));
+            assertTrue("timeline is close to the bottom edge",
+                    screen.bottom - timeline.bottom <= dpPixels(24));
+            capture("redesigned-player");
             int y = timeline.centerY();
             float firstTargetX = timeline.left + Math.round(timeline.width() * 0.25f);
             float secondTargetX = timeline.left + Math.round(timeline.width() * 0.72f);
@@ -538,6 +633,10 @@ public final class JellyfinUiPlayerInstrumentationTest {
             injectMotionEvent(MotionEvent.ACTION_MOVE, firstTargetX, y, downTime,
                     SystemClock.uptimeMillis() + 20L, "first seek-preview target");
             AccessibilityNodeInfo firstFrame = awaitExact("Video frame at seek target", UI_WAIT_MS);
+            Rect firstPreview = awaitExpandedPhonePreview(UI_WAIT_MS);
+            assertTrue("preview follows first seek position", Math.abs(firstPreview.centerX() - firstTargetX) <= dpPixels(20));
+            assertTrue("preview stays above timeline", firstPreview.bottom <= timeline.top);
+            capture("redesigned-seek-preview");
             String firstTargetTime = previewTargetTime(firstFrame);
             assertFalse("the first frame exposes a target-time label", firstTargetTime.isEmpty());
 
@@ -548,7 +647,9 @@ public final class JellyfinUiPlayerInstrumentationTest {
             String secondTargetTime = awaitDifferentPreviewTargetTime(firstTargetTime, UI_WAIT_MS);
             assertFalse("moving the scrubber changes the displayed seek target",
                     firstTargetTime.equals(secondTargetTime));
-            awaitExact("Video frame at seek target", UI_WAIT_MS);
+            Rect secondPreview = awaitExpandedPhonePreview(UI_WAIT_MS);
+            assertTrue("preview moves with the scrubber", secondPreview.centerX() > firstPreview.centerX());
+            assertTrue("preview remains inside the phone window", screen.contains(secondPreview));
 
             long upTime = Math.max(SystemClock.uptimeMillis(), secondMoveTime + 20L);
             injectMotionEvent(MotionEvent.ACTION_UP, secondTargetX, y, downTime, upTime,
@@ -574,8 +675,8 @@ public final class JellyfinUiPlayerInstrumentationTest {
             float leftGestureX = playerBounds.left + playerBounds.width() * 0.20f;
             float gestureY = playerBounds.top + playerBounds.height() * 0.50f;
             injectDoubleTap(leftGestureX, gestureY, "left-side rewind gesture");
-            PlaybackSnapshot rewound = awaitSnapshotPositionAtMost(observer,
-                    beforeDoubleTap.positionMs - 9_000L, UI_WAIT_MS);
+            PlaybackSnapshot rewound = awaitPausedPositionNear(observer,
+                    Math.max(0L, beforeDoubleTap.positionMs - 10_000L), UI_WAIT_MS);
             assertNotNull("left-side double-tap moves playback backward", rewound);
             assertTrue("left-side double-tap rewinds approximately ten seconds",
                     Math.abs((beforeDoubleTap.positionMs - rewound.positionMs) - 10_000L) <= 1_500L);
@@ -586,8 +687,8 @@ public final class JellyfinUiPlayerInstrumentationTest {
             float rightGestureX = playerBounds.left + playerBounds.width() * 0.80f;
             gestureY = playerBounds.top + playerBounds.height() * 0.50f;
             injectDoubleTap(rightGestureX, gestureY, "right-side advance gesture");
-            PlaybackSnapshot advanced = awaitSnapshotPosition(observer,
-                    rewound.positionMs + 9_000L, UI_WAIT_MS);
+            PlaybackSnapshot advanced = awaitPausedPositionNear(observer,
+                    Math.min(ready.durationMs, rewound.positionMs + 10_000L), UI_WAIT_MS);
             assertNotNull("right-side double-tap moves playback forward", advanced);
             assertTrue("right-side double-tap advances approximately ten seconds",
                     Math.abs((advanced.positionMs - rewound.positionMs) - 10_000L) <= 1_500L);
@@ -1011,9 +1112,13 @@ public final class JellyfinUiPlayerInstrumentationTest {
                     observer.awaitStarted(UI_WAIT_MS));
             awaitSnapshotDuration(observer, UI_WAIT_MS);
             awaitExact("Skip intro", UI_WAIT_MS);
-            clickExact("Pause playback");
+            AccessibilityNodeInfo initialPlayControl = awaitActualTvFocus(
+                    playerActivity, "Pause playback");
+            assertTrue("TV player initially focuses Play/Pause", initialPlayControl.isFocused());
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(
+                    KeyEvent.KEYCODE_DPAD_CENTER);
             PlaybackSnapshot paused = awaitSnapshotState(observer, false, UI_WAIT_MS);
-            assertNotNull("the playback is paused before activating Skip intro", paused);
+            assertNotNull("D-pad Center pauses playback before activating Skip intro", paused);
 
             java.lang.reflect.Field playField = OrbitPlayerActivity.class.getDeclaredField("playPauseButton");
             java.lang.reflect.Field promptField = OrbitPlayerActivity.class.getDeclaredField("promptButton");
@@ -1043,11 +1148,48 @@ public final class JellyfinUiPlayerInstrumentationTest {
                     "accessible Play/Pause reports restored focus");
 
             InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(
+                    KeyEvent.KEYCODE_DPAD_RIGHT);
+            PlaybackSnapshot firstForward = awaitSnapshotPosition(observer,
+                    skippedPaused.positionMs + 9_000L, UI_WAIT_MS);
+            assertNotNull("Right immediately seeks forward by about ten seconds while paused",
+                    firstForward);
+            assertFalse("a forward seek preserves paused playback", firstForward.isPlaying);
+
+            dispatchTvDpadRepeat(playerActivity, KeyEvent.KEYCODE_DPAD_RIGHT, 1);
+            PlaybackSnapshot heldForward = awaitSnapshotPosition(observer,
+                    firstForward.positionMs + 9_000L, UI_WAIT_MS);
+            assertNotNull("a held Right repeat applies another ten-second seek", heldForward);
+            assertFalse("held seeking preserves paused playback", heldForward.isPlaying);
+
+            dispatchTvDpadRepeat(playerActivity, KeyEvent.KEYCODE_DPAD_LEFT, 1);
+            PlaybackSnapshot heldRewind = awaitSnapshotPositionAtMost(observer,
+                    heldForward.positionMs - 9_000L, UI_WAIT_MS);
+            assertNotNull("a held Left repeat immediately seeks back by about ten seconds",
+                    heldRewind);
+            assertFalse("held rewind preserves paused playback", heldRewind.isPlaying);
+            awaitConfirmedInputFocus(playView, "Resume playback",
+                    "linked transport keeps focus on Play/Pause while seeking");
+
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(
                     KeyEvent.KEYCODE_DPAD_CENTER);
             PlaybackSnapshot resumed = awaitSnapshotState(observer, true, UI_WAIT_MS);
             assertNotNull("D-pad center on restored Play/Pause resumes the episode", resumed);
-            System.out.println("JELLYFIN_TV_SKIP_FOCUS_ACCEPTED pausedPosition="
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(
+                    KeyEvent.KEYCODE_DPAD_LEFT);
+            PlaybackSnapshot playingRewind = awaitSnapshotPositionAtMost(observer,
+                    resumed.positionMs - 9_000L, UI_WAIT_MS);
+            assertNotNull("Left immediately seeks back by about ten seconds while playing",
+                    playingRewind);
+            PlaybackSnapshot rewoundPlaying = awaitSnapshotState(observer, true, UI_WAIT_MS);
+            assertNotNull("playback resumes after the rewind", rewoundPlaying);
+            awaitConfirmedInputFocus(playView, "Pause playback",
+                    "linked transport keeps focus on Play/Pause after a playing seek");
+            System.out.println("JELLYFIN_TV_LINKED_TRANSPORT_ACCEPTED pausedPosition="
                     + paused.positionMs + " skippedPosition=" + skippedPaused.positionMs
+                    + " firstForward=" + firstForward.positionMs
+                    + " heldForward=" + heldForward.positionMs
+                    + " heldRewind=" + heldRewind.positionMs
+                    + " playingRewind=" + playingRewind.positionMs
                     + " focusRestored=true resumed=" + resumed.isPlaying);
         } finally {
             finishTestPlayer(playerActivity);
@@ -1466,9 +1608,20 @@ public final class JellyfinUiPlayerInstrumentationTest {
     }
 
     private void injectDoubleTap(float x, float y, String targetName) {
-        injectTap(x, y, targetName + " first tap");
-        SystemClock.sleep(80L);
-        injectTap(x, y, targetName + " second tap");
+        // Queue the input rather than waiting for a rendered frame after each event.
+        // Frame synchronization can stretch a synthetic double tap into two single taps.
+        for (int tap=0;tap<2;tap++) {
+            long downTime=SystemClock.uptimeMillis();
+            for (int action : new int[]{MotionEvent.ACTION_DOWN,MotionEvent.ACTION_UP}) {
+                MotionEvent event=MotionEvent.obtain(downTime,SystemClock.uptimeMillis(),action,x,y,0);
+                event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                try {
+                    assertTrue("double-tap input queued: "+targetName,ui.injectInputEvent(event,false));
+                } finally { event.recycle(); }
+                if (action==MotionEvent.ACTION_DOWN) SystemClock.sleep(30L);
+            }
+            if(tap==0) SystemClock.sleep(80L);
+        }
     }
 
     private PlaybackSnapshot awaitSnapshotDuration(TestPlaybackObserver observer, long timeoutMs) {
@@ -1504,6 +1657,20 @@ public final class JellyfinUiPlayerInstrumentationTest {
         return null;
     }
 
+    /** A seek may publish intermediate progress; require the settled paused target. */
+    private PlaybackSnapshot awaitPausedPositionNear(TestPlaybackObserver observer,
+            long targetMs, long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        do {
+            PlaybackSnapshot snapshot = observer.latest.get();
+            if (snapshot != null && !snapshot.isPlaying
+                    && Math.abs(snapshot.positionMs - targetMs) <= 1_500L) return snapshot;
+            SystemClock.sleep(80L);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("Paused seek did not settle near " + targetMs
+                + ". Latest=" + describeSnapshot(observer.latest.get()));
+    }
+
     private PlaybackSnapshot awaitSnapshotPositionAtMost(TestPlaybackObserver observer,
             long maximumPositionMs, long timeoutMs) {
         long deadline = SystemClock.elapsedRealtime() + timeoutMs;
@@ -1515,9 +1682,37 @@ public final class JellyfinUiPlayerInstrumentationTest {
         return null;
     }
 
+    private void dispatchTvDpadRepeat(OrbitPlayerActivity activity, int keyCode, int repeatCount) {
+        long eventTime = SystemClock.uptimeMillis();
+        KeyEvent event = new KeyEvent(eventTime, eventTime, KeyEvent.ACTION_DOWN,
+                keyCode, repeatCount);
+        AtomicReference<Boolean> handled = new AtomicReference<>(false);
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() ->
+                handled.set(activity.dispatchKeyEvent(event)));
+        assertTrue("TV transport handles repeated D-pad key " + keyCode
+                + " at repeat " + repeatCount, handled.get());
+    }
+
     private static String describeSnapshot(PlaybackSnapshot snapshot) {
         return snapshot == null ? "<none>" : "positionMs=" + snapshot.positionMs
                 + " durationMs=" + snapshot.durationMs + " isPlaying=" + snapshot.isPlaying;
+    }
+
+    private Rect awaitExpandedPhonePreview(long timeoutMs) {
+        long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+        Rect bounds = new Rect();
+        while (SystemClock.elapsedRealtime() < deadline) {
+            AccessibilityNodeInfo frame = findExact("Video frame at seek target");
+            if (frame != null) {
+                frame.getBoundsInScreen(bounds);
+                if (bounds.height() >= dpPixels(88)) {
+                    SystemClock.sleep(120L);
+                    return bounds;
+                }
+            }
+            SystemClock.sleep(40L);
+        }
+        throw new AssertionError("phone seek thumbnail did not expand: " + bounds);
     }
 
     private String previewTargetTime(AccessibilityNodeInfo frameNode) {
@@ -1723,7 +1918,7 @@ public final class JellyfinUiPlayerInstrumentationTest {
                     findExact("Rewind 10 seconds"));
             assertEquals("TV removes the visible center forward control", null,
                     findExact("Forward 10 seconds"));
-            assertTrue("TV timeline Play/Pause remains actionable and focusable",
+            assertTrue("TV Play/Pause remains actionable and focusable",
                     playPauseNode.isClickable() && playPauseNode.isFocusable());
             float controlDensity = target.getResources().getDisplayMetrics().density;
             float playPauseWidthDp = playPause.width() / controlDensity;
@@ -1746,17 +1941,26 @@ public final class JellyfinUiPlayerInstrumentationTest {
             Rect forward = visibleBounds("↷\n10");
             AccessibilityNodeInfo rewindNode = awaitExact("Rewind 10 seconds", UI_WAIT_MS);
             AccessibilityNodeInfo forwardNode = awaitExact("Forward 10 seconds", UI_WAIT_MS);
-            int sideTransport = dpPixels(76);
-            int mainTransport = dpPixels(104);
+            int sideTransport = dpPixels(52);
+            int mainTransport = dpPixels(64);
             System.out.println("JELLYFIN_PLAYER_CENTER_BOUNDS device=phone rewind="
                     + rewind.toShortString() + " playPause=" + playPause.toShortString()
                     + " forward=" + forward.toShortString());
+            assertTrue("Phone rewind circle is 52dp square within 1dp",
+                    Math.abs(rewind.width() - sideTransport) <= dpPixels(1)
+                            && Math.abs(rewind.height() - sideTransport) <= dpPixels(1));
+            assertTrue("Phone Play/Pause circle is 64dp square within 1dp",
+                    Math.abs(playPause.width() - mainTransport) <= dpPixels(1)
+                            && Math.abs(playPause.height() - mainTransport) <= dpPixels(1));
+            assertTrue("Phone forward circle is 52dp square within 1dp",
+                    Math.abs(forward.width() - sideTransport) <= dpPixels(1)
+                            && Math.abs(forward.height() - sideTransport) <= dpPixels(1));
             recordControlSize("rewind", rewind, sideTransport);
             recordControlSize("play/pause", playPause, mainTransport);
             recordControlSize("forward", forward, sideTransport);
-            int expectedCenterOffset = dpPixels(16f);
+            int expectedCenterOffset = 0;
             int observedCenterOffset = playPause.centerX() - screen.centerX();
-            recordMockup("phone center transport group keeps its established offset",
+            recordMockup("phone center transport group is centered on the screen",
                     Math.abs(observedCenterOffset - expectedCenterOffset) <= dpPixels(2),
                     "playPauseCenterX=" + playPause.centerX()
                             + " screenCenterX=" + screen.centerX()
@@ -1779,10 +1983,10 @@ public final class JellyfinUiPlayerInstrumentationTest {
         }
 
         Rect title = visibleBounds("Amber Sky");
-        Rect sources = visibleBounds("≋  Sources · 1");
-        Rect tracks = visibleBounds("♫  Tracks");
-        Rect options = visibleBounds(television ? "Subs 0.00s" : "Player settings");
-        int actionHeight = dpPixels(television ? 33 : 54);
+        Rect sources = visibleBounds(television ? "≋  Sources · 1" : "Sources · 1");
+        Rect tracks = visibleBounds(television ? "♫  Tracks" : "Tracks");
+        Rect options = visibleBounds(television ? "Subs 0.00s" : "1×");
+        int actionHeight = dpPixels(television ? 33 : 48);
         recordMockup("Source and Tracks action heights match the scaled mockup",
                 Math.abs(sources.height() - actionHeight) <= 1
                         && Math.abs(tracks.height() - actionHeight) <= 1,
@@ -1838,12 +2042,82 @@ public final class JellyfinUiPlayerInstrumentationTest {
                     Math.abs(elapsedTextSizeSp - 8f) <= 0.1f,
                     "textSizeSp=" + elapsedTextSizeSp + " slot=" + timeBounds.toShortString());
         } else {
+            Rect captions = visibleBounds("Captions off");
+            Rect fit = visibleBounds("Fit");
+            Rect subtitleDelay = visibleBounds("0.00s");
+            AccessibilityNodeInfo speedNode = awaitExact("1×", UI_WAIT_MS);
+            AccessibilityNodeInfo fitNode = awaitExact("Fit", UI_WAIT_MS);
+            AccessibilityNodeInfo decreaseDelayNode = awaitExact(
+                    "Move subtitles earlier by 0.25 seconds", UI_WAIT_MS);
+            AccessibilityNodeInfo increaseDelayNode = awaitExact(
+                    "Move subtitles later by 0.25 seconds", UI_WAIT_MS);
+            AccessibilityNodeInfo subtitleDelayNode = awaitExact(
+                    "Subtitle delay, at video timing", UI_WAIT_MS);
+            AccessibilityNodeInfo orbitMarkNode = awaitExact("Auras Orbit", UI_WAIT_MS);
+            Rect orbitMark = new Rect();
+            orbitMarkNode.getBoundsInScreen(orbitMark);
+            AccessibilityNodeInfo sourcesNode = awaitExact("Sources · 1", UI_WAIT_MS);
+            AccessibilityNodeInfo captionsNode = awaitExact("Captions off", UI_WAIT_MS);
+            AccessibilityNodeInfo tracksNode = awaitExact("Tracks", UI_WAIT_MS);
+            AccessibilityNodeInfo subtitleDelayDecreaseNode = awaitExact(
+                    "Move subtitles earlier by 0.25 seconds", UI_WAIT_MS);
+            AccessibilityNodeInfo subtitleDelayIncreaseNode = awaitExact(
+                    "Move subtitles later by 0.25 seconds", UI_WAIT_MS);
+            AccessibilityNodeInfo pictureInPictureNode = findExact("Enter picture-in-picture");
+            assertPhoneTouchTargetAtLeast48dp("Sources", sourcesNode);
+            assertPhoneTouchTargetAtLeast48dp("Captions", captionsNode);
+            assertPhoneTouchTargetAtLeast48dp("Tracks", tracksNode);
+            assertPhoneTouchTargetAtLeast48dp("Playback speed", speedNode);
+            assertPhoneTouchTargetAtLeast48dp("Screen fit", fitNode);
+            assertPhoneTouchTargetAtLeast48dp("Subtitle delay earlier", subtitleDelayDecreaseNode);
+            assertPhoneTouchTargetAtLeast48dp("Subtitle delay later", subtitleDelayIncreaseNode);
+            if (pictureInPictureNode != null) {
+                assertPhoneTouchTargetAtLeast48dp("Picture-in-picture", pictureInPictureNode);
+            }
+            recordMockup("Phone topbar contains the visible Auras Orbit mark",
+                    !orbitMark.isEmpty()
+                            && Math.abs(orbitMark.width() - dpPixels(42)) <= dpPixels(2)
+                            && Math.abs(orbitMark.height() - dpPixels(42)) <= dpPixels(2),
+                    "mark=" + orbitMark.toShortString());
+            assertEquals("Phone player removes the Settings action", null,
+                    findExact("Player settings"));
+            recordMockup("phone playback speed, screen fit, and subtitle delay are directly actionable",
+                    speedNode.isClickable() && speedNode.isFocusable()
+                            && fitNode.isClickable() && fitNode.isFocusable()
+                            && decreaseDelayNode.isClickable() && increaseDelayNode.isClickable()
+                            && "Subtitle delay, at video timing".contentEquals(
+                                    subtitleDelayNode.getContentDescription()),
+                    "speed=" + speedNode.isClickable() + "/" + speedNode.isFocusable()
+                            + " fit=" + fitNode.isClickable() + "/" + fitNode.isFocusable()
+                            + " delayDecrease=" + decreaseDelayNode.isClickable()
+                            + " delayIncrease=" + increaseDelayNode.isClickable()
+                            + " delay=" + subtitleDelayNode.getText());
+            recordMockup("phone playback action touch targets are at least 48dp",
+                    hasAtLeast48dp(sourcesNode) && hasAtLeast48dp(captionsNode)
+                            && hasAtLeast48dp(tracksNode) && hasAtLeast48dp(speedNode)
+                            && hasAtLeast48dp(fitNode)
+                            && hasAtLeast48dp(subtitleDelayDecreaseNode)
+                            && hasAtLeast48dp(subtitleDelayIncreaseNode)
+                            && (pictureInPictureNode == null
+                                || hasAtLeast48dp(pictureInPictureNode)),
+                    "sources=" + nodeBounds(sourcesNode).toShortString()
+                            + " captions=" + nodeBounds(captionsNode).toShortString()
+                            + " tracks=" + nodeBounds(tracksNode).toShortString()
+                            + " speed=" + nodeBounds(speedNode).toShortString()
+                            + " fit=" + nodeBounds(fitNode).toShortString()
+                            + " delay−=" + nodeBounds(subtitleDelayDecreaseNode).toShortString()
+                            + " delay+=" + nodeBounds(subtitleDelayIncreaseNode).toShortString()
+                            + (pictureInPictureNode == null ? " pip=unavailable"
+                                : " pip=" + nodeBounds(pictureInPictureNode).toShortString()));
             Rect rightActionGroup = new Rect(sources);
             rightActionGroup.union(tracks);
+            rightActionGroup.union(captions);
             rightActionGroup.union(options);
-            int freeLaneLeft = replay.right + dpPixels(10);
-            int freeLaneRight = rightActionGroup.left - dpPixels(3);
-            int freeLaneCenter = (freeLaneLeft + freeLaneRight) / 2;
+            rightActionGroup.union(fit);
+            rightActionGroup.union(subtitleDelay);
+            int freeLaneLeft = orbitMark.right + dpPixels(8);
+            int freeLaneRight = rightActionGroup.top >= title.bottom
+                    ? screen.right - dpPixels(3) : rightActionGroup.left - dpPixels(3);
             Rect freeLane = new Rect(freeLaneLeft, title.top, freeLaneRight, title.bottom);
             Bitmap titleScreenshot = ui.takeScreenshot();
             assertNotNull("player screenshot is available to measure rendered title ink", titleScreenshot);
@@ -1854,42 +2128,45 @@ public final class JellyfinUiPlayerInstrumentationTest {
             } finally {
                 titleScreenshot.recycle();
             }
-            float titleInkCenterX = titleInk.isEmpty()
-                    ? Float.NaN : (titleInk.left + titleInk.right) / 2f;
-            int titleInkCenterTolerance = dpPixels(3);
+            assertTrue("phone title begins beside the Auras mark and stays clear of right actions",
+                    !titleInk.isEmpty()
+                            && titleInk.left >= orbitMark.right + dpPixels(3)
+                            && Math.abs(titleInk.left - freeLane.left) <= dpPixels(3)
+                            && titleInk.right <= freeLaneRight
+                            && titleInk.right <= freeLane.right);
             System.out.println("JELLYFIN_PLAYER_PHONE_TITLE_INK lane=" + freeLane.toShortString()
                     + " renderedInk=" + titleInk.toShortString()
-                    + " inkCenterX=" + titleInkCenterX
-                    + " laneCenterX=" + freeLaneCenter);
-            recordMockup("phone rendered title ink is centered in the free lane between navigation and actions",
+                    + " logo=" + orbitMark.toShortString()
+                    + " rightActions=" + rightActionGroup.toShortString());
+            recordMockup("phone rendered title follows the Auras mark and stays clear of right actions",
                     !titleInk.isEmpty()
-                            && titleInk.left >= freeLane.left
-                            && titleInk.right <= freeLane.right
-                            && Math.abs(titleInkCenterX - freeLaneCenter) <= titleInkCenterTolerance,
-                    "renderedInk=" + titleInk.toShortString()
-                            + " lane=" + freeLane.toShortString()
-                            + " inkCenterX=" + titleInkCenterX
-                            + " laneCenterX=" + freeLaneCenter
-                            + " replay=" + replay.toShortString()
-                            + " rightActions=" + rightActionGroup.toShortString());
-            recordMockup("phone rendered title ink follows Back/Replay before top actions",
-                    !titleInk.isEmpty() && titleInk.left >= freeLane.left
+                            && titleInk.left >= orbitMark.right + dpPixels(3)
+                            && Math.abs(titleInk.left - freeLane.left) <= dpPixels(3)
+                            && titleInk.right <= freeLaneRight
                             && titleInk.right <= freeLane.right,
                     "renderedInk=" + titleInk.toShortString()
-                            + " lane=" + freeLane.toShortString());
-            recordMockup("phone Sources, Tracks, and Player settings stay ordered across the top-right",
-                    sources.left < tracks.left && tracks.left < options.left
+                            + " lane=" + freeLane.toShortString()
+                            + " logo=" + orbitMark.toShortString()
+                            + " rightActions=" + rightActionGroup.toShortString());
+            recordMockup("phone Sources, captions, Tracks, speed, fit, and subtitle delay stay ordered across the top-right",
+                    sources.left < captions.left && captions.left < tracks.left
+                            && tracks.left < options.left && options.left < fit.left
+                            && fit.left < subtitleDelay.left
                             && Math.abs(sources.top - tracks.top) <= dpPixels(12)
-                            && Math.abs(tracks.top - options.top) <= dpPixels(12),
-                    "sources=" + sources.toShortString() + " tracks=" + tracks.toShortString()
-                            + " options=" + options.toShortString());
+                            && Math.abs(tracks.top - options.top) <= dpPixels(12)
+                            && Math.abs(options.top - fit.top) <= dpPixels(12)
+                            && Math.abs(fit.top - subtitleDelay.top) <= dpPixels(12),
+                    "sources=" + sources.toShortString() + " captions=" + captions.toShortString()
+                            + " tracks=" + tracks.toShortString() + " speed=" + options.toShortString()
+                            + " fit=" + fit.toShortString()
+                            + " subtitleDelay=" + subtitleDelay.toShortString());
             recordMockup("phone timeline remains near the bottom edge",
                     timeline.bottom >= screen.bottom - Math.round(screen.height() * 0.20f),
                     "timeline=" + timeline.toShortString() + " screen=" + screen.toShortString());
             float density = target.getResources().getDisplayMetrics().density;
             float titleHeightDp = title.height() / density;
-            recordMockup("phone title typography follows the scaled 16sp target",
-                    titleHeightDp <= 27f, "heightDp=" + titleHeightDp);
+            recordMockup("phone title typography follows the 19sp target",
+                    titleHeightDp <= 32f, "heightDp=" + titleHeightDp);
         }
     }
 
@@ -1945,17 +2222,16 @@ public final class JellyfinUiPlayerInstrumentationTest {
         System.out.println("JELLYFIN_TV_DPAD_INITIAL mainFocused=" + mainControl.isFocused()
                 + " focusable=" + mainControl.isFocusable() + " current=" + mainControl.getContentDescription());
         assertTrue("TV player opens with the main transport focused", mainControl.isFocused());
+        AccessibilityNodeInfo timeline = awaitExact("Playback timeline", UI_WAIT_MS);
+        assertFalse("TV timeline remains exposed to accessibility without a separate remote focus stop",
+                timeline.isFocusable());
         Rect mainBounds = new Rect();
         mainControl.getBoundsInScreen(mainBounds);
-        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
-        SystemClock.sleep(150L);
-        AccessibilityNodeInfo timeline = awaitActualTvFocus(playerActivity, "Playback timeline");
-        assertTrue("TV D-pad right moves from Play/Pause to the timeline", timeline.isFocused());
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
         SystemClock.sleep(150L);
         AccessibilityNodeInfo sources = awaitActualTvFocus(playerActivity, "≋  Sources · 1");
-        assertTrue("TV D-pad down moves from the timeline to the lower action row",
+        assertTrue("TV D-pad down moves from the main transport to the lower action row",
                 sources.isFocused());
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT);
@@ -1990,16 +2266,12 @@ public final class JellyfinUiPlayerInstrumentationTest {
 
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
         SystemClock.sleep(150L);
-        timeline = awaitActualTvFocus(playerActivity, "Playback timeline");
-        assertTrue("TV D-pad up returns from lower actions to the timeline", timeline.isFocused());
-        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_UP);
-        SystemClock.sleep(150L);
         AccessibilityNodeInfo returnedMainControl = awaitActualTvFocus(playerActivity, "Pause playback");
-        assertTrue("TV D-pad up returns from the timeline to Play/Pause",
+        assertTrue("TV D-pad up returns directly from lower actions to Play/Pause",
                 returnedMainControl.isFocused());
         assertPlaybackAccessibilityState(true, returnedMainControl);
 
-        System.out.println("JELLYFIN_TV_TIMELINE_DPAD_ACCEPTED playPause="
+        System.out.println("JELLYFIN_TV_TRANSPORT_FOCUS_ACCEPTED playPause="
                 + mainBounds.toShortString() + " timeline=" + bounds(timeline)
                 + " sourcesFocused=" + sources.isFocused()
                 + " captionsFocused=" + captions.isFocused()
@@ -2191,138 +2463,6 @@ public final class JellyfinUiPlayerInstrumentationTest {
                 expected, actual);
     }
 
-    private void assertPlaybackSettingsGeometry() {
-        android.util.DisplayMetrics display = target.getResources().getDisplayMetrics();
-        Rect screen = new Rect(0, 0, display.widthPixels, display.heightPixels);
-        Rect reportedPanel = settingsPanelBoundsFromAccessibility();
-        Rect panel = visibleSettingsPanelBoundsFromScreenshot();
-        // The screenshot crosswalk maps CSS 14px/13px to 42px/39px on the 3px/dp phone.
-        int tolerance = 3;
-        System.out.println("JELLYFIN_PLAYER_SETTINGS_BOUNDS device=" + (television ? "tv" : "phone")
-                + " screen=" + screen.toShortString() + " visiblePanel=" + panel.toShortString()
-                + " accessibilityPanel=" + reportedPanel.toShortString());
-        if (panel.isEmpty()) {
-            recordMockup("Playback settings panel bounds are measurable from its visible controls", false,
-                    describeSettingsWindowRoots());
-            return;
-        }
-        if (television) {
-            int expectedWidth = Math.min(dpPixels(410), Math.round(screen.width() * 0.42f));
-            recordMockup("TV playback settings is a scaled right drawer aligned to the screen edge",
-                    Math.abs(screen.right - panel.right) <= tolerance
-                            && Math.abs(panel.width() - expectedWidth) <= tolerance
-                            && Math.abs(panel.top - screen.top) <= tolerance
-                            && Math.abs(panel.bottom - screen.bottom) <= tolerance,
-                    "panel=" + panel.toShortString() + " expectedWidthPx=" + expectedWidth);
-        } else {
-            int expectedMargin = dpPixels(14);
-            int expectedBottom = dpPixels(13);
-            recordMockup("phone playback settings is a scaled bottom sheet with 14dp sides and 13dp bottom",
-                    Math.abs(panel.left - (screen.left + expectedMargin)) <= tolerance
-                            && Math.abs((screen.right - panel.right) - expectedMargin) <= tolerance
-                            && Math.abs((screen.bottom - panel.bottom) - expectedBottom) <= tolerance,
-                    "panel=" + panel.toShortString() + " expectedSidePx=" + expectedMargin
-                            + " expectedBottomPx=" + expectedBottom);
-            recordMockup("phone playback settings stays within the 78% height cap",
-                    panel.height() <= Math.round(screen.height() * 0.78f) + tolerance,
-                    "panelHeightPx=" + panel.height() + " screenHeightPx=" + screen.height());
-        }
-    }
-
-    private Rect visibleSettingsPanelBoundsFromScreenshot() {
-        Bitmap screenshot = ui.takeScreenshot();
-        assertNotNull("settings screenshot is available for visible bounds", screenshot);
-        try {
-            int centerX = television ? screenshot.getWidth() * 3 / 4 : screenshot.getWidth() / 2;
-            int minimumRunWidth = television ? Math.round(screenshot.getWidth() * 0.35f)
-                    : Math.round(screenshot.getWidth() * 0.60f);
-            int left = screenshot.getWidth();
-            int right = -1;
-            int top = screenshot.getHeight();
-            int bottom = -1;
-            for (int y = 0; y < screenshot.getHeight(); y++) {
-                if (!isSettingsSurfacePixel(screenshot.getPixel(centerX, y))) continue;
-                int rowLeft = centerX;
-                int rowRight = centerX;
-                while (rowLeft > 0
-                        && isSettingsSurfacePixel(screenshot.getPixel(rowLeft - 1, y))) rowLeft--;
-                while (rowRight < screenshot.getWidth() - 1
-                        && isSettingsSurfacePixel(screenshot.getPixel(rowRight + 1, y))) rowRight++;
-                if (rowRight - rowLeft + 1 < minimumRunWidth) continue;
-                left = Math.min(left, rowLeft);
-                right = Math.max(right, rowRight);
-                top = Math.min(top, y);
-                bottom = Math.max(bottom, y);
-            }
-            assertTrue("visible settings panel has a wide surface run through its center",
-                    right >= left && bottom >= top);
-
-            Rect bounds = new Rect(left, top, right + 1, bottom + 1);
-            System.out.println("JELLYFIN_PLAYER_SETTINGS_SCREEN_PIXELS bounds=" + bounds.toShortString()
-                    + " device=" + (television ? "tv" : "phone")
-                    + " dimensions=" + screenshot.getWidth() + "x" + screenshot.getHeight());
-            return bounds;
-        } finally {
-            screenshot.recycle();
-        }
-    }
-
-    private boolean isSettingsSurfacePixel(int color) {
-        return Math.abs(Color.red(color) - 23) <= 3
-                && Math.abs(Color.green(color) - 27) <= 3
-                && Math.abs(Color.blue(color) - 31) <= 3;
-    }
-
-    private Rect settingsPanelBoundsFromAccessibility() {
-        AccessibilityNodeInfo heading = awaitExact("Playback settings", UI_WAIT_MS);
-        AccessibilityNodeInfo close = awaitExact("Close playback settings", UI_WAIT_MS);
-        AccessibilityNodeInfo speed = awaitExact("Playback speed", UI_WAIT_MS);
-        AccessibilityNodeInfo fit = awaitExact("Screen fit", UI_WAIT_MS);
-        ArrayList<AccessibilityNodeInfo> candidates = new ArrayList<>();
-        for (AccessibilityNodeInfo ancestor = heading; ancestor != null; ancestor = ancestor.getParent()) {
-            if (isAncestorOrSelf(ancestor, close)
-                    && isAncestorOrSelf(ancestor, speed)
-                    && isAncestorOrSelf(ancestor, fit)) {
-                candidates.add(ancestor);
-            }
-        }
-        Rect smallest = new Rect();
-        long smallestArea = Long.MAX_VALUE;
-        for (AccessibilityNodeInfo candidate : candidates) {
-            Rect bounds = new Rect();
-            candidate.getBoundsInScreen(bounds);
-            long area = (long) bounds.width() * bounds.height();
-            if (!bounds.isEmpty() && area < smallestArea) {
-                smallest.set(bounds);
-                smallestArea = area;
-            }
-        }
-        return smallest;
-    }
-
-    private boolean isAncestorOrSelf(AccessibilityNodeInfo candidate, AccessibilityNodeInfo node) {
-        for (AccessibilityNodeInfo ancestor = node; ancestor != null; ancestor = ancestor.getParent()) {
-            if (ancestor.equals(candidate)) return true;
-        }
-        return false;
-    }
-
-    private String describeSettingsWindowRoots() {
-        StringBuilder out = new StringBuilder("windows=");
-        for (AccessibilityWindowInfo window : ui.getWindows()) {
-            AccessibilityNodeInfo root = window.getRoot();
-            Rect bounds = new Rect();
-            window.getBoundsInScreen(bounds);
-            out.append("{type=").append(window.getType())
-                    .append(",focused=").append(window.isFocused())
-                    .append(",active=").append(window.isActive())
-                    .append(",bounds=").append(bounds.toShortString())
-                    .append(",root=").append(root == null ? "null" : root.getClassName())
-                    .append('}');
-        }
-        return out.toString();
-    }
-
     private AccessibilityNodeInfo findTextStartingWith(AccessibilityNodeInfo node, String prefix) {
         if (node == null) return null;
         CharSequence text = node.getText();
@@ -2470,6 +2610,26 @@ public final class JellyfinUiPlayerInstrumentationTest {
 
     private int dpPixels(float value) {
         return Math.round(value * target.getResources().getDisplayMetrics().density);
+    }
+
+    private void assertPhoneTouchTargetAtLeast48dp(String label,
+                                                    AccessibilityNodeInfo node) {
+        Rect bounds = nodeBounds(node);
+        int minimum = dpPixels(48);
+        assertTrue(label + " touch target is at least 48dp",
+                bounds.width() >= minimum && bounds.height() >= minimum);
+    }
+
+    private boolean hasAtLeast48dp(AccessibilityNodeInfo node) {
+        Rect bounds = nodeBounds(node);
+        int minimum = dpPixels(48);
+        return bounds.width() >= minimum && bounds.height() >= minimum;
+    }
+
+    private Rect nodeBounds(AccessibilityNodeInfo node) {
+        Rect bounds = new Rect();
+        node.getBoundsInScreen(bounds);
+        return bounds;
     }
 
     private void recordControlSize(String name, Rect bounds, int expectedPx) {

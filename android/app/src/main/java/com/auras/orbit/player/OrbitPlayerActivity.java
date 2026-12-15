@@ -24,6 +24,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.Icon;
 import android.os.Bundle;
@@ -379,11 +380,11 @@ public final class OrbitPlayerActivity extends Activity {
     private TextView bottomEpisodeView;
     private TextView bottomSourceView;
     private TextView infoView;
-    private TextView pauseMetaView;
     private LinearLayout televisionMetadataBlock;
     private TextView televisionFactsView;
     private TextView televisionSynopsisView;
     private ImageView mediaLogoView;
+    private ImageView phoneBrandMark;
     private Future<?> logoLoadTask;
     private volatile HttpURLConnection logoConnection;
     private volatile int logoLoadGeneration;
@@ -395,13 +396,18 @@ public final class OrbitPlayerActivity extends Activity {
     private TextView durationView;
     private TextView seekTargetTimeView;
     private ImageView seekPreviewFrameView;
-    private LinearLayout seekPreviewBlock;
+    private PhonePlayerChrome.SeekPreview seekPreviewBlock;
     private SeekBar seekBar;
     private Button captionsButton;
     private Button sourcesButton;
+    private Button phonePlaybackSpeedButton;
+    private Button phoneScreenFitButton;
+    private Button phoneSubtitleDelayDecreaseButton;
+    private Button phoneSubtitleDelayIncreaseButton;
+    private TextView phoneSubtitleDelayValue;
     private Dialog sourcesDialog;
     private Dialog audioTracksDialog;
-    private Dialog settingsDialog;
+    private Dialog televisionSubtitleDelayDialog;
     private RecyclerView providerSourceRows;
     private ProviderSourceAdapter providerSourceAdapter;
     private LinearLayoutManager providerSourceLayoutManager;
@@ -415,15 +421,10 @@ public final class OrbitPlayerActivity extends Activity {
     private String providerSubtitleRowsSelectionId = "";
     private List<PlaybackRequest.Subtitle> providerSubtitleRowsSnapshot = Collections.emptyList();
     private int providerSubtitleRowsUnsupportedCount = -1;
-    private Button settingsSpeedButton;
-    private Button settingsFitButton;
-    private Button settingsSubtitleDelayButton;
     private Button televisionSpeedButton;
     private Button televisionFitButton;
     private Button televisionSubtitleDelayButton;
     private TextView televisionSubtitleDelayValue;
-    private TextView settingsSpeedHint;
-    private TextView settingsSubtitleDelayHint;
     private float playbackSpeed = 1f;
     private long subtitleDelayMs;
     private int screenFitMode = AspectRatioFrameLayout.RESIZE_MODE_FIT;
@@ -1750,7 +1751,7 @@ public final class OrbitPlayerActivity extends Activity {
     private void updateSkipLinkButton(Button button, int count) {
         if (button == null) return;
         boolean becameAvailable = count > 0 && !button.isEnabled();
-        button.setText("Skip Loading (" + count + ")");
+        button.setText(getString(R.string.player_skip_loading_count, count));
         button.setEnabled(count > 0);
         if (becameAvailable && television) button.requestFocus();
     }
@@ -1890,8 +1891,8 @@ public final class OrbitPlayerActivity extends Activity {
     private void refreshProviderSourceLabels() {
         if (request == null) return;
         if (sourcesButton != null) {
-            sourcesButton.setText(getString(R.string.player_sources_count,
-                    request.sources.size()));
+            sourcesButton.setText(sourceButtonLabel());
+            if (!television) updatePhoneSourcesDescription(sourcesButton);
         }
         if (currentSource != null) {
             String caption = sourceCaption(currentSource)
@@ -2027,25 +2028,32 @@ public final class OrbitPlayerActivity extends Activity {
 
         controlsScrim = new View(this);
         controlsScrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xCC000000, 0x00000000, 0x00000000, 0xD9000000}));
+                television ? new int[]{0xCC000000, 0x00000000, 0x00000000, 0xD9000000}
+                        : new int[]{0xB8000000, 0x00000000, 0x00000000, 0xC8000000}));
         controlsScrim.setClickable(false);
         root.addView(controlsScrim, new FrameLayout.LayoutParams(-1, -1));
 
-        topBar = new LinearLayout(this);
+        topBar = television ? new LinearLayout(this) : new PhonePlayerChrome.Header(this);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setPadding(0, dp(5), dp(20), dp(8));
+        topBar.setPadding(dp(television ? 0 : 8), dp(5), dp(television ? 20 : 8), dp(8));
+        LinearLayout phoneIdentity = television ? null : new LinearLayout(this);
+        if (phoneIdentity != null) {
+            phoneIdentity.setGravity(Gravity.CENTER_VERTICAL);
+            phoneIdentity.setPaddingRelative(0,0,dp(4),0);
+            topBar.addView(phoneIdentity, new LinearLayout.LayoutParams(0, -2, 1f));
+        }
         FrameLayout.LayoutParams topParams = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
         root.addView(topBar, topParams);
 
         LinearLayout titleBlock = new LinearLayout(this);
         titleBlock.setOrientation(LinearLayout.VERTICAL);
         titleBlock.setGravity(Gravity.CENTER_VERTICAL);
-        titleView = text(request.media.title, television ? 18 : 16, TEXT, true);
+        titleView = text(request.media.title, television ? 18 : 19, TEXT, true);
         // The vertical LinearLayout gives its text children the full lane width, so center the
         // rendered phone text directly while retaining the TV title's left alignment.
         titleView.setGravity(television ? Gravity.CENTER_VERTICAL : Gravity.CENTER);
-        String initialEpisodeCaption = episodeCaption();
+        String initialEpisodeCaption = television ? episodeCaption() : phoneTitleCaption();
         episodeView = text(initialEpisodeCaption, television ? 7 : 11, MUTED, false);
         episodeView.setGravity(television ? Gravity.CENTER_VERTICAL : Gravity.CENTER);
         episodeView.setVisibility(television || initialEpisodeCaption.isEmpty()
@@ -2113,7 +2121,7 @@ public final class OrbitPlayerActivity extends Activity {
             navActions.addView(nextEpisodeButton, nextParams);
         }
         updateNextEpisodeButton();
-        topBar.addView(navActions, new LinearLayout.LayoutParams(-2, -2));
+        (television ? topBar : phoneIdentity).addView(navActions, new LinearLayout.LayoutParams(-2, -2));
         if (television) {
             ImageView brandMark = new ImageView(this);
             brandMark.setImageResource(R.drawable.auras_orbit_mark);
@@ -2149,26 +2157,72 @@ public final class OrbitPlayerActivity extends Activity {
             topBar.addView(titleSlot,
                     new LinearLayout.LayoutParams(titleSlotWidth, dp(44)));
         } else {
-            topBar.addView(titleBlock, new LinearLayout.LayoutParams(0, -2, 1f));
+            View divider = new View(this);
+            divider.setBackgroundColor(0x90FFFFFF);
+            phoneIdentity.addView(divider, new LinearLayout.LayoutParams(dp(1), dp(32)));
+            phoneBrandMark = new ImageView(this);
+            phoneBrandMark.setImageResource(R.drawable.auras_orbit_mark);
+            phoneBrandMark.setContentDescription("Auras Orbit");
+            phoneBrandMark.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            LinearLayout.LayoutParams phoneBrandMarkParams =
+                    new LinearLayout.LayoutParams(dp(42), dp(42));
+            phoneBrandMarkParams.leftMargin = dp(8);
+            phoneBrandMarkParams.rightMargin = dp(8);
+            phoneIdentity.addView(phoneBrandMark, phoneBrandMarkParams);
+            titleView.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            episodeView.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            titleView.setMaxLines(1);
+            titleView.setEllipsize(TextUtils.TruncateAt.END);
+            episodeView.setMaxLines(1);
+            episodeView.setEllipsize(TextUtils.TruncateAt.END);
+            phoneIdentity.addView(titleBlock, new LinearLayout.LayoutParams(0, -2, 1f));
         }
         if (!television) {
             topActions = new LinearLayout(this);
             topActions.setGravity(Gravity.CENTER_VERTICAL);
             topActions.setOrientation(LinearLayout.HORIZONTAL);
-            topActions.addView(createSourcesButton(), playerActionLayoutParams(3));
-            topActions.addView(createCaptionsButton(), playerActionLayoutParams(3));
-            topActions.addView(createTracksButton(), playerActionLayoutParams(3));
+            topActions.addView(createSourcesButton(), playerActionLayoutParams(2));
+            topActions.addView(createCaptionsButton(), playerIconLayoutParams(2));
+            topActions.addView(createTracksButton(), playerIconLayoutParams(2));
+            phonePlaybackSpeedButton = button(currentPlaybackSpeedLabel(), v -> {
+                cyclePlaybackSpeed();
+                setControlsVisible(true);
+            });
+            phonePlaybackSpeedButton.setTag("player_phone_speed");
+            stylePlayerActionButton(phonePlaybackSpeedButton);
+            PhonePlayerChrome.styleAction(phonePlaybackSpeedButton, false, 6);
+            phonePlaybackSpeedButton.setMinWidth(Math.max(dp(48), (int)Math.ceil(phonePlaybackSpeedButton.getPaint().measureText("0.75×"))+dp(12)));
+            updatePhonePlaybackSpeedButton();
+            topActions.addView(phonePlaybackSpeedButton, playerActionLayoutParams(2));
+            phoneScreenFitButton = button(screenFitLabel(), v -> {
+                cycleScreenFit();
+                setControlsVisible(true);
+            });
+            phoneScreenFitButton.setTag("player_phone_screen_fit");
+            stylePlayerActionButton(phoneScreenFitButton);
+            PhonePlayerChrome.styleAction(phoneScreenFitButton, false, 14);
+            updatePhoneScreenFitButton();
+            topActions.addView(phoneScreenFitButton, playerIconLayoutParams(2));
+            LinearLayout.LayoutParams subtitleDelayParams =
+                    new LinearLayout.LayoutParams(-2, dp(48));
+            subtitleDelayParams.leftMargin = dp(2);
+            subtitleDelayParams.rightMargin = dp(2);
+            topActions.addView(createPhoneSubtitleDelayControls(), subtitleDelayParams);
             if (isPipAvailableForThisPlayer()) {
-                pictureInPictureButton = button("▣", v -> enterPictureInPictureFromControl());
+                pictureInPictureButton = button("", v -> enterPictureInPictureFromControl());
+                PhonePlayerChrome.actionIcon(pictureInPictureButton, "pip", Color.WHITE);
                 pictureInPictureButton.setContentDescription("Enter picture-in-picture");
                 stylePlayerIconButton(pictureInPictureButton);
-                topActions.addView(pictureInPictureButton, playerIconLayoutParams(3));
+                stylePhonePictureInPictureButton(pictureInPictureButton);
+                pictureInPictureButton.setPadding(dp(14), 0, dp(14), 0);
+                androidx.appcompat.widget.TooltipCompat.setTooltipText(pictureInPictureButton, "Picture-in-picture");
+                topActions.addView(pictureInPictureButton, playerIconLayoutParams(2));
             }
-            Button settings = button("⋯", v -> openPlaybackSettingsDialog());
-            settings.setContentDescription("Player settings");
-            stylePlayerIconButton(settings);
-            topActions.addView(settings, playerIconLayoutParams(3));
-            topBar.addView(topActions, new LinearLayout.LayoutParams(-2, -2));
+            android.widget.HorizontalScrollView tools = new android.widget.HorizontalScrollView(this);
+            tools.setHorizontalScrollBarEnabled(false);
+            tools.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            tools.addView(topActions, new android.widget.HorizontalScrollView.LayoutParams(-2, -1));
+            topBar.addView(tools, new LinearLayout.LayoutParams(-1, dp(48)));
         }
 
         infoView = text(sourceCaption(currentSource), television ? 13 : 11, MUTED, false);
@@ -2222,20 +2276,6 @@ public final class OrbitPlayerActivity extends Activity {
             metadataParams.bottomMargin = dp(152);
             root.addView(televisionMetadataBlock, metadataParams);
             televisionMetadataBlock.setVisibility(View.GONE);
-        } else {
-            String metaLine = request.media.mediaType.toUpperCase(Locale.ROOT)
-                    + (request.media.year.isEmpty() ? "" : "  ·  " + request.media.year);
-            pauseMetaView = text(metaLine, 11, TEXT, false);
-            pauseMetaView.setMaxLines(1);
-            pauseMetaView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            pauseMetaView.setShadowLayer(dp(4), 0, dp(2), Color.BLACK);
-            FrameLayout.LayoutParams pauseMetaParams = new FrameLayout.LayoutParams(
-                    Math.min(getResources().getDisplayMetrics().widthPixels - dp(48), dp(460)),
-                    -2, Gravity.BOTTOM | Gravity.START);
-            pauseMetaParams.setMarginStart(dp(24));
-            pauseMetaParams.bottomMargin = dp(126);
-            root.addView(pauseMetaView, pauseMetaParams);
-            pauseMetaView.setVisibility(View.GONE);
         }
 
         if (!television) {
@@ -2244,23 +2284,26 @@ public final class OrbitPlayerActivity extends Activity {
             centerControls.setOrientation(LinearLayout.HORIZONTAL);
             centerControls.setClipChildren(false);
             centerControls.setClipToPadding(false);
-            centerControls.setTranslationX(dp(16f));
+            centerControls.setTranslationX(0f);
             FrameLayout.LayoutParams centerParams = new FrameLayout.LayoutParams(
                     -2, -2, Gravity.CENTER);
             root.addView(centerControls, centerParams);
-            Button rewindButton = button("", v -> seekBy(-10_000L));
-            Button forwardButton = button("", v -> seekBy(10_000L));
-            int sideTransportSize = 76;
+            Button rewindButton = new PhonePlayerChrome.TransportButton(this, "rewind");
+            rewindButton.setOnClickListener(v -> seekBy(-10_000L));
+            Button forwardButton = new PhonePlayerChrome.TransportButton(this, "forward");
+            forwardButton.setOnClickListener(v -> seekBy(10_000L));
+            int sideTransportSize = 52;
             styleTransportButton(rewindButton, sideTransportSize, false);
             styleTransportButton(forwardButton, sideTransportSize, false);
             setSkipTransportLabel(rewindButton, "↶", "Rewind 10 seconds");
             setSkipTransportLabel(forwardButton, "↷", "Forward 10 seconds");
-            centerControls.addView(rewindButton, fixedTransportLayout(sideTransportSize, 14));
-            playPauseButton = button("Ⅱ", v -> togglePlayPause());
-            styleTransportButton(playPauseButton, 104, true);
+            centerControls.addView(rewindButton, fixedTransportLayout(sideTransportSize, 32));
+            playPauseButton = new PhonePlayerChrome.TransportButton(this, "play");
+            playPauseButton.setOnClickListener(v -> togglePlayPause());
+            styleTransportButton(playPauseButton, 64, true);
             centerControls.addView(playPauseButton,
-                    new LinearLayout.LayoutParams(dp(104), dp(104)));
-            centerControls.addView(forwardButton, fixedTransportLayout(sideTransportSize, 14));
+                    new LinearLayout.LayoutParams(dp(64), dp(64)));
+            centerControls.addView(forwardButton, fixedTransportLayout(sideTransportSize, 32));
         } else {
             playPauseButton = button("Ⅱ", v -> togglePlayPause());
             styleTransportButton(playPauseButton, 28, true);
@@ -2297,26 +2340,14 @@ public final class OrbitPlayerActivity extends Activity {
 
         bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.VERTICAL);
-        bottomBar.setPadding(dp(22), dp(8), dp(22), dp(17));
+        bottomBar.setPadding(dp(22), dp(8), dp(22), dp(television ? 17 : 8));
         FrameLayout.LayoutParams bottomParams = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         root.addView(bottomBar, bottomParams);
         if (!television) {
-            seekPreviewBlock = new LinearLayout(this);
-            seekPreviewBlock.setOrientation(LinearLayout.VERTICAL);
-            seekPreviewBlock.setGravity(Gravity.CENTER);
+            seekPreviewBlock = new PhonePlayerChrome.SeekPreview(this);
             seekPreviewBlock.setVisibility(View.GONE);
-            seekTargetTimeView = text("0:00", 12, TEXT, true);
-            seekTargetTimeView.setGravity(Gravity.CENTER);
-            seekTargetTimeView.setContentDescription("Seek target time");
-            seekPreviewBlock.addView(seekTargetTimeView,
-                    new LinearLayout.LayoutParams(-2, dp(22)));
-            seekPreviewFrameView = new ImageView(this);
-            seekPreviewFrameView.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            seekPreviewFrameView.setBackgroundColor(Color.BLACK);
-            seekPreviewFrameView.setContentDescription("Video frame at seek target");
-            seekPreviewFrameView.setVisibility(View.GONE);
-            seekPreviewBlock.addView(seekPreviewFrameView,
-                    new LinearLayout.LayoutParams(dp(160), dp(90)));
+            seekTargetTimeView = seekPreviewBlock.time;
+            seekPreviewFrameView = seekPreviewBlock.frame;
             bottomBar.addView(seekPreviewBlock, new LinearLayout.LayoutParams(-1, -2));
         }
         LinearLayout times = new LinearLayout(this);
@@ -2329,6 +2360,11 @@ public final class OrbitPlayerActivity extends Activity {
         seekBar.setThumbTintList(android.content.res.ColorStateList.valueOf(TEAL));
         seekBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0xA0FFFFFF));
         seekBar.setContentDescription("Playback timeline");
+        if (television) {
+            // The TV remote uses Play/Pause as the transport focus stop. The timeline
+            // remains accessible, while Left/Right seek from the focused Play/Pause control.
+            seekBar.setFocusable(false);
+        }
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
                 if (fromUser && !television) updateSeekPreviewTarget(progress);
@@ -2390,12 +2426,15 @@ public final class OrbitPlayerActivity extends Activity {
             timeline.addView(seekBarRow, new LinearLayout.LayoutParams(-1, -2));
             bottomBar.addView(timeline, new LinearLayout.LayoutParams(-1, -2));
         } else {
-            times.addView(currentTimeView);
-            View spacer = new View(this);
-            times.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
-            times.addView(durationView);
-            bottomBar.addView(times);
-            bottomBar.addView(seekBar, marginParams(-1, dp(40), 0, 0, 0, 0));
+            currentTimeView.setTextColor(TEXT);
+            durationView.setTextColor(TEXT);
+            times.addView(currentTimeView, new LinearLayout.LayoutParams(-2, dp(48)));
+            times.addView(seekBar, new LinearLayout.LayoutParams(0, dp(48), 1f));
+            times.addView(durationView, new LinearLayout.LayoutParams(-2, dp(48)));
+            currentTimeView.setGravity(Gravity.CENTER_VERTICAL);
+            durationView.setGravity(Gravity.CENTER_VERTICAL);
+            bottomBar.addView(times, new LinearLayout.LayoutParams(-1, dp(48)));
+            seekPreviewBlock.bind(seekBar);
         }
         Button televisionSourcesButton = null;
         if (television) {
@@ -2438,11 +2477,8 @@ public final class OrbitPlayerActivity extends Activity {
             bottomActions.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
             bottomBar.addView(bottomActions, new LinearLayout.LayoutParams(-1, -2));
 
-            playPauseButton.setNextFocusRightId(seekBar.getId());
             playPauseButton.setNextFocusDownId(televisionSourcesButton.getId());
-            seekBar.setNextFocusUpId(playPauseButton.getId());
-            seekBar.setNextFocusDownId(televisionSourcesButton.getId());
-            televisionSourcesButton.setNextFocusUpId(seekBar.getId());
+            televisionSourcesButton.setNextFocusUpId(playPauseButton.getId());
         }
 
         root.setFocusableInTouchMode(true);
@@ -2463,7 +2499,16 @@ public final class OrbitPlayerActivity extends Activity {
                     new GestureDetector.SimpleOnGestureListener() {
                         @Override public boolean onDown(MotionEvent event) { return true; }
                         @Override public boolean onSingleTapConfirmed(MotionEvent event) {
-                            return playerView != null && playerView.performClick();
+                            if (playerView == null) return false;
+                            // Side zones belong to seeking. A delayed or isolated side tap
+                            // may reveal controls, but must never resume paused playback.
+                            float width = playerView.getWidth();
+                            if (width > 0f && (event.getX() < width * 0.35f
+                                    || event.getX() >= width * 0.65f)) {
+                                setControlsVisible(true);
+                                return true;
+                            }
+                            return playerView.performClick();
                         }
                         @Override public boolean onDoubleTap(MotionEvent event) {
                             float width = playerView == null ? 0f : playerView.getWidth();
@@ -2488,9 +2533,15 @@ public final class OrbitPlayerActivity extends Activity {
 
     @SuppressLint("ClickableViewAccessibility")
     private void attachPhonePlayerTouchListener() {
-        playerView.setOnTouchListener((view, event) ->
-                phonePlayerGestureDetector != null
-                        && phonePlayerGestureDetector.onTouchEvent(event));
+        playerView.setOnTouchListener((view, event) -> {
+            if (phonePlayerGestureDetector == null) return false;
+            // Own the entire gesture, including UP events which GestureDetector
+            // may leave unhandled while waiting to confirm a single tap.
+            // Falling through to PlayerView can perform a second click and
+            // resume a paused video during a seek gesture.
+            phonePlayerGestureDetector.onTouchEvent(event);
+            return true;
+        });
     }
 
     private void applySavedSubtitleStyle() {
@@ -2601,6 +2652,9 @@ public final class OrbitPlayerActivity extends Activity {
                 } else if (playbackState == Player.STATE_ENDED) {
                     handlePlayerEndedStateChanged();
                 }
+            }
+            @Override public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
+                if (!television) updatePlayPauseButton(playWhenReady);
             }
             @Override public void onIsPlayingChanged(boolean isPlaying) {
                 updatePlayPauseButton(isPlaying);
@@ -5177,8 +5231,9 @@ public final class OrbitPlayerActivity extends Activity {
                     ? (int) Math.min(10_000L, position * 10_000L / duration) : 0;
             if (seekBar.getProgress() != progress) seekBar.setProgress(progress);
         }
-        currentTimeView.setText(formatTime(position));
-        durationView.setText(duration > 0L ? formatTime(duration) : "--:--");
+        currentTimeView.setText(television ? formatTime(position)
+                : formatPhoneTime(seeking ? seekPreviewTargetMs : position));
+        durationView.setText(duration > 0L ? (television ? formatTime(duration) : formatPhoneTime(duration)) : "--:--");
 
         PlaybackRequest.SkipSegment prompt = null;
         for (PlaybackRequest.SkipSegment segment : activeSkipSegments) {
@@ -5232,9 +5287,12 @@ public final class OrbitPlayerActivity extends Activity {
             seekPreviewBlock.setVisibility(View.VISIBLE);
             return;
         }
+        seekPreviewBlock.position();
         seekPreviewTargetMs = Math.max(0L,
                 Math.min(duration, (long) (duration * (progress / 10_000d))));
-        seekTargetTimeView.setText(formatTime(seekPreviewTargetMs));
+        String targetTime = formatPhoneTime(seekPreviewTargetMs);
+        seekTargetTimeView.setText(targetTime);
+        currentTimeView.setText(targetTime);
         seekPreviewBlock.setVisibility(View.VISIBLE);
         scheduleSeekPreviewFrameRequest();
     }
@@ -5392,14 +5450,14 @@ public final class OrbitPlayerActivity extends Activity {
         Bitmap previous = seekPreviewBitmap;
         seekPreviewBitmap = bitmap;
         seekPreviewFrameView.setImageBitmap(bitmap);
-        seekPreviewFrameView.setVisibility(View.VISIBLE);
+        seekPreviewBlock.setFrameAvailable(true);
         if (previous != bitmap) recycleBitmap(previous);
     }
 
     private void clearSeekPreviewBitmap() {
         if (seekPreviewFrameView != null) {
             seekPreviewFrameView.setImageDrawable(null);
-            seekPreviewFrameView.setVisibility(View.GONE);
+            seekPreviewBlock.setFrameAvailable(false);
         }
         Bitmap previous = seekPreviewBitmap;
         seekPreviewBitmap = null;
@@ -5444,45 +5502,115 @@ public final class OrbitPlayerActivity extends Activity {
         setControlsVisible(true);
     }
 
+    private String sourceButtonLabel() {
+        String label = getString(R.string.player_sources_count, request.sources.size());
+        return television ? label : String.valueOf(request.sources.size());
+    }
+
     private Button createSourcesButton() {
-        Button sourceButton = button(getString(R.string.player_sources_count,
-                request.sources.size()), v -> openSourcesDialog());
+        Button sourceButton = button(sourceButtonLabel(), v -> openSourcesDialog());
         stylePlayerActionButton(sourceButton);
+        if (!television) {
+            PhonePlayerChrome.styleAction(sourceButton,false,6);
+            PhonePlayerChrome.actionIcon(sourceButton, "sources", Color.WHITE);
+            updatePhoneSourcesDescription(sourceButton);
+        }
         sourcesButton = sourceButton;
         return sourceButton;
+    }
+
+    private void updatePhoneSourcesDescription(Button button) {
+        String label = "Sources · " + request.sources.size();
+        button.setContentDescription(label);
+        androidx.appcompat.widget.TooltipCompat.setTooltipText(button, label);
     }
 
     private Button createCaptionsButton() {
         captionsButton = button("", v -> toggleSubtitles());
         stylePlayerActionButton(captionsButton);
+        if (!television) PhonePlayerChrome.styleAction(captionsButton,false,14);
         updateCaptionsButton();
         return captionsButton;
     }
 
     private void updateCaptionsButton() {
         if (captionsButton == null) return;
-        captionsButton.setText(subtitlesEnabled ? "CC On" : "CC Off");
+        captionsButton.setText(television ? (subtitlesEnabled ? "CC On" : "CC Off")
+                : "");
+        if (!television) PhonePlayerChrome.actionIcon(captionsButton, "captions", subtitlesEnabled ? TEAL : Color.WHITE);
         captionsButton.setContentDescription(subtitlesEnabled ? "Captions on" : "Captions off");
+        if (!television) androidx.appcompat.widget.TooltipCompat.setTooltipText(captionsButton, subtitlesEnabled ? "Captions on" : "Captions off");
         captionsButton.setSelected(subtitlesEnabled);
         captionsButton.setTextColor(subtitlesEnabled ? TEAL : TEXT);
     }
 
     private Button createTracksButton() {
-        Button tracksButton = button("♫  Tracks", v -> openAudioTracksDialog());
+        Button tracksButton = button(television ? "♫  Tracks" : "", v -> openAudioTracksDialog());
         stylePlayerActionButton(tracksButton);
+        if (!television) {
+            PhonePlayerChrome.styleAction(tracksButton,false,14);
+            PhonePlayerChrome.actionIcon(tracksButton, "tracks", Color.WHITE);
+            tracksButton.setContentDescription("Tracks");
+            androidx.appcompat.widget.TooltipCompat.setTooltipText(tracksButton, "Audio tracks");
+        }
         return tracksButton;
     }
 
+    private View createPhoneSubtitleDelayControls() {
+        LinearLayout controls = new LinearLayout(this);
+        controls.setGravity(Gravity.CENTER);
+        controls.setOrientation(LinearLayout.HORIZONTAL);
+        controls.setBackground(PhonePlayerChrome.actionBackground(this, false));
+        controls.setPadding(0,0,0,0);
+        controls.setTag("player_phone_subtitle_delay");
+
+        phoneSubtitleDelayDecreaseButton = button("−", v -> {
+            adjustSubtitleDelay(-250L);
+            setControlsVisible(true);
+        });
+        phoneSubtitleDelayDecreaseButton.setTag("player_phone_subtitle_delay_decrease");
+        phoneSubtitleDelayDecreaseButton.setContentDescription(
+                "Move subtitles earlier by 0.25 seconds");
+        androidx.appcompat.widget.TooltipCompat.setTooltipText(phoneSubtitleDelayDecreaseButton, "Subtitles earlier");
+        stylePlayerIconButton(phoneSubtitleDelayDecreaseButton);
+        controls.addView(phoneSubtitleDelayDecreaseButton,
+                new LinearLayout.LayoutParams(dp(48), dp(48)));
+
+        phoneSubtitleDelayValue = text(phoneSubtitleDelayValueLabel(), 11, TEXT, true);
+        phoneSubtitleDelayValue.setGravity(Gravity.CENTER);
+        phoneSubtitleDelayValue.setTag("player_phone_subtitle_delay_value");
+        phoneSubtitleDelayValue.setContentDescription(phoneSubtitleDelayDescription());
+        int valueWidth = Math.max(dp(48), (int)Math.ceil(Math.max(
+                phoneSubtitleDelayValue.getPaint().measureText("+10.00s"),
+                phoneSubtitleDelayValue.getPaint().measureText("−10.00s"))) + dp(12));
+        controls.addView(phoneSubtitleDelayValue,
+                new LinearLayout.LayoutParams(valueWidth, dp(48)));
+
+        phoneSubtitleDelayIncreaseButton = button("+", v -> {
+            adjustSubtitleDelay(250L);
+            setControlsVisible(true);
+        });
+        phoneSubtitleDelayIncreaseButton.setTag("player_phone_subtitle_delay_increase");
+        phoneSubtitleDelayIncreaseButton.setContentDescription(
+                "Move subtitles later by 0.25 seconds");
+        androidx.appcompat.widget.TooltipCompat.setTooltipText(phoneSubtitleDelayIncreaseButton, "Subtitles later");
+        stylePlayerIconButton(phoneSubtitleDelayIncreaseButton);
+        controls.addView(phoneSubtitleDelayIncreaseButton,
+                new LinearLayout.LayoutParams(dp(48), dp(48)));
+        return controls;
+    }
+
     private void stylePlayerIconButton(Button button) {
-        int size = television ? 32 : 54;
+        int size = television ? 32 : 48;
         button.setMinWidth(dp(size));
         button.setMinHeight(dp(size));
         if (!television) button.setTextSize(18);
         button.setPadding(dp(2), dp(2), dp(2), dp(2));
-        button.setBackground(playerIconRipple());
-        button.setOnFocusChangeListener((view, focused) -> {
-            button.setTextColor(focused ? TEAL : TEXT);
-        });
+        PhonePlayerChrome.styleAction(button, true, 0);
+    }
+
+    private void stylePhonePictureInPictureButton(Button button) {
+        PhonePlayerChrome.styleAction(button, false, 14);
     }
 
     private FrameLayout playerNavigationButton(String description, View.OnClickListener action) {
@@ -6726,8 +6854,18 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private void stylePlayerActionButton(Button button) {
-        button.setMinHeight(dp(television ? 33 : 54));
-        button.setPadding(dp(10), dp(1), dp(10), dp(1));
+        if (television) {
+            button.setMinHeight(dp(33));
+            button.setPadding(dp(10), dp(1), dp(10), dp(1));
+            return;
+        }
+        button.setMinWidth(dp(48));
+        button.setMinimumWidth(dp(48));
+        button.setMinHeight(dp(48));
+        button.setMinimumHeight(dp(48));
+        PhonePlayerChrome.styleAction(button, false, 10);
+        button.setSingleLine(true);
+        button.setEllipsize(null);
     }
 
     private void stylePlaybackPromptButton(TextView button) {
@@ -6745,7 +6883,7 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private LinearLayout.LayoutParams playerIconLayoutParams(int horizontalMargin) {
-        int size = dp(television ? 32 : 54);
+        int size = dp(television ? 32 : 48);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(size, size);
         params.leftMargin = dp(horizontalMargin);
         params.rightMargin = dp(horizontalMargin);
@@ -6753,7 +6891,7 @@ public final class OrbitPlayerActivity extends Activity {
     }
 
     private LinearLayout.LayoutParams playerActionLayoutParams(int horizontalMargin) {
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, dp(television ? 33 : 54));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, dp(television ? 33 : 48));
         params.leftMargin = dp(horizontalMargin);
         params.rightMargin = dp(horizontalMargin);
         return params;
@@ -6833,11 +6971,11 @@ public final class OrbitPlayerActivity extends Activity {
 
     private void openTelevisionSubtitleDelayDialog() {
         if (!television || player == null || playerView == null) return;
-        if (settingsDialog != null && settingsDialog.isShowing()) return;
+        if (televisionSubtitleDelayDialog != null && televisionSubtitleDelayDialog.isShowing()) return;
         main.removeCallbacks(hideControlsTask);
 
         Dialog dialog = new Dialog(this);
-        settingsDialog = dialog;
+        televisionSubtitleDelayDialog = dialog;
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(20), dp(14), dp(20), dp(16));
@@ -6875,7 +7013,7 @@ public final class OrbitPlayerActivity extends Activity {
         dialog.setContentView(panel);
         dialog.setCancelable(true);
         dialog.setOnDismissListener(ignored -> {
-            if (settingsDialog == dialog) settingsDialog = null;
+            if (televisionSubtitleDelayDialog == dialog) televisionSubtitleDelayDialog = null;
             televisionSubtitleDelayValue = null;
             main.post(() -> {
                 Button returnFocus = televisionSubtitleDelayButton;
@@ -6904,124 +7042,19 @@ public final class OrbitPlayerActivity extends Activity {
         decrease.requestFocus();
     }
 
-    private void openPlaybackSettingsDialog() {
-        if (player == null || playerView == null) return;
-        if (settingsDialog != null && settingsDialog.isShowing()) return;
-        main.removeCallbacks(hideControlsTask);
-        Dialog dialog = new Dialog(this);
-        settingsDialog = dialog;
-
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(20), dp(16), dp(20), dp(18));
-        panel.setBackground(roundRect(SURFACE, dp(television ? 0 : 17)));
-
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView heading = text("Playback settings", television ? 21 : 18, TEXT, true);
-        header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1f));
-        Button close = button("×", v -> dialog.dismiss());
-        close.setContentDescription("Close playback settings");
-        header.addView(close, new LinearLayout.LayoutParams(dp(44), dp(44)));
-        panel.addView(header);
-        TextView note = text("Adjust playback speed, subtitle timing, and screen fit.", 12, MUTED, false);
-        panel.addView(note, marginParams(-1, -2, 0, dp(5), 0, dp(14)));
-
-        LinearLayout speedRow = new LinearLayout(this);
-        speedRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout speedCopy = new LinearLayout(this);
-        speedCopy.setOrientation(LinearLayout.VERTICAL);
-        TextView speedLabel = text("Playback speed", 14, TEXT, true);
-        speedCopy.addView(speedLabel);
-        settingsSpeedHint = text(playbackSpeedHintLabel(), 10, MUTED, false);
-        speedCopy.addView(settingsSpeedHint);
-        speedRow.addView(speedCopy, new LinearLayout.LayoutParams(0, -2, 1f));
-        settingsSpeedButton = button(currentPlaybackSpeedLabel(),
-                v -> cyclePlaybackSpeedInSettings());
-        settingsSpeedButton.setTag("player_settings_speed");
-        updateSettingsSpeedButton();
-        speedRow.addView(settingsSpeedButton, new LinearLayout.LayoutParams(dp(112), dp(46)));
-        panel.addView(speedRow, marginParams(-1, -2, 0, dp(4), 0, dp(8)));
-
-        LinearLayout fitRow = new LinearLayout(this);
-        fitRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout fitCopy = new LinearLayout(this);
-        fitCopy.setOrientation(LinearLayout.VERTICAL);
-        TextView fitLabel = text("Screen fit", 14, TEXT, true);
-        fitCopy.addView(fitLabel);
-        fitCopy.addView(text("Video framing", 10, MUTED, false));
-        fitRow.addView(fitCopy, new LinearLayout.LayoutParams(0, -2, 1f));
-        settingsFitButton = button(screenFitLabel(), v -> cycleScreenFitInSettings());
-        settingsFitButton.setTag("player_settings_fit");
-        updateSettingsFitButton();
-        fitRow.addView(settingsFitButton, new LinearLayout.LayoutParams(dp(112), dp(46)));
-        panel.addView(fitRow, marginParams(-1, -2, 0, dp(4), 0, 0));
-
-        LinearLayout delayRow = new LinearLayout(this);
-        delayRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout delayCopy = new LinearLayout(this);
-        delayCopy.setOrientation(LinearLayout.VERTICAL);
-        delayCopy.addView(text("Subtitle delay", 14, TEXT, true));
-        settingsSubtitleDelayHint = text(subtitleDelayHintLabel(), 10, MUTED, false);
-        delayCopy.addView(settingsSubtitleDelayHint);
-        delayRow.addView(delayCopy, new LinearLayout.LayoutParams(0, -2, 1f));
-        Button decreaseDelay = button("−0.25s", v -> adjustSubtitleDelay(-250L));
-        decreaseDelay.setContentDescription("Move subtitles earlier by 0.25 seconds");
-        delayRow.addView(decreaseDelay, new LinearLayout.LayoutParams(dp(84), dp(46)));
-        settingsSubtitleDelayButton = button("+0.25s", v -> adjustSubtitleDelay(250L));
-        settingsSubtitleDelayButton.setContentDescription("Move subtitles later by 0.25 seconds");
-        delayRow.addView(settingsSubtitleDelayButton, marginLayout(4, 0));
-        Button resetDelay = button("Reset", v -> setSubtitleDelay(0L));
-        resetDelay.setContentDescription("Reset subtitle delay");
-        delayRow.addView(resetDelay, new LinearLayout.LayoutParams(dp(64), dp(46)));
-        panel.addView(delayRow, marginParams(-1, -2, 0, dp(10), 0, 0));
-
-        dialog.setContentView(panel);
-        dialog.setCancelable(true);
-        dialog.setOnDismissListener(ignored -> {
-            if (settingsDialog == dialog) settingsDialog = null;
-            settingsSpeedButton = null;
-            settingsFitButton = null;
-            settingsSubtitleDelayButton = null;
-            settingsSpeedHint = null;
-            settingsSubtitleDelayHint = null;
-            scheduleControlsHide();
-        });
-        dialog.show();
-        Window window = dialog.getWindow();
-        if (window != null) {
-            applyImmersiveSystemBars(window);
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            WindowManager.LayoutParams lp = window.getAttributes();
-            lp.dimAmount = 0.72f;
-            int screenWidth = getResources().getDisplayMetrics().widthPixels;
-            if (television) {
-                lp.width = Math.min(dp(410), Math.round(screenWidth * 0.42f));
-                lp.height = WindowManager.LayoutParams.MATCH_PARENT;
-                lp.gravity = Gravity.END | Gravity.TOP;
-                lp.x = 0;
-                lp.y = 0;
-            } else {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    Api28WindowLayout.allowShortEdgeCutout(lp);
-                }
-                lp.width = screenWidth - dp(28);
-                lp.height = WindowManager.LayoutParams.WRAP_CONTENT;
-                lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-                lp.x = 0;
-                lp.y = dp(13);
-            }
-            window.setAttributes(lp);
-            window.setLayout(lp.width, lp.height);
-        }
-        settingsSpeedButton.requestFocus();
-    }
-
     private String subtitleDelayHintLabel() {
         if (subtitleDelayMs == 0L) return "At video timing";
         String sign = subtitleDelayMs > 0L ? "+" : "−";
         return sign + String.format(Locale.ROOT, "%.2f seconds", Math.abs(subtitleDelayMs) / 1000f);
+    }
+
+    private String phoneSubtitleDelayValueLabel() {
+        String sign = subtitleDelayMs > 0L ? "+" : subtitleDelayMs < 0L ? "−" : "";
+        return sign + String.format(Locale.ROOT, "%.2fs", Math.abs(subtitleDelayMs) / 1000f);
+    }
+
+    private String phoneSubtitleDelayDescription() {
+        return "Subtitle delay, " + subtitleDelayHintLabel().toLowerCase(Locale.ROOT);
     }
 
     private void adjustSubtitleDelay(long deltaMs) {
@@ -7035,8 +7068,9 @@ public final class OrbitPlayerActivity extends Activity {
         long resumePositionMs = player == null ? 0L : Math.max(0L, player.getCurrentPosition());
         String selected = subtitlesEnabled ? selectedSubtitleId : "";
         subtitleDelayMs = normalized;
-        if (settingsSubtitleDelayHint != null) {
-            settingsSubtitleDelayHint.setText(subtitleDelayHintLabel());
+        if (phoneSubtitleDelayValue != null) {
+            phoneSubtitleDelayValue.setText(phoneSubtitleDelayValueLabel());
+            phoneSubtitleDelayValue.setContentDescription(phoneSubtitleDelayDescription());
         }
         if (televisionSubtitleDelayValue != null) {
             televisionSubtitleDelayValue.setText(subtitleDelayHintLabel());
@@ -7054,7 +7088,7 @@ public final class OrbitPlayerActivity extends Activity {
         }
     }
 
-    private void cyclePlaybackSpeedInSettings() {
+    private void cyclePlaybackSpeed() {
         if (player == null) return;
         float[] speeds = {1f, 1.25f, 1.5f, 0.75f};
         int current = 0;
@@ -7067,19 +7101,19 @@ public final class OrbitPlayerActivity extends Activity {
         playbackSpeed = speeds[(current + 1) % speeds.length];
         player.setPlaybackParameters(
                 new androidx.media3.common.PlaybackParameters(playbackSpeed, 1f));
-        updateSettingsSpeedButton();
-        if (settingsSpeedHint != null) settingsSpeedHint.setText(playbackSpeedHintLabel());
+        updatePhonePlaybackSpeedButton();
     }
 
-    private void updateSettingsSpeedButton() {
-        if (settingsSpeedButton == null) return;
+    private void updatePhonePlaybackSpeedButton() {
+        if (phonePlaybackSpeedButton == null) return;
         String value = currentPlaybackSpeedLabel();
-        settingsSpeedButton.setText(value);
-        settingsSpeedButton.setContentDescription(
+        phonePlaybackSpeedButton.setText(value);
+        androidx.appcompat.widget.TooltipCompat.setTooltipText(phonePlaybackSpeedButton, "Playback speed: " + value);
+        phonePlaybackSpeedButton.setContentDescription(
                 "Playback speed is " + value + ". Tap to cycle playback speed.");
     }
 
-    private void cycleScreenFitInSettings() {
+    private void cycleScreenFit() {
         if (playerView == null) return;
         int[] modes = {AspectRatioFrameLayout.RESIZE_MODE_FIT,
                 AspectRatioFrameLayout.RESIZE_MODE_FILL,
@@ -7093,14 +7127,17 @@ public final class OrbitPlayerActivity extends Activity {
         }
         screenFitMode = modes[(current + 1) % modes.length];
         playerView.setResizeMode(screenFitMode);
-        updateSettingsFitButton();
+        updatePhoneScreenFitButton();
     }
 
-    private void updateSettingsFitButton() {
-        if (settingsFitButton == null) return;
+    private void updatePhoneScreenFitButton() {
+        if (phoneScreenFitButton == null) return;
         String value = screenFitLabel();
-        settingsFitButton.setText(value);
-        settingsFitButton.setContentDescription(
+        phoneScreenFitButton.setText("");
+        PhonePlayerChrome.actionIcon(phoneScreenFitButton,value.toLowerCase(Locale.ROOT),
+                screenFitMode == AspectRatioFrameLayout.RESIZE_MODE_FIT ? TEXT : TEAL);
+        androidx.appcompat.widget.TooltipCompat.setTooltipText(phoneScreenFitButton, "Screen fit: " + value);
+        phoneScreenFitButton.setContentDescription(
                 "Screen fit is " + value + ". Tap to cycle screen fit.");
     }
 
@@ -7111,11 +7148,6 @@ public final class OrbitPlayerActivity extends Activity {
         return "1×";
     }
 
-    private String playbackSpeedHintLabel() {
-        return Math.abs(playbackSpeed - 1f) < 0.001f
-                ? "Normal speed" : currentPlaybackSpeedLabel() + " speed";
-    }
-
     private String screenFitLabel() {
         if (screenFitMode == AspectRatioFrameLayout.RESIZE_MODE_FILL) return "Fill";
         if (screenFitMode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM) return "Zoom";
@@ -7124,12 +7156,15 @@ public final class OrbitPlayerActivity extends Activity {
 
     private void togglePlayPause() {
         if (player == null) return;
-        if (player.isPlaying()) player.pause(); else player.play();
+        // isPlaying is false during buffering even when playback is intended.
+        if (television ? player.isPlaying() : player.getPlayWhenReady()) player.pause();
+        else player.play();
         setControlsVisible(true);
     }
 
     private void updatePlayPauseButton(boolean isPlaying) {
         if (playPauseButton == null) return;
+        if (!television && player != null) isPlaying = player.getPlayWhenReady();
         playPauseButton.setText(isPlaying ? "Ⅱ" : "▶");
         playPauseButton.setContentDescription(isPlaying ? "Pause playback" : "Resume playback");
         playPauseButton.setSelected(isPlaying);
@@ -7147,12 +7182,8 @@ public final class OrbitPlayerActivity extends Activity {
             centerControls.setVisibility(visible && player != null && !player.isPlaying()
                     ? View.VISIBLE : visibility);
         }
-        infoView.setVisibility(visible && !television ? View.VISIBLE : View.GONE);
+        infoView.setVisibility(View.GONE);
         updateTelevisionMetadataVisibility();
-        if (pauseMetaView != null) {
-            pauseMetaView.setVisibility(visible && player != null && !player.isPlaying()
-                    ? View.VISIBLE : View.GONE);
-        }
         if (visible) {
             updateTimeAndPrompts();
             scheduleTimelineRefresh();
@@ -7204,7 +7235,8 @@ public final class OrbitPlayerActivity extends Activity {
         return episodeDrawerPanel != null
                 || (sourcesDialog != null && sourcesDialog.isShowing())
                 || (audioTracksDialog != null && audioTracksDialog.isShowing())
-                || (settingsDialog != null && settingsDialog.isShowing());
+                || (televisionSubtitleDelayDialog != null
+                        && televisionSubtitleDelayDialog.isShowing());
     }
 
     private void saveProgress() {
@@ -7375,9 +7407,9 @@ public final class OrbitPlayerActivity extends Activity {
             audioTracksDialog = null;
             if (dialog.isShowing()) dialog.dismiss();
         }
-        if (settingsDialog != null) {
-            Dialog dialog = settingsDialog;
-            settingsDialog = null;
+        if (televisionSubtitleDelayDialog != null) {
+            Dialog dialog = televisionSubtitleDelayDialog;
+            televisionSubtitleDelayDialog = null;
             if (dialog.isShowing()) dialog.dismiss();
         }
     }
@@ -7442,7 +7474,7 @@ public final class OrbitPlayerActivity extends Activity {
         if (request == null) return;
         if (titleView != null) titleView.setText(request.media.title);
         if (episodeView != null && !television) {
-            String caption = episodeCaption();
+            String caption = phoneTitleCaption();
             episodeView.setText(caption);
             episodeView.setVisibility(caption.isEmpty() ? View.GONE : View.VISIBLE);
         }
@@ -7746,6 +7778,15 @@ public final class OrbitPlayerActivity extends Activity {
         if (promptButton != null) promptButton.setEnabled(true);
     }
 
+    private String phoneTitleCaption() {
+        String episode = episodeCaption();
+        if (!episode.isEmpty()) return episode;
+        String type = request.media.mediaType;
+        if (!type.isEmpty()) type = type.substring(0, 1).toUpperCase(Locale.ROOT)
+                + type.substring(1).toLowerCase(Locale.ROOT);
+        return type + (request.media.year.isEmpty() ? "" : (type.isEmpty() ? "" : " · ") + request.media.year);
+    }
+
     private String episodeCaption() {
         if (request.episode.id.isEmpty() && request.episode.title.isEmpty()
                 && request.episode.season < 1 && request.episode.number < 1) return "";
@@ -7833,6 +7874,11 @@ public final class OrbitPlayerActivity extends Activity {
         return out.toString();
     }
 
+    private static String formatPhoneTime(long value) {
+        String formatted = formatTime(value);
+        return formatted.indexOf(':') == 1 ? "0" + formatted : formatted;
+    }
+
     private static String formatTime(long value) {
         long totalSeconds = Math.max(0L, value / 1000L);
         long seconds = totalSeconds % 60L;
@@ -7903,6 +7949,9 @@ public final class OrbitPlayerActivity extends Activity {
                 view.setScaleY(1f);
             }
         });
+        if (!television && !primary) {
+            PhonePlayerChrome.styleAction(button, true, 0);
+        }
     }
 
     private void setSkipTransportLabel(Button button, String symbol, String contentDescription) {
@@ -8695,11 +8744,28 @@ public final class OrbitPlayerActivity extends Activity {
         if (tvLinkDiscoveryView != null || youtubeTrailerWebView != null) return super.dispatchKeyEvent(event);
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
-            if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) { togglePlayPause(); return true; }
+            boolean isTransportControlFocused = television && controlsVisible
+                    && ((playPauseButton != null && playPauseButton.hasFocus())
+                            || (seekBar != null && seekBar.hasFocus()));
+            if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                if (event.getRepeatCount() == 0) togglePlayPause();
+                return true;
+            }
             if (code == KeyEvent.KEYCODE_MEDIA_REWIND) { seekBy(-10_000L); return true; }
             if (code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) { seekBy(10_000L); return true; }
             if (!controlsVisible && code == KeyEvent.KEYCODE_DPAD_LEFT) { seekBy(-10_000L); return true; }
             if (!controlsVisible && code == KeyEvent.KEYCODE_DPAD_RIGHT) { seekBy(10_000L); return true; }
+            if (isTransportControlFocused
+                    && (code == KeyEvent.KEYCODE_DPAD_LEFT
+                            || code == KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                seekBy(code == KeyEvent.KEYCODE_DPAD_LEFT ? -10_000L : 10_000L);
+                return true;
+            }
+            if (isTransportControlFocused
+                    && (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER)) {
+                if (event.getRepeatCount() == 0) togglePlayPause();
+                return true;
+            }
             if (!controlsVisible && television
                     && (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER)) {
                 // A visible prompt is outside the transport overlay. Its focused
@@ -8708,17 +8774,12 @@ public final class OrbitPlayerActivity extends Activity {
                         && promptButton.isEnabled() && promptButton.hasFocus()) {
                     return super.dispatchKeyEvent(event);
                 }
-                togglePlayPause(); return true;
+                if (event.getRepeatCount() == 0) togglePlayPause();
+                return true;
             }
             if (!controlsVisible && television
                     && (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN)) {
                 setControlsVisible(true); return true;
-            }
-            if (controlsVisible && television && seekBar != null && seekBar.hasFocus()
-                    && (code == KeyEvent.KEYCODE_DPAD_LEFT
-                            || code == KeyEvent.KEYCODE_DPAD_RIGHT)) {
-                seekBy(code == KeyEvent.KEYCODE_DPAD_LEFT ? -10_000L : 10_000L);
-                return true;
             }
             if (!controlsVisible && !television
                     && (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER)) {

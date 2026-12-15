@@ -20,20 +20,20 @@ dependencies {
     // Needs access to base CloudstreamPlugin and Extractors
     implementation(project(":library"))
     implementation(libs.nicehttp)
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation(libs.desktopOkhttp)
 
     // Logging and common utils
     implementation(project(":common"))
 
     // Coroutines for plugin dispatcher & invoker isolation
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    implementation(libs.kotlinx.coroutines.core)
 
     // Dalvik-to-JVM transcompiler
     implementation("de.femtopedia.dex2jar:dex-tools:2.4.38")
     implementation(libs.fastutil) // Required by the DEX method splitter
 
     // JSON for manifest parsing
-    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.21.9")
+    implementation(libs.desktopJackson)
 
     // ASM Bytecode Manipulation for Static Verification
     implementation(libs.asm)
@@ -47,7 +47,7 @@ dependencies {
     implementation("net.dongliu:apk-parser:2.6.10")
 
     testImplementation(kotlin("test"))
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    testImplementation(libs.kotlinx.coroutines.test)
 }
 
 tasks.withType<Test> {

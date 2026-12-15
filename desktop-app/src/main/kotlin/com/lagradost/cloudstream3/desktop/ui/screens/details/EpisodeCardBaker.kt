@@ -3,6 +3,8 @@ package com.lagradost.cloudstream3.desktop.ui.screens.details
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.Color4f
+import org.jetbrains.skia.Gradient
 import org.jetbrains.skia.BlendMode
 import org.jetbrains.skia.FilterTileMode
 import org.jetbrains.skia.Image
@@ -117,8 +119,7 @@ object EpisodeCardBaker {
             thumbHeight * 0.60f,
             0f,
             thumbHeight,
-            intArrayOf(0xFF000000.toInt(), 0x00000000),
-            floatArrayOf(0.0f, 1.0f),
+            Gradient(Gradient.Colors(arrayOf(Color4f(0xFF000000.toInt()), Color4f(0x00000000)), floatArrayOf(0.0f, 1.0f), FilterTileMode.CLAMP)),
         )
         val maskPaint = Paint().apply {
             shader = alphaShader
@@ -133,8 +134,7 @@ object EpisodeCardBaker {
             height * 0.50f,
             0f,
             height.toFloat(),
-            intArrayOf(0x00000000, 0x330A0B0E, 0x8C0A0B0E.toInt(), 0xD90A0B0E.toInt()),
-            floatArrayOf(0.0f, 0.35f, 0.70f, 1.0f),
+            Gradient(Gradient.Colors(arrayOf(Color4f(0x00000000), Color4f(0x330A0B0E), Color4f(0x8C0A0B0E.toInt()), Color4f(0xD90A0B0E.toInt())), floatArrayOf(0.0f, 0.35f, 0.70f, 1.0f), FilterTileMode.CLAMP)),
         )
         val textScrimPaint = Paint().apply { shader = textScrimShader }
         canvas.drawRect(Rect.makeLTRB(0f, height * 0.50f, width.toFloat(), height.toFloat()), textScrimPaint)
