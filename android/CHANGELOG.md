@@ -4,7 +4,7 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
-## 1.0.0.22 — 2026-12-15 (local closure)
+## [1.0.0.22](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22) — 2026-12-15
 
 - Android 8.0 (API 26) or later is required. The build targets API 36.
 - Updated Jackson and Guava address the previously identified dependency advisories.
@@ -12,8 +12,6 @@ The **Unreleased** section records Android changes being prepared for the next r
 - Android TV playback links Play/Pause and the timeline into one remote focus stop. Left/Right seeks immediately in 10-second steps, held arrows continue seeking, Center toggles playback, and seeking preserves playback state. Up from Sources returns directly to Play/Pause.
 - Android phone playback uses a compact, icon-first header with the Orbit mark, title and episode information, live source count, inline speed and subtitle timing, and state-aware captions and screen-fit icons. Square translucent controls retain touch targets and accessible labels. Narrow screens use an adaptive second row.
 - Android phone playback centers the transport, aligns timestamps with the seek bar, and displays a scrub-position thumbnail with an internal time label. Phone playback buttons follow playback intent during buffering. Isolated side taps reveal controls instead of resuming playback.
-
-Version 1.0.0.22 was closed locally and has not been published. Android 17 local-network permission behavior remains unverified. The local APK uses a test certificate compatible with the locally preserved 1.0.0.20 APK. Published downloads remain at 1.0.0.20.
 
 ## [1.0.0.20](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20) — 2026-12-13
 

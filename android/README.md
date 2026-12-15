@@ -2,12 +2,12 @@
 
 Auras Orbit for Android brings your selected extensions to phones and Android TV. Browse provider shelves and catalogs, search for titles and people, play streams, and keep your own library and progress on the device.
 
-**Latest stable release:** [Android APKs, version 1.0.0.20](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)<br>
-**Downloads:** [Android APKs, version 1.0.0.20](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)
+**Latest stable release:** [Android APKs, version 1.0.0.22](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22)<br>
+**Downloads:** [Android APKs, version 1.0.0.22](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22)
 
 ## Install and get started
 
-1. Download an Android APK from the [1.0.0.20 release](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20) to your phone or TV and install it. Android may ask you to allow installs from the app used to open the APK.
+1. Download an Android APK from the [1.0.0.22 release](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22) to your phone or TV and install it. Android may ask you to allow installs from the app used to open the APK.
 2. Open Orbit and choose or create a local profile.
 3. Open **Extensions**, add a repository you trust, and install the providers you want to use.
 4. Browse **Home**, search, or use **Explore** for catalogs, genres, and providers.
@@ -21,19 +21,15 @@ Choose a provider link under **Sources**, then select available video and audio 
 
 Optional peer-to-peer torrent streaming is off by default. When enabled, other peers in the swarm can see your public IP address. Only access content you are authorized to watch.
 
-### Local version 1.0.0.22
+### Playback in 1.0.0.22
 
-The locally closed 1.0.0.22 build uses an icon-first phone toolbar with source counts, speed and subtitle timing. It keeps the toolbar on one row where space permits. The player centers the transport controls, aligns elapsed and total time with the seek bar, and shows a time label and thumbnail while scrubbing. Published downloads remain at 1.0.0.20.
+Phone playback has an icon-first toolbar with source counts, speed and subtitle timing. The player centers the transport controls, aligns elapsed and total time with the seek bar, and shows a time label and thumbnail while scrubbing.
 
-The local build requires Android 8.0 (API 26) or later and targets API 36. An isolated target-37 test build exposes a local-network consent action under Connections. Android 17 grant and denial behavior remains unverified. Installed extensions share the app's local-network permission, so grant it only when you trust your extensions.
-
-The local build uses Jackson 2.21.10 (annotations 2.21) and Guava 33.8.0-android. Its resolved Android dependencies matched the earlier 248-coordinate scan, which reported zero known OSV matches at the time. No fresh online advisory lookup was performed.
-
-TV local-plugin import uses the application-document chooser and verifies read grants. Selection and cancellation passed in the recorded checks. Phone playback was accepted by the user after confirming torrent playback.
+On TV, Play/Pause and the timeline share one remote focus stop. Left and Right seek in 10-second steps, and Center toggles playback. Seeking preserves the current playback state. Up from Sources returns directly to Play/Pause.
 
 ### Release signing
 
-Android release builds require a signer through the AURAS_RELEASE_* environment variables or an ignored local signing properties file. The local 1.0.0.22 APK uses a test certificate compatible with the locally preserved 1.0.0.20 APK. Production signing identity remains unconfirmed and was accepted as non-blocking for local closure. Android updates still require a compatible signing identity. Never share signing keys or passwords.
+Android requires a compatible signing certificate to install an update over an existing copy. The published 1.0.0.22 APK uses the Auras Orbit Local Test certificate. Never share signing keys or passwords.
 
 ## Profiles and privacy
 
@@ -45,7 +41,7 @@ The `.orbitlib` library export contains saved titles, provider URLs, statuses, a
 
 ## Links
 
-- [Download Android](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)
+- [Download Android](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22)
 - [Release history](CHANGELOG.md)
 - [Main Orbit guide](../README.md)
 - [Report a problem or request a feature](https://github.com/SMRiaz-SA/Auras-Orbit/issues)

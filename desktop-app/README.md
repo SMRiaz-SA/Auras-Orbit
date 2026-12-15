@@ -2,15 +2,15 @@
 
 Auras Orbit for Windows brings your chosen extensions into a desktop app for discovering titles, playing streams, and keeping a local library and watch progress.
 
-**Latest stable release:** [Windows downloads, version 1.0.0.20](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)<br>
+**Latest stable release:** [Windows downloads, version 1.0.0.22](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22)<br>
 **Supported system:** Windows 10 or 11, 64-bit<br>
-**Downloads:** [Windows installer and portable ZIP](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)
+**Downloads:** [Windows installer and portable ZIP](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22)
 
-**Local version 1.0.0.22:** The Windows player timeline stays in sync with playback and dragging. The local installer passed installation, upgrade, launch and uninstall checks. The installer is unsigned, and signing is non-blocking for this local release. Published downloads remain at 1.0.0.20.
+**Version 1.0.0.22:** The Windows player timeline stays in sync with playback and dragging. The installer is unsigned, so Windows may show a publisher warning.
 
 ## Install and get started
 
-1. Download the Windows installer or portable ZIP from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20).
+1. Download the Windows installer or portable ZIP from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22).
 2. Run the installer, or extract the portable ZIP and keep its folders together. Start **Auras-Orbit**.
 3. Choose or create a local profile.
 4. Open **Extensions**, add a repository you trust, and install the providers you want to use.
@@ -32,7 +32,7 @@ Orbit does not host or verify provider catalogs, links, or availability. Provide
 
 ## Links
 
-- [Download Orbit for Windows](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)
+- [Download Orbit for Windows](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22)
 - [Main Orbit guide](../README.md) · [Release history](../CHANGELOG.md)
 - [Android guide](../android/README.md)
 - [Report a problem or request a feature](https://github.com/SMRiaz-SA/Auras-Orbit/issues)

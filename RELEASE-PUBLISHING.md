@@ -1,6 +1,6 @@
 # Release publishing guide
 
-Version 1.0.0.22 is prepared locally. Publication requires a separate owner decision. No tag or release should be created as part of local preparation.
+Version 1.0.0.22 is published. Future releases require an owner decision before pushing a release tag.
 
 ## Before publishing
 

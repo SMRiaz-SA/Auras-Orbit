@@ -4,11 +4,11 @@
 
 Auras Orbit brings the extensions you choose into one place to discover titles, play streams, and keep your own library and watch progress. It is an independent client: Orbit does not host media or curate provider catalogs, and what you can browse depends on the extensions and add-ons you install.
 
-**Latest stable release:** [Version 1.0.0.20 on GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)<br>
+**Latest stable release:** [Version 1.0.0.22 on GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22)<br>
 **Platforms:** Windows 10 or 11 (64-bit), Android phones, and Android TV<br>
-**Downloads:** [Windows and Android downloads for 1.0.0.20](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)
+**Downloads:** [Windows and Android downloads for 1.0.0.22](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22)
 
-Version 1.0.0.22 is closed locally. Its Android build requires Android 8.0 (API 26) or later. Published downloads remain at 1.0.0.20. Version 1.0.0.22 has not been published.
+Version 1.0.0.22 requires Android 8.0 (API 26) or later.
 
 ## What you can do
 
@@ -41,9 +41,9 @@ These screens show a clean installation with no repositories or providers instal
 
 ### Windows
 
-The published Windows package is version 1.0.0.20. The local 1.0.0.22 installer has been verified for installation, upgrade, launch and uninstall. It is unsigned and is not available from the release link below.
+The Windows release includes an installer and a portable ZIP. The installer is unsigned, so Windows may show a publisher warning.
 
-1. Download the Windows installer or portable ZIP from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20).
+1. Download the Windows installer or portable ZIP from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22).
 2. Install Orbit, or extract the portable ZIP while keeping its folders together, then start **Auras-Orbit**.
 3. Choose or create a local profile.
 4. Open **Extensions**, add a repository you trust, and install the providers you want to use.
@@ -53,7 +53,7 @@ The embedded player interface requires Microsoft's [WebView2 Evergreen Runtime](
 
 ### Android phone or TV
 
-1. Download the Android APK from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20) and install it on your device.
+1. Download the Android APK from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22) and install it on your device.
 2. Open Orbit and choose or create a local profile.
 3. In **Extensions**, add a repository you trust and install providers.
 4. Browse Home, Search, or Explore. Android TV supports remote navigation.
@@ -72,7 +72,7 @@ Catalog requests go to the selected extensions or add-ons. Windows' Explore scre
 
 ## Useful links
 
-- [Download Orbit](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.20)
+- [Download Orbit](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22)
 - [Release history](CHANGELOG.md)
 - [Android guide](android/README.md) · [Windows guide](desktop-app/README.md)
 - [Report a problem or request a feature](https://github.com/SMRiaz-SA/Auras-Orbit/issues)
