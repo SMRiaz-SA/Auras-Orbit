@@ -3,10 +3,10 @@ package com.lagradost.cloudstream3.desktop.ui.screens.details
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import org.jetbrains.skia.Bitmap
-import org.jetbrains.skia.Color4f
-import org.jetbrains.skia.Gradient
 import org.jetbrains.skia.BlendMode
+import org.jetbrains.skia.Color4f
 import org.jetbrains.skia.FilterTileMode
+import org.jetbrains.skia.Gradient
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageFilter
 import org.jetbrains.skia.Paint
