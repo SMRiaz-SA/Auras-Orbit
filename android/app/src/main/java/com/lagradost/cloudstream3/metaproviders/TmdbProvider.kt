@@ -50,7 +50,7 @@ import retrofit2.Response
 import java.util.Calendar
 import java.io.IOException
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.ArrayDeque
 import okhttp3.OkHttpClient
 import okhttp3.ResponseBody
 import okio.Buffer
@@ -438,7 +438,43 @@ open class TmdbProvider : MainAPI() {
 
 private const val TMDB_API_HOST = "api.themoviedb.org"
 private const val TMDB_MAX_RESPONSE_BYTES = 2L * 1024L * 1024L
-private const val TMDB_MAX_RUNTIME_REQUESTS = 256
+private val orbitTmdbBudget = TmdbRequestBudget()
+
+/** Shared across SDK clients so recreating a repository cannot bypass a limit or cooldown. */
+internal class TmdbRequestBudget(
+    private val wallClockMillis: () -> Long = System::currentTimeMillis,
+    private val clockNanos: () -> Long = System::nanoTime,
+) {
+    private val starts = ArrayDeque<Long>()
+    private var resumeAt: Long? = null
+
+    @Synchronized fun tryAcquire(): Boolean {
+        val now = clockNanos()
+        if (resumeAt?.let { now - it < 0L } == true) return false
+        resumeAt = null
+        while (starts.isNotEmpty() && now - starts.first >= TimeUnit.MINUTES.toNanos(1)) {
+            starts.removeFirst()
+        }
+        if (starts.size >= 256) return false
+        starts.addLast(now)
+        return true
+    }
+
+    @Synchronized fun rateLimited(retryAfter: String?) {
+        val header = retryAfter?.trim().orEmpty()
+        val numeric = header.toLongOrNull()?.takeIf { it >= 0L }
+        val dateSeconds = if (numeric == null) try {
+            val target = java.time.ZonedDateTime.parse(header,
+                java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+            val remaining = (target - wallClockMillis()).coerceAtLeast(0L)
+            (remaining / 1000L) + if (remaining % 1000L == 0L) 0L else 1L
+        } catch (_: RuntimeException) { null } else null
+        // Honor normal server delays; cap absurd or malformed values to a safe monotonic range.
+        val seconds = (numeric ?: dateSeconds ?: 60L).coerceIn(1L, 365L * 24 * 60 * 60)
+        val until = clockNanos() + TimeUnit.SECONDS.toNanos(seconds)
+        if (resumeAt?.let { until - it > 0L } != false) resumeAt = until
+    }
+}
 
 /** Shared Orbit TMDB SDK client. Keep metadata lookups on the same hardened API transport. */
 internal fun createOrbitTmdbClient(candidateApiKey: String? = null): Tmdb {
@@ -465,8 +501,6 @@ fun verifyOrbitTmdbApiKey(candidateApiKey: String): Boolean {
 
 /** Keeps the SDK's TMDB API-key interceptor while bounding every Orbit-owned request. */
 private class OrbitTmdb(apiKey: String, private val apiKeyProvider: () -> String) : Tmdb(apiKey) {
-    private val requestCount = AtomicInteger()
-
     override fun setOkHttpClientDefaults(builder: OkHttpClient.Builder) {
         super.setOkHttpClientDefaults(builder)
         builder.connectTimeout(8, TimeUnit.SECONDS)
@@ -492,10 +526,11 @@ private class OrbitTmdb(apiKey: String, private val apiKeyProvider: () -> String
                     || url.username.isNotEmpty() || url.password.isNotEmpty()) {
                     throw IOException("TMDB request is outside the fixed HTTPS API origin")
                 }
-                if (requestCount.incrementAndGet() > TMDB_MAX_RUNTIME_REQUESTS) {
+                if (!orbitTmdbBudget.tryAcquire()) {
                     throw IOException("TMDB request budget is exhausted")
                 }
                 val response = chain.proceed(request)
+                if (response.code == 429) orbitTmdbBudget.rateLimited(response.header("Retry-After"))
                 val body = response.body
                 if (body.contentLength() > TMDB_MAX_RESPONSE_BYTES) {
                     body.close()

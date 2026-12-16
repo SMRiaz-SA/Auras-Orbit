@@ -62,7 +62,7 @@ public final class DownloadQueueSavedOfflineUiInstrumentationTest {
     private static final String TEST_FILE_PREFIX = "Orbit-Saved-Offline-UI-";
     private static final String TEST_SOURCE_ID = "orbit-local-saved-offline-ui-fixture";
     private static final String TEST_TITLE = "Orbit Saved Offline UI Fixture";
-    private static final String ORIGIN_HOST = "saved-offline-fixture.example";
+    private static final String ORIGIN_HOST = "download-origin.example";
     private static final long TRANSFER_TIMEOUT_MS = 20_000L;
     private static final long CLEANUP_TIMEOUT_MS = 10_000L;
 

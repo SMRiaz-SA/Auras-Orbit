@@ -119,7 +119,8 @@ fun LoadResponse.addActors(actors: List<Actor>?) {
 fun LoadResponse.addImdbId(id: String?) {
     if (id == null) return
     val current = getSyncData() ?: linkedMapOf()
-    val encoded = current[""]
+    val prefix = LoadResponse.configuredSimklIdPrefix()
+    val encoded = current[prefix]
     val ids = try {
         if (encoded.isNullOrBlank()) linkedMapOf() else MainAPIKt.getMapper().readValue(
             encoded,
@@ -129,7 +130,7 @@ fun LoadResponse.addImdbId(id: String?) {
         linkedMapOf()
     }
     ids["Imdb"] = id
-    current[""] = MainAPIKt.getMapper().writeValueAsString(ids)
+    current[prefix] = MainAPIKt.getMapper().writeValueAsString(ids)
     setSyncData(current)
 }
 

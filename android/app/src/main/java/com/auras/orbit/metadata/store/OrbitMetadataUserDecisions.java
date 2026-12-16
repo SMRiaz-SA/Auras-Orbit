@@ -29,6 +29,131 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
     public enum Field { TITLE, SYNOPSIS, GENRE, CAST, BACKDROP }
     public enum IdentityCorrectionOperation { MERGE, SPLIT, LINK, UNLINK, UNDO }
 
+    // Worker-side card reads often ask for several fields of the same item. Remember only hashes.
+    private final Map<String, String> checkedUrls = new LinkedHashMap<String, String>(128, .75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+            return size() > 1024;
+        }
+    };
+
+    public static String decisionKey(String profileId, String providerId, String stableId) {
+        return OrbitMetadataCacheDatabase.sourceKey(profileId, providerId, stableId, "");
+    }
+
+    /** Returns the address used for this item's decisions, including unresolved legacy conflicts. */
+    public synchronized String resolvedDecisionKey(String profileId, String providerId,
+            String stableId, String detailUrl) {
+        if (profileId == null || providerId == null || stableId == null) return null;
+        return resolveDecisionKey(profileId, providerId, stableId, detailUrl);
+    }
+
+    /**
+     * Old hashes are irreversible. Only an exact old address can identify a legacy row safely.
+     * Re-key its decisions before a read or edit, leaving provider caches URL-scoped. When both
+     * addresses have identity corrections, retain the exact legacy address. Moving either group
+     * onto the other would destroy the source references needed to undo a whole correction.
+     */
+    private synchronized String resolveDecisionKey(String profileId, String providerId,
+            String stableId, String detailUrl) {
+        if (detailUrl == null || detailUrl.isEmpty()) return decisionKey(profileId, providerId, stableId);
+        String old = OrbitMetadataCacheDatabase.sourceKey(profileId, providerId, stableId, detailUrl);
+        if (stableId.trim().isEmpty()) return old;
+        String known = checkedUrls.get(old);
+        if (known != null) return known;
+        String key = decisionKey(profileId, providerId, stableId);
+        String scope = OrbitMetadataCacheDatabase.sourceKey(profileId, "", "", "");
+        SQLiteDatabase db = getReadableDatabase();
+        if (!lastEvents(db, scope, old).isEmpty()) {
+            db = getWritableDatabase();
+            db.beginTransaction();
+            try {
+                Map<String, DecisionOrder> legacy = lastEvents(db, scope, old);
+                if (legacy.containsKey("IDENTITY") && lastEvents(db, scope, key).containsKey("IDENTITY")) {
+                    // Keep every decision on the legacy address, including its history. Do not
+                    // cache this result because a later explicit correction can change the state.
+                    db.setTransactionSuccessful();
+                    return old;
+                }
+                migrateDecisions(db, scope, old, key);
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+        }
+        checkedUrls.put(old, key);
+        return key;
+    }
+
+    private static final class DecisionOrder {
+        final long eventId;
+        final long modified;
+        final boolean rejected;
+
+        DecisionOrder(Cursor row) {
+            eventId = row.getLong(1);
+            modified = row.getLong(2);
+            rejected = row.getInt(3) != 0;
+        }
+
+        boolean winsOver(DecisionOrder other) {
+            // History also orders CLEAR/UNDO entries with no remaining value. Before v3, use
+            // the stored edit time and favor a rejection when two URL variants are tied.
+            if (other == null) return true;
+            if (eventId != other.eventId) return eventId > other.eventId;
+            if (modified != other.modified) return modified > other.modified;
+            return rejected && !other.rejected;
+        }
+    }
+
+    private static Map<String, DecisionOrder> lastEvents(SQLiteDatabase db, String scope, String key) {
+        Map<String, DecisionOrder> events = new LinkedHashMap<>();
+        try (Cursor rows = db.rawQuery(
+                "SELECT field,0,modified_ms,0 FROM user_display_override WHERE profile_scope=?1 AND source_key=?2 "
+                + "UNION ALL SELECT 'TMDB_'||media_kind,0,modified_ms,decision='REJECT' FROM user_catalog_link "
+                + "WHERE profile_scope=?1 AND source_key=?2 "
+                + "UNION ALL SELECT field,MAX(event_id),0,0 FROM user_decision_history "
+                + "WHERE profile_scope=?1 AND source_key=?2 GROUP BY field "
+                + "UNION ALL SELECT 'IDENTITY',0,0,0 FROM user_identity_assignment "
+                + "WHERE profile_scope=?1 AND source_key=?2 "
+                + "UNION ALL SELECT 'IDENTITY',0,0,0 FROM identity_correction_history "
+                + "WHERE profile_scope=?1 AND source_key=?2 GROUP BY source_key", new String[]{scope, key})) {
+            while (rows.moveToNext()) {
+                String field = rows.getString(0);
+                DecisionOrder order = new DecisionOrder(rows);
+                if (order.winsOver(events.get(field))) events.put(field, order);
+            }
+        }
+        return events;
+    }
+
+    private static void migrateDecisions(SQLiteDatabase db, String scope, String old, String key) {
+        Map<String, DecisionOrder> current = lastEvents(db, scope, key);
+        ContentValues moved = new ContentValues();
+        moved.put("source_key", key);
+        for (Map.Entry<String, DecisionOrder> event : lastEvents(db, scope, old).entrySet()) {
+            String field = event.getKey();
+            if ("IDENTITY".equals(field)) {
+                // The caller keeps competing groups on their original addresses.
+                String where = "profile_scope=? AND source_key=?";
+                String[] args = {scope, old};
+                db.update("user_identity_assignment", moved, where, args);
+                db.update("identity_correction_history", moved, where, args);
+                continue;
+            }
+            boolean catalog = field.startsWith("TMDB_");
+            String table = catalog ? "user_catalog_link" : "user_display_override";
+            String name = catalog ? field.substring(5) : field;
+            String where = "profile_scope=? AND source_key=? AND " + (catalog ? "media_kind=?" : "field=?");
+            DecisionOrder latest = current.get(field);
+            if (event.getValue().winsOver(latest)) {
+                if (latest != null) db.delete(table, where, new String[]{scope, key, name});
+                db.update(table, moved, where, new String[]{scope, old, name});
+            } else {
+                db.delete(table, where, new String[]{scope, old, name});
+            }
+            db.update("user_decision_history", moved, "profile_scope=? AND source_key=? AND field=?",
+                    new String[]{scope, old, field});
+        }
+    }
+
     public OrbitMetadataUserDecisions(Context context) {
         super(context, DATABASE_NAME, null, VERSION);
         setWriteAheadLoggingEnabled(true);
@@ -160,7 +285,7 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
             throw new IllegalArgumentException("Explicit typed TMDB ID required");
         }
         String profileScope = OrbitMetadataCacheDatabase.sourceKey(profileId, "", "", "");
-        String source = OrbitMetadataCacheDatabase.sourceKey(profileId, providerId, stableId, detailUrl);
+        String source = resolveDecisionKey(profileId, providerId, stableId, detailUrl);
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
@@ -197,7 +322,7 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
         if (profileId == null || providerId == null || stableId == null
                 || !("MOVIE".equals(mediaKind) || "SERIES".equals(mediaKind))) return null;
         String scope = OrbitMetadataCacheDatabase.sourceKey(profileId, "", "", "");
-        String source = OrbitMetadataCacheDatabase.sourceKey(profileId, providerId, stableId, detailUrl);
+        String source = resolveDecisionKey(profileId, providerId, stableId, detailUrl);
         try (Cursor c = getReadableDatabase().query("user_catalog_link",
                 new String[]{"catalog_id","decision","revision"},
                 "profile_scope=? AND source_key=? AND catalog='TMDB' AND media_kind=?",
@@ -212,7 +337,7 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
         if (profileId == null || providerId == null || stableId == null
                 || !("MOVIE".equals(mediaKind) || "SERIES".equals(mediaKind))) return;
         String scope = OrbitMetadataCacheDatabase.sourceKey(profileId, "", "", "");
-        String source = OrbitMetadataCacheDatabase.sourceKey(profileId, providerId, stableId, detailUrl);
+        String source = resolveDecisionKey(profileId, providerId, stableId, detailUrl);
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
@@ -226,9 +351,8 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
                 db.delete("user_catalog_link",
                         "profile_scope=? AND source_key=? AND catalog='TMDB' AND media_kind=?",
                         new String[]{scope, source, mediaKind});
-                appendHistory(db, scope, source, "TMDB_" + mediaKind, previous, "", "CLEAR",
-                        System.currentTimeMillis());
             }
+            recordClear(db, scope, source, "TMDB_" + mediaKind, previous);
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
     }
@@ -239,14 +363,15 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
         if (profileId == null || providerId == null || stableId == null
                 || !("MOVIE".equals(mediaKind) || "SERIES".equals(mediaKind))) return false;
         String scope = OrbitMetadataCacheDatabase.sourceKey(profileId, "", "", "");
-        String source = OrbitMetadataCacheDatabase.sourceKey(profileId, providerId, stableId, detailUrl);
+        String source = resolveDecisionKey(profileId, providerId, stableId, detailUrl);
         String field = "TMDB_" + mediaKind;
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
             String previous, next;
             try (Cursor last = db.rawQuery("SELECT previous_value,next_value FROM user_decision_history "
-                    + "WHERE profile_scope=? AND source_key=? AND field=? ORDER BY event_id DESC LIMIT 1",
+                    + "WHERE profile_scope=? AND source_key=? AND field=? "
+                    + "AND previous_value<>next_value ORDER BY event_id DESC LIMIT 1",
                     new String[]{scope, source, field})) {
                 if (!last.moveToFirst()) return false;
                 previous = last.getString(0);
@@ -541,8 +666,8 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
         } finally { db.endTransaction(); }
     }
 
-    private static String identitySourceKey(String profileId, IdentitySource source) {
-        return OrbitMetadataCacheDatabase.sourceKey(profileId, source.providerId,
+    private String identitySourceKey(String profileId, IdentitySource source) {
+        return resolveDecisionKey(profileId, source.providerId,
                 source.stableId, source.detailUrl);
     }
 
@@ -636,7 +761,7 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
             throw new IllegalArgumentException("Override must be nonblank and within the text budget");
         SQLiteDatabase db = getWritableDatabase();
         String profileScope = OrbitMetadataCacheDatabase.sourceKey(profileId, "", "", "");
-        String sourceKey = OrbitMetadataCacheDatabase.sourceKey(profileId, providerId, stableId, detailUrl);
+        String sourceKey = resolveDecisionKey(profileId, providerId, stableId, detailUrl);
         db.beginTransaction();
         try {
             long revision = 1L;
@@ -669,7 +794,7 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
                        String detailUrl, Field field) {
         if (profileId == null || providerId == null || stableId == null || field == null) return null;
         String scope = OrbitMetadataCacheDatabase.sourceKey(profileId, "", "", "");
-        String source = OrbitMetadataCacheDatabase.sourceKey(profileId, providerId, stableId, detailUrl);
+        String source = resolveDecisionKey(profileId, providerId, stableId, detailUrl);
         try (Cursor c = getReadableDatabase().query("user_display_override",
                 new String[]{"display_value"}, "profile_scope=? AND source_key=? AND field=?",
                 new String[]{scope, source, field.name()}, null, null, null, "1")) {
@@ -681,7 +806,7 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
                       String detailUrl, Field field) {
         if (profileId == null || providerId == null || stableId == null || field == null) return;
         String scope = OrbitMetadataCacheDatabase.sourceKey(profileId, "", "", "");
-        String source = OrbitMetadataCacheDatabase.sourceKey(profileId, providerId, stableId, detailUrl);
+        String source = resolveDecisionKey(profileId, providerId, stableId, detailUrl);
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
@@ -694,11 +819,17 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
             if (previous != null) {
                 db.delete("user_display_override", "profile_scope=? AND source_key=? AND field=?",
                         new String[]{scope, source, field.name()});
-                appendHistory(db, scope, source, field.name(), previous, "", "CLEAR",
-                        System.currentTimeMillis());
             }
+            recordClear(db, scope, source, field.name(), previous);
             db.setTransactionSuccessful();
         } finally { db.endTransaction(); }
+    }
+
+    private static void recordClear(SQLiteDatabase db, String scope, String source,
+            String field, String previous) {
+        // Every explicit clear advances the migration ordering, even when already empty.
+        // Undo selects only effective changes, so empty-to-empty markers do not hide them.
+        appendHistory(db, scope, source, field, previous, "", "CLEAR", System.currentTimeMillis());
     }
 
     /** Undo one explicit field change only when its recorded result is still current. */
@@ -706,14 +837,15 @@ public final class OrbitMetadataUserDecisions extends SQLiteOpenHelper {
             String stableId, String detailUrl, Field field, long nowMs) {
         if (profileId == null || providerId == null || stableId == null || field == null) return false;
         String scope = OrbitMetadataCacheDatabase.sourceKey(profileId, "", "", "");
-        String source = OrbitMetadataCacheDatabase.sourceKey(profileId, providerId, stableId, detailUrl);
+        String source = resolveDecisionKey(profileId, providerId, stableId, detailUrl);
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
             String before, after;
             try (Cursor last = db.rawQuery("SELECT previous_value,next_value FROM user_decision_history "
                     + "WHERE profile_scope=? AND source_key=? AND field=? "
-                    + "ORDER BY event_id DESC LIMIT 1", new String[]{scope, source, field.name()})) {
+                    + "AND previous_value<>next_value ORDER BY event_id DESC LIMIT 1",
+                    new String[]{scope, source, field.name()})) {
                 if (!last.moveToFirst()) return false;
                 before = last.getString(0);
                 after = last.getString(1);

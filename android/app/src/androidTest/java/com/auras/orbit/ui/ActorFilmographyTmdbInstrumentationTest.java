@@ -260,7 +260,7 @@ public final class ActorFilmographyTmdbInstrumentationTest {
                 findText("Stale Movie"));
     }
 
-    @Test public void exactNameContextTieKeepsTheFirstTmdbSearchResult() throws Exception {
+    @Test public void exactNameContextTieLeavesTheActorUnresolved() throws Exception {
         Class<?> personType = Class.forName("com.uwetrottmann.tmdb2.entities.BasePerson");
         Object first = personType.getConstructor().newInstance();
         Object second = personType.getConstructor().newInstance();
@@ -280,8 +280,7 @@ public final class ActorFilmographyTmdbInstrumentationTest {
         Object selected = selectPerson.invoke(repository, Arrays.asList(first, second),
                 "Alex Morgan", "Unrelated Fixture Title");
 
-        assertTrue("a tied exact-name search uses TMDB's first-ranked result deterministically",
-                selected == first);
+        assertNull("a tied exact-name search must not select an unverified actor", selected);
     }
 
     @Test public void settingsAboutCreditsShowsApprovedTmdbLogoAndRequiredNotice() throws Exception {

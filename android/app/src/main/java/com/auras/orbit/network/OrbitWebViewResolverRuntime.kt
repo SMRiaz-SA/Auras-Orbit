@@ -261,11 +261,11 @@ object OrbitWebViewResolverRuntime {
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
             settings.allowContentAccess = false
-            // API 16+ defaults these deprecated file-origin flags to false; Orbit's minSdk is 23.
+            // Deprecated file-origin flags default to false on all supported API levels.
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.javaScriptCanOpenWindowsAutomatically = false
             settings.setSupportMultipleWindows(false)
-            if (android.os.Build.VERSION.SDK_INT >= 26) settings.safeBrowsingEnabled = true
+            settings.safeBrowsingEnabled = true
 
             val defaultUserAgent = settings.userAgentString
             WebViewResolver.webViewUserAgent = defaultUserAgent

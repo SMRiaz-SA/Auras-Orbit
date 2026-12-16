@@ -4,6 +4,41 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
+## [1.0.0.30](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.30) — 2026-12-16
+
+- Android adds isolated signed-release performance qualification tooling for seeded catalogues and metadata endurance.
+
+- Retain TV Home preview channels while retrying logo writes through the Android TV provider.
+
+- The bundled torrent engine uses an updated Go runtime and dependencies to address security advisories.
+
+- Close additional TV Home source-level lifecycle gaps: restore artwork mapping after process death, opt-in boot reconciliation, active-profile validation, and native player handoff.
+
+- Harden TV Home artwork retries, retain existing art while replacements render, clear stale featured cards and bound launcher state.
+
+- Refine native TV Home card safe margins, logo scaling, adaptive contrast and portrait fallback composition.
+
+- Android TV Home uses 16:9 cinematic artwork, title logos or readable title text, and uncropped poster fallbacks.
+
+- Android TV adds opt-in native Continue Watching and one optional featured Orbit launcher row, with playback shortcuts.
+
+- Android adds a controlled featured-artwork HTTP failure regression and reconciles phone/TV layout test fixtures and activity cleanup.
+
+- Disposable metadata pauses cache writes under pinned-reader WAL pressure, resuming after a passive checkpoint; durable corrections remain separate.
+
+- Android reserves serialized metadata worker capacity for personal corrections and foreground reads, and bounds speculative work.
+- Featured catalog artwork falls back to provider backdrops on fetch/decode failure; repeated renders do not retry the same failed catalog image.
+- CS3 preserves ambiguous session selectors until provider-specific credential semantics are verified; regression tests protect existing IDs.
+
+- Android bounds retained card metadata and rechecks expired reads, preserves explicit clears across legacy correction migration, and honors TMDB Retry-After dates and longer cooldowns.
+- Android Home featured artwork follows verified catalog metadata and falls back to provider artwork without sharing provider credentials.
+
+## [1.0.0.23] — 2026-12-15
+
+- Personal metadata corrections and rejected links survive changes to provider URLs when the stable title identity is unchanged.
+- Eligible IMDb IDs can enrich titles again, and TMDB lookups recover after request limits.
+- Corrected metadata refreshes across cards and Details. Catalog links respect title type, and ambiguous actor names no longer select an arbitrary match.
+
 ## [1.0.0.22](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.22) — 2026-12-15
 
 - Android 8.0 (API 26) or later is required. The build targets API 36.

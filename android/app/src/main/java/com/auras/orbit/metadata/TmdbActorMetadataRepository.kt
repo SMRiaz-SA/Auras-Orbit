@@ -6,6 +6,7 @@ import com.uwetrottmann.tmdb2.entities.AppendToResponse
 import com.uwetrottmann.tmdb2.entities.BasePerson
 import com.uwetrottmann.tmdb2.entities.Media
 import com.uwetrottmann.tmdb2.entities.Person
+import com.uwetrottmann.tmdb2.entities.PersonResultsPage
 import com.uwetrottmann.tmdb2.entities.PersonCastCredit
 import com.uwetrottmann.tmdb2.entities.PersonCrewCredit
 import com.uwetrottmann.tmdb2.enumerations.AppendToResponseItem
@@ -25,14 +26,14 @@ class TmdbActorMetadataRepository @JvmOverloads constructor(
         val query = actorName.trim()
         if (query.isEmpty()) return null
 
-        val searchResponse = tmdb.searchService()
-            .person(query, 1, LANGUAGE, REGION, false)
-            .execute()
-        if (!searchResponse.isSuccessful) {
-            searchResponse.errorBody()?.close()
-            throw IOException("TMDB person search failed (${searchResponse.code()})")
-        }
-        val results = searchResponse.body()?.results.orEmpty()
+        val results = collectTmdbPersonSearchResults { page ->
+            val response = tmdb.searchService().person(query, page, LANGUAGE, REGION, false).execute()
+            if (!response.isSuccessful) {
+                response.errorBody()?.close()
+                throw IOException("TMDB person search failed (${response.code()})")
+            }
+            response.body()
+        } ?: return null
         val match = selectPerson(results, query, contextTitle)
             ?: return null
         val personId = match.id ?: return null
@@ -64,24 +65,20 @@ class TmdbActorMetadataRepository @JvmOverloads constructor(
         val expectedName = normalize(actorName)
         if (expectedName.isEmpty()) return null
         val expectedTitle = normalize(contextTitle)
-        return results.withIndex()
-            .asSequence()
-            .filter { normalize(it.value.name.orEmpty()) == expectedName }
-            .sortedWith(
-                compareByDescending<IndexedValue<BasePerson>> {
-                    knownForContextScore(it.value, expectedTitle)
-                }.thenBy { it.index },
-            )
-            .firstOrNull()
-            ?.value
+        val matches = results.filter {
+            (it.id ?: 0) > 0 && normalize(it.name.orEmpty()) == expectedName
+        }
+        // Result ranking is not evidence that two people with the same name are interchangeable.
+        val contextual = matches.filter { knownForContext(it, expectedTitle) }
+        return contextual.ifEmpty { matches }.distinctBy { it.id }.singleOrNull()
     }
 
-    private fun knownForContextScore(person: BasePerson, contextTitle: String): Int {
-        if (contextTitle.isEmpty()) return 0
+    private fun knownForContext(person: BasePerson, contextTitle: String): Boolean {
+        if (contextTitle.isEmpty()) return false
         return person.known_for.orEmpty().any { media ->
             val names = listOf(media?.movie?.title, media?.tvShow?.name)
             names.any { normalize(it.orEmpty()) == contextTitle }
-        }.let { if (it) 1 else 0 }
+        }
     }
 
     private fun combinedCredits(person: Person): List<ActorMetadata.Credit> {
@@ -187,4 +184,34 @@ class TmdbActorMetadataRepository @JvmOverloads constructor(
         const val LANGUAGE = "en-US"
         const val REGION = "US"
     }
+}
+
+/** An incomplete or changing search cannot establish a unique person. */
+internal fun collectTmdbPersonSearchResults(fetch: (Int) -> PersonResultsPage?): List<BasePerson>? {
+    val first = fetch(1) ?: return null
+    val pages = first.total_pages ?: return null
+    if (first.page != 1 || pages !in 0..3) return null
+    val firstResults = first.results ?: return null
+    if (pages == 0) return if (firstResults.isEmpty()) emptyList() else null
+    val results = ArrayList<BasePerson>()
+    val ids = HashSet<Int>()
+    val totalResults = first.total_results
+    fun add(page: PersonResultsPage, number: Int): Boolean {
+        if (page.page != number || page.total_pages != pages || page.total_results != totalResults) return false
+        val entries = page.results ?: return false
+        if (entries.isEmpty() && pages > 1) return false
+        for (candidate in entries) {
+            val entry = candidate ?: return false
+            val id = entry.id
+            if (id != null && id > 0 && !ids.add(id)) return false
+            results.add(entry)
+        }
+        return true
+    }
+    if (!add(first, 1)) return null
+    for (number in 2..pages) {
+        if (!add(fetch(number) ?: return null, number)) return null
+    }
+    if (totalResults != null && totalResults != results.size) return null
+    return results
 }

@@ -1,0 +1,72 @@
+buildinfo-armeabi-v7a: go1.27.5
+	path	gobind/gobind
+	mod	gobind	(devel)	
+	dep	github.com/RoaringBitmap/roaring	v1.7.0	h1:OZF303tJCER1Tj3x+aArx/S5X7hrT186ri6JjrGvG68=
+	dep	github.com/alecthomas/atomic	v0.1.0-alpha2	h1:dqwXmax66gXvHhsOS4pGPZKqYOlTkapELkLb3MNdlH8=
+	dep	github.com/anacrolix/chansync	v0.4.0	h1:Md0HM7zYCAO4KwNwgcIRgxNsMxiRuk7D1Ha0Uo+2y60=
+	dep	github.com/anacrolix/dht/v2	v2.21.0	h1:8nzI+faaynY9jOKmVgdmBZVrTo8B7ZE/LKEgN3Vl/Bs=
+	dep	github.com/anacrolix/dms	v1.6.0	h1:v2g1Y+Fc/ICSEc+7M6B92oFcfcqa5LXYPhE4Hcm5tVA=
+	dep	github.com/anacrolix/generics	v0.0.0-20230911070922-5dd7545c6b13	h1:qwOprPTDMM3BASJRf84mmZnTXRsPGGJ8xoHKQS7m3so=
+	dep	github.com/anacrolix/log	v0.14.5	h1:OkMjBquVSRb742LkecSGDGaGpNoSrw4syRIm0eRdmrg=
+	dep	github.com/anacrolix/missinggo	v1.3.0	h1:06HlMsudotL7BAELRZs0yDZ4yVXsHXGi323QBjAVASw=
+	dep	github.com/anacrolix/missinggo/perf	v1.0.0	h1:7ZOGYziGEBytW49+KmYGTaNfnwUqP1HBsy6BqESAJVw=
+	dep	github.com/anacrolix/missinggo/v2	v2.7.3	h1:Ee//CmZBMadeNiYB/hHo9ly2PFOEZ4Fhsbnug3rDAIE=
+	dep	github.com/anacrolix/multiless	v0.3.1-0.20221221005021-2d12701f83f7	h1:lOtCD+LzoD1g7bowhYJNR++uV+FyY5bTZXKwnPex9S8=
+	dep	github.com/anacrolix/publicip	v0.3.0	h1:QK+lvqNzZDznqWMe5lbnjdXsKb7Mvhqy6osV3J+HwPY=
+	dep	github.com/anacrolix/stm	v0.5.0	h1:9df1KBpttF0TzLgDq51Z+TEabZKMythqgx89f1FQJt8=
+	dep	github.com/anacrolix/sync	v0.5.1	h1:FbGju6GqSjzVoTgcXTUKkF041lnZkG5P0C3T5RL3SGc=
+	dep	github.com/anacrolix/torrent	v1.53.3
+	=>	github.com/tsynik/torrent	v1.2.13	h1:PyOTz6dpzsoIT0IhiEmg6H5VD+mFqF93Q2L9iFyqPtQ=
+	
+	dep	github.com/anacrolix/upnp	v0.1.3	h1:NlYEhE75adz2npEJKjbqyqnyW9qU4STookvSNXBJ5ao=
+	dep	github.com/anacrolix/utp	v0.2.0	h1:65Cdmr6q9WSw2KsM+rtJFu7rqDzLl2bdysf4KlNPcFI=
+	dep	github.com/benbjohnson/immutable	v0.4.3	h1:GYHcksoJ9K6HyAUpGxwZURrbTkXA0Dh4otXGqbhdrjA=
+	dep	github.com/bits-and-blooms/bitset	v1.13.0	h1:bAQ9OPNFYbGHV6Nez0tmNI0RiEu7/hxlYJRUA0wFAVE=
+	dep	github.com/bradfitz/iter	v0.0.0-20191230175014-e8f45d346db8	h1:GKTyiRCL6zVf5wWaqKnf+7Qs6GbEPfd4iMOitWzXJx8=
+	dep	github.com/davecgh/go-spew	v1.1.1	h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
+	dep	github.com/dustin/go-humanize	v1.0.1	h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
+	dep	github.com/edsrzf/mmap-go	v1.1.0	h1:6EUwBLQ/Mcr1EYLE4Tn1VdW1A4ckqCQWZBw8Hr0kjpQ=
+	dep	github.com/gabriel-vasile/mimetype	v1.4.13	h1:46nXokslUBsAJE/wMsp5gtO500a4F3Nkz9Ufpk2AcUM=
+	dep	github.com/gin-contrib/location	v0.0.2	h1:QZKh1+K/LLR4KG/61eIO3b7MLuKi8tytQhV6texLgP4=
+	dep	github.com/gin-contrib/sse	v1.1.1	h1:uGYpNwTacv5R68bSGMapo62iLTRa9l5zxGCps4hK6ko=
+	dep	github.com/gin-gonic/gin	v1.12.0	h1:b3YAbrZtnf8N//yjKeU2+MQsh2mY5htkZidOM7O0wG8=
+	dep	github.com/go-playground/locales	v0.14.1	h1:EWaQ/wswjilfKLTECiXz7Rh+3BjFhfDFKv/oXslEjJA=
+	dep	github.com/go-playground/universal-translator	v0.18.1	h1:Bcnm0ZwsGyWbCzImXv+pAJnYK9S473LQFuzCbDbfSFY=
+	dep	github.com/go-playground/validator/v10	v10.30.3	h1:4MU6YkEwx7GbcPJOZxrtbu+QfF3pJLJuaYTeAH0DYy8=
+	dep	github.com/goccy/go-yaml	v1.19.2	h1:PmFC1S6h8ljIz6gMRBopkjP1TVT7xuwrButHID66PoM=
+	dep	github.com/google/btree	v1.1.2	h1:xf4v41cLI2Z6FxbKm+8Bu+m8ifhj15JuZ9sa0jZCMUU=
+	dep	github.com/huandu/xstrings	v1.4.0	h1:D17IlohoQq4UcpqD7fDk80P7l+lwAmlFaBHgOipl2FU=
+	dep	github.com/leodido/go-urn	v1.4.0	h1:WT9HwE9SGECu3lg4d/dIA+jxlljEa1/ffXKmRjqdmIQ=
+	dep	github.com/mattn/go-isatty	v0.0.23	h1:cYwCQTQf3HB6xUC+BtyCLZNr7IzbOmoZbmssVNzSyiQ=
+	dep	github.com/pelletier/go-toml/v2	v2.4.3	h1:GTRvJQutkOSftxIFD5xw9aepkYNuPWmVJpffdDPYVpY=
+	dep	github.com/pkg/errors	v0.9.1	h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=
+	dep	github.com/quic-go/qpack	v0.6.0	h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
+	dep	github.com/quic-go/quic-go	v0.60.0	h1:xcQioE8OM66UQLeUMHltK1CCcOu3JbVB4JAQdDQSB+0=
+	dep	github.com/rs/dnscache	v0.0.0-20230804202142-fc85eb664529	h1:18kd+8ZUlt/ARXhljq+14TwAoKa61q6dX8jtwOf6DH8=
+	dep	github.com/ryszard/goskiplist	v0.0.0-20150312221310-2dfbae5fcf46	h1:GHRpF1pTW19a8tTFrMLUcfWwyC0pnifVo2ClaLq+hP8=
+	dep	github.com/ugorji/go/codec	v1.3.1	h1:waO7eEiFDwidsBN6agj1vJQ4AG7lh2yqXyOXqhgQuyY=
+	dep	go.etcd.io/bbolt	v1.3.8	h1:xs88BrvEv273UsB79e0hcVrlUWmS0a8upikMFhSyAtA=
+	dep	go.mongodb.org/mongo-driver/v2	v2.8.0	h1:CxWDGQYY8QQwNjAl/aq2sfWakdnWZynnqJ9F4DhHbP8=
+	dep	golang.org/x/crypto	v0.62.0	h1:fnfBGeDTM7ALeYoo88VbAksoKfWscObCOiUvImAbwZo=
+	dep	golang.org/x/exp	v0.0.0-20240119083558-1b970713d09a	h1:Q8/wZp0KX97QFTc2ywcOE0YRjZPVIx+MXInMzdvQqcA=
+	dep	golang.org/x/image	v0.49.0	h1:Qtqdy1fMtVp/Lg1555q6Xv/m6KmImY62ehi5b+qsbxI=
+	dep	golang.org/x/mobile	v0.0.0-20261210021432-8278c22f72ca	h1:xz9MSnb3ndhg4O3h7V/FrtjNo3uAdCRSyzXHMwwViqk=
+	dep	golang.org/x/net	v0.65.0	h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=
+	dep	golang.org/x/sync	v0.25.0	h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=
+	dep	golang.org/x/sys	v0.51.0	h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
+	dep	golang.org/x/text	v0.45.0	h1:cld7bVBlRl50y3P0xk8sJHwwJGrV9w1Nl2dBJV9SHvs=
+	dep	golang.org/x/time	v0.5.0	h1:o7cqy6amK/52YcAKIPlM3a+Fpj35zvRj2TP+e1xFSfk=
+	dep	google.golang.org/protobuf	v1.36.11	h1:fV6ZwhNocDyBLK0dj+fg8ektcVegBBuEolpbTQyBNVE=
+	dep	server	v0.0.0-00010101000000-000000000000
+	=>	C:\Users\Admin\AppData\Local\Temp\orbit-native-closure-002\source	(devel)	
+	
+	build	-buildmode=c-shared
+	build	-compiler=gc
+	build	CGO_ENABLED=1
+	build	CGO_CFLAGS=
+	build	CGO_CPPFLAGS=
+	build	CGO_CXXFLAGS=
+	build	CGO_LDFLAGS=
+	build	GOARCH=arm
+	build	GOOS=android
+	build	GOARM=7

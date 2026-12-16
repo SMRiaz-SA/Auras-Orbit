@@ -1963,6 +1963,53 @@ class HomeFeedRouteRetentionInstrumentationTest {
     }
 
     @Test
+    fun failedFeaturedCatalogImageRestoresProviderBackdrop() {
+        heroArtworkFixture = HeroArtworkFixtureServer()
+        fixtureApi.heroBackgroundUrl = heroArtworkFixture!!.url("/hero-background.png")
+        fixtureApi.heroLogoUrl = heroArtworkFixture!!.url("/hero-logo.png")
+        installMetaCatalogFixture()
+        val activity = shell ?: throw AssertionError("missing fixture activity")
+        var hero: Any? = null
+        var details: MediaItem? = null
+        var seed: MediaItem? = null
+        await("selected provider hero has loaded its backdrop") {
+            onMainValue {
+                hero = readField(activity, "homeFeaturedHeroViewState")
+                val h = hero ?: return@onMainValue false
+                val d = readField(activity, "homeFeaturedDetailsState") ?: return@onMainValue false
+                details = readField(d, "resolvedDetails") as? MediaItem
+                val items = readField(h, "items") as? List<*> ?: return@onMainValue false
+                val selected = items[(readField(h, "selectedIndex") as Int)] ?: return@onMainValue false
+                seed = readField(selected, "item") as? MediaItem
+                val image = readField(h, "backdrop") as ImageView
+                details != null && seed != null && fixtureArtworkColor(image) == Color.BLUE
+            }
+        }
+        val h = hero!!
+        val image = readField(h, "backdrop") as ImageView
+        val failed = heroArtworkFixture!!.missingUrl()
+        val method = OrbitShellActivity::class.java.getDeclaredMethod(
+            "applyHomeFeaturedCatalogArtwork", h.javaClass, MediaItem::class.java,
+            MediaItem::class.java, String::class.java, Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        onMain {
+            method.invoke(activity, h, seed, details, failed, true)
+        }
+        await("real HTTP failure restores the provider backdrop") {
+            heroArtworkFixture!!.requestCount("/missing-catalog.png") > 0 &&
+                fixtureArtworkColor(image) == Color.BLUE
+        }
+        val requests = heroArtworkFixture!!.requestCount("/missing-catalog.png")
+        onMain {
+            repeat(5) { method.invoke(activity, h, seed, details, failed, true) }
+        }
+        SystemClock.sleep(250L)
+        assertEquals("same failed artwork is not fetched again", requests,
+            heroArtworkFixture!!.requestCount("/missing-catalog.png"))
+        assertEquals(Color.BLUE, fixtureArtworkColor(image))
+    }
+
+    @Test
     fun homeFeedSurvivesRoutesAndActivityStopsUntilMetadataChanges() {
         val profileId = fixtureProfileId
             ?: throw AssertionError("the disposable profile was not prepared")
@@ -3749,9 +3796,9 @@ class HomeFeedRouteRetentionInstrumentationTest {
         return "root=$root; matches=${matches.joinToString { it.toString() }}"
     }
 
-    private fun fixtureArtworkColor(image: ImageView): Int? = onMainValue {
-        val bitmap = (image.drawable as? BitmapDrawable)?.bitmap ?: return@onMainValue null
-        if (bitmap.width <= 0 || bitmap.height <= 0) return@onMainValue null
+    private fun fixtureArtworkColor(image: ImageView): Int? = onUiValue {
+        val bitmap = (image.drawable as? BitmapDrawable)?.bitmap ?: return@onUiValue null
+        if (bitmap.width <= 0 || bitmap.height <= 0) return@onUiValue null
         bitmap.getPixel(bitmap.width / 2, bitmap.height / 2)
     }
 
@@ -4220,6 +4267,8 @@ class HomeFeedRouteRetentionInstrumentationTest {
             return "http://127.0.0.1:${socket.localPort}$path"
         }
 
+        fun missingUrl(): String = "http://127.0.0.1:${socket.localPort}/missing-catalog.png"
+
         fun hasServed(path: String): Boolean = requests.contains(path)
 
         fun requestCount(path: String): Int = requests.count { it == path }
@@ -4247,7 +4296,7 @@ class HomeFeedRouteRetentionInstrumentationTest {
                         while (!reader.readLine().isNullOrEmpty()) { }
                         val path = request?.getOrNull(1).orEmpty()
                         val body = images[path]
-                        if (body != null) requests.add(path)
+                        requests.add(path)
                         val status = if (body == null) "404 Not Found" else "200 OK"
                         val output = client.getOutputStream()
                         output.write(("HTTP/1.1 $status\r\n"

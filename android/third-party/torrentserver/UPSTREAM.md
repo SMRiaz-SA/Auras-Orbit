@@ -40,16 +40,18 @@ stub exports only `startTorrentServer(String, long, String)` and has no native s
 
 Pinned build inputs:
 
-- Go 1.23.5, matching the upstream `go.mod` toolchain directive
-- `golang.org/x/mobile` `v0.0.0-20250218173827-cd096645fcd3`
+- Go 1.27.5 (official Windows amd64 distribution, SHA-256 `D32FAC0B088B92C35DF5C230FD5E8A71F3B68C5196C5C53DD349CBCB989E1847`); module minimum Go 1.26.10
+- `golang.org/x/mobile` `v0.0.0-20261210021432-8278c22f72ca`
 - Android NDK 28.2.13676358 and Android API 21
 - `gomobile bind -target android -androidapi 21`, producing `arm`, `arm64`, `386`, and `amd64`
+
+The source snapshot records `golang.org/x/mobile/cmd/gobind` as a Go tool. Run `go mod tidy` with the pinned Go toolchain before binding.
 
 With the pinned Go, gomobile/gobind, and Android NDK configured in the environment, run from the
 patched source root:
 
 ```sh
-gomobile bind -target android -androidapi 21 -o /tmp/torrentserver-generated.aar ./bindings
+CGO_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" gomobile bind -target android -androidapi 21 -o /tmp/torrentserver-generated.aar ./bindings
 ```
 
 For the checked-in Orbit AAR, keep the four generated `jni/<abi>/libgojni.so` files. Overlay the
@@ -66,7 +68,9 @@ Place that `classes.jar` into the generated AAR and repackage it without changin
 libraries. This preserves explicit `go.Seq.load()` and prevents class loading from starting the
 native runtime before an explicit playback request.
 
-- Orbit patch SHA-256: `B3E93EA2050B1D9321F949E1E06B707A3C76C437E5092F2D1524B9DEE4A31721`
-- Packaged AAR SHA-256: `9ED958D68E4F541060367D140DBCFEFE92DFBE9D2563FF23D552F32041C894CC`
+- Orbit patch SHA-256: `47C1FF5A4AA934675DDE38109BD93AEEF2BCDCE11FA92C578396E469072AFD65`
+- Packaged AAR SHA-256: `5A91D067F45073625F3FBEC01E5FE9485B33C3282FA3214BCD91F79FEEA1F094`
 
 Torrentserver is GPL-3.0. The full license text is in the repository root [`LICENSE`](../../../LICENSE).
+
+Native dependency notices are in [NATIVE-LICENSES.txt](NATIVE-LICENSES.txt). The [security audit](NATIVE-SECURITY-AUDIT.md) records verification scope and results.

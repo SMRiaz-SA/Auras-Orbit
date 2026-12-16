@@ -13,6 +13,7 @@ import com.auras.orbit.metadata.TitleCatalogRecord;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
@@ -38,6 +39,31 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
     private static final long PROVIDER_CATALOG_IDENTITY_TTL_MS = 7L * 24 * 60 * 60_000L;
     private static final long PROVIDER_CATALOG_MISS_TTL_MS = 24L * 60 * 60_000L;
     private static final int MAX_PROVIDER_CATALOG_IDENTITIES = 2500;
+    private static final int MAX_CATALOG_TITLES = 2500;
+    private static final long MAX_CATALOG_BYTES = 8L * 1024L * 1024L;
+    private static final int CATALOG_FIELD_OVERHEAD = 256;
+    // A long-lived WAL reader can pin old frames despite the logical row quotas.
+    // Optional metadata must yield rather than consuming unbounded disk space.
+    private static final long WAL_SOFT_LIMIT_BYTES = 32L * 1024L * 1024L;
+
+    private static boolean admitDisposableWrite(SQLiteDatabase db) {
+        if (!db.isWriteAheadLoggingEnabled()
+                || new java.io.File(db.getPath() + "-wal").length() < WAL_SOFT_LIMIT_BYTES)
+            return true;
+        // PASSIVE never waits for a pinned reader. Only resume after all existing
+        // frames are checkpointable; do not block the serialized user-decision lane.
+        try (Cursor result = db.rawQuery("PRAGMA wal_checkpoint(PASSIVE)", null)) {
+            return result.moveToFirst() && result.getInt(0) == 0
+                    && result.getInt(1) >= 0 && result.getInt(2) >= result.getInt(1);
+        } catch (android.database.sqlite.SQLiteDatabaseCorruptException corrupt) {
+            throw corrupt;
+        } catch (RuntimeException unavailable) {
+            return false; // Disposable write is retryable; no durable decisions are touched.
+        }
+    }
+    // Only changed under this helper's lock, after a successful transaction.
+    private int catalogTitlesRemaining;
+    private long catalogBytesRemaining;
 
     public static final class Display {
         public final String title;
@@ -76,6 +102,8 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
     /** Reset ONLY disposable catalog/display cache after a confirmed SQLite corruption. */
     public synchronized boolean recoverCorruptCache(Context context) {
         if (context == null) return false;
+        catalogTitlesRemaining = 0;
+        catalogBytesRemaining = 0;
         try {
             close(); // Also closes the WAL connection before deleting the cache database.
             context.deleteDatabase(DATABASE_NAME);
@@ -185,6 +213,7 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
         row.put("resolved_ms", nowMs);
         row.put("expires_at_ms", nowMs + ttl);
         SQLiteDatabase db = getWritableDatabase();
+        if (!admitDisposableWrite(db)) return;
         db.beginTransaction();
         Throwable primaryFailure = null;
         try {
@@ -253,7 +282,7 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
     }
 
     /** An untrusted provider's content is never persisted beyond a safe display projection. */
-    public void saveProviderDisplay(String profileId, String providerId, MediaItem seed,
+    public synchronized void saveProviderDisplay(String profileId, String providerId, MediaItem seed,
             MediaItem details, long nowMs) {
         if (seed == null || details == null || profileId == null || providerId == null
                 || profileId.isEmpty() || providerId.isEmpty() || !seed.stableId.equals(details.stableId)) return;
@@ -279,6 +308,7 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
         row.put("retain_until_ms", nowMs + RETAIN_MS);
         row.put("measured_bytes", measured);
         SQLiteDatabase db = getWritableDatabase();
+        if (!admitDisposableWrite(db)) return;
         db.beginTransaction();
         Throwable primaryFailure = null;
         try {
@@ -306,19 +336,27 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
     }
 
     /** Public, disposable catalog display fields; scoped by typed TMDB ID, not plugin URL. */
-    public void saveCatalogTitle(TitleCatalogRecord title, long nowMs) {
+    public synchronized void saveCatalogTitle(TitleCatalogRecord title, long nowMs) {
         if (title == null || title.title.isEmpty()) return;
+        // Charge even replacements in full. This can only underestimate available space.
+        int titlesRemaining = catalogTitlesRemaining - 1;
+        long bytesRemaining = catalogBytesRemaining;
         String scope = digest("TMDB:" + title.kind + ":" + title.catalogId);
         String ref = "tmdb:" + title.kind.toLowerCase(Locale.ROOT) + ":" + title.catalogId;
         SQLiteDatabase db = getWritableDatabase();
+        if (!admitDisposableWrite(db)) return;
         db.beginTransaction();
         Throwable primaryFailure = null;
         try {
             String[][] fields = {{"title", title.title}, {"synopsis", title.synopsis},
                     {"year", title.year}, {"poster", title.posterUrl},
                     {"backdrop", title.backdropUrl}};
+            // A refresh is a complete snapshot. Missing artwork or text must disappear too.
+            db.delete("catalog_field", "catalog_scope=? AND source_ref=? AND origin='TMDB' "
+                    + "AND locale='en-US'", new String[]{scope, ref});
             for (String[] field : fields) {
                 if (field[1].isEmpty()) continue;
+                bytesRemaining -= field[1].getBytes(StandardCharsets.UTF_8).length + CATALOG_FIELD_OVERHEAD;
                 ContentValues values = new ContentValues();
                 values.put("catalog_scope", scope);
                 values.put("field", field[0]);
@@ -328,14 +366,41 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
                 values.put("source_ref", ref);
                 values.put("verified_at_ms", nowMs);
                 values.put("expires_at_ms", nowMs + 7L * 24 * 60 * 60_000L);
-                db.insertWithOnConflict("catalog_field", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+                db.insertOrThrow("catalog_field", null, values);
             }
             db.delete("catalog_field", "expires_at_ms<?", new String[]{Long.toString(nowMs)});
+            if (titlesRemaining < 0 || bytesRemaining < 0) {
+                // Inventory on first write and when the conservative allowance runs out.
+                // Leave 10% free after eviction to amortize the scan across subsequent writes.
+                titlesRemaining = MAX_CATALOG_TITLES;
+                bytesRemaining = MAX_CATALOG_BYTES;
+                ArrayList<String> evict = new ArrayList<>();
+                try (Cursor rows = db.rawQuery("SELECT catalog_scope, SUM(length(CAST(value AS BLOB))), "
+                        + "COUNT(*) FROM catalog_field GROUP BY catalog_scope "
+                        + "ORDER BY MAX(verified_at_ms) DESC, catalog_scope=? DESC, catalog_scope",
+                        new String[]{scope})) {
+                    while (rows.moveToNext()) {
+                        long cost = rows.getLong(1) + rows.getLong(2) * CATALOG_FIELD_OVERHEAD;
+                        if (!evict.isEmpty() || titlesRemaining <= MAX_CATALOG_TITLES / 10
+                                || bytesRemaining - cost < MAX_CATALOG_BYTES / 10) {
+                            evict.add(rows.getString(0));
+                        } else {
+                            titlesRemaining--;
+                            bytesRemaining -= cost;
+                        }
+                    }
+                }
+                for (String expired : evict) {
+                    db.delete("catalog_field", "catalog_scope=?", new String[]{expired});
+                }
+            }
             db.setTransactionSuccessful();
         } catch (RuntimeException | Error failure) {
             primaryFailure = failure;
             throw failure;
         } finally { endTransactionPreservingFailure(db, primaryFailure); }
+        catalogTitlesRemaining = titlesRemaining;
+        catalogBytesRemaining = bytesRemaining;
     }
 
     public TitleCatalogRecord readCatalogTitle(int catalogId, String mediaKind, long nowMs) {
@@ -388,7 +453,7 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
     }
 
     /** Stores only public still URLs; no episode payload or provider action data is persisted. */
-    public void saveEpisodeArtwork(String profileId, String providerId, MediaItem seed,
+    public synchronized void saveEpisodeArtwork(String profileId, String providerId, MediaItem seed,
             int catalogId, Map<Long, String> artwork, long nowMs) {
         if (seed == null || profileId == null || providerId == null || catalogId <= 0
                 || artwork == null || artwork.size() > 5000) return;
@@ -412,6 +477,7 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
         snapshot.put("retain_until_ms", nowMs + EPISODE_ARTWORK_RETAIN_MS);
         snapshot.put("measured_bytes", measured);
         SQLiteDatabase db = getWritableDatabase();
+        if (!admitDisposableWrite(db)) return;
         db.beginTransaction();
         Throwable primaryFailure = null;
         try {
@@ -456,7 +522,7 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
         }
     }
 
-    public void resetCacheOnly() {
+    public synchronized void resetCacheOnly() {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         Throwable primaryFailure = null;
@@ -471,6 +537,8 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
             primaryFailure = failure;
             throw failure;
         } finally { endTransactionPreservingFailure(db, primaryFailure); }
+        catalogTitlesRemaining = MAX_CATALOG_TITLES;
+        catalogBytesRemaining = MAX_CATALOG_BYTES;
     }
 
     private static void endTransactionPreservingFailure(SQLiteDatabase db, Throwable primaryFailure) {
@@ -528,7 +596,8 @@ public final class OrbitMetadataCacheDatabase extends SQLiteOpenHelper {
         try {
             byte[] hash = MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8));
             StringBuilder sb = new StringBuilder(64);
-            for (byte b : hash) sb.append(String.format(Locale.ROOT, "%02x", b & 255));
+            String hex = "0123456789abcdef";
+            for (byte b : hash) sb.append(hex.charAt((b & 255) >>> 4)).append(hex.charAt(b & 15));
             return sb.toString();
         } catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
     }

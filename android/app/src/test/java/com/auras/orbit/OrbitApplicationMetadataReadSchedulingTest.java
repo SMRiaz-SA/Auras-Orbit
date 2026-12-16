@@ -5,6 +5,7 @@ import com.auras.orbit.metadata.store.OrbitMetadataCacheDatabase;
 
 import org.junit.Test;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
@@ -50,6 +51,54 @@ public final class OrbitApplicationMetadataReadSchedulingTest {
         assertTrue(updates.get(1).complete);
         assertEquals(1, updates.get(1).completedKeys.size());
         assertEquals("third", updates.get(1).completedKeys.get(0));
+        assertTrue(updates.get(1).records.isEmpty());
+    }
+
+    @Test
+    public void queuedEditRunsBetweenCardReadChunksAndOnlyConfirmedMissesAreComplete() {
+        ArrayDeque<Runnable> queue = new ArrayDeque<>();
+        List<String> order = new ArrayList<>();
+        List<OrbitApplication.ProviderCatalogCardReadUpdate> updates = new ArrayList<>();
+        OrbitApplication.ProviderCatalogCardReadBatch batch =
+                new OrbitApplication.ProviderCatalogCardReadBatch(2, updates::add);
+        OrbitApplication.ProviderCatalogCardDisplay partial =
+                new OrbitApplication.ProviderCatalogCardDisplay(null, "Edit", null, null, false);
+
+        batch.schedule(queue::addLast, 4, index -> {
+            order.add("read" + index);
+            if (index == 0) batch.complete("miss", null);
+            if (index == 1) batch.partial("partial", partial);
+            if (index == 2) throw new IllegalStateException("store unavailable");
+            if (index == 3) batch.complete("last", null);
+        });
+        queue.addLast(() -> order.add("edit"));
+        while (!queue.isEmpty()) queue.removeFirst().run();
+
+        assertEquals(java.util.Arrays.asList("read0", "read1", "edit", "read2", "read3"), order);
+        assertEquals(2, updates.size());
+        assertEquals(java.util.Collections.singletonList("miss"), updates.get(0).completedKeys);
+        assertSame(partial, updates.get(0).records.get("partial"));
+        assertFalse(updates.get(0).complete);
+        assertEquals(java.util.Collections.singletonList("last"), updates.get(1).completedKeys);
+        assertTrue(updates.get(1).complete);
+    }
+
+    @Test
+    public void rejectedContinuationLeavesUnreadCardsRetryable() {
+        ArrayDeque<Runnable> queue = new ArrayDeque<>();
+        Executor worker = task -> {
+            if (!queue.isEmpty()) throw new RejectedExecutionException();
+            queue.add(task);
+        };
+        List<OrbitApplication.ProviderCatalogCardReadUpdate> updates = new ArrayList<>();
+        OrbitApplication.ProviderCatalogCardReadBatch batch =
+                new OrbitApplication.ProviderCatalogCardReadBatch(1, updates::add);
+        batch.schedule(worker, 2, index -> batch.complete("read" + index, null));
+        queue.getFirst().run();
+        assertEquals(2, updates.size());
+        assertEquals("read0", updates.get(0).completedKeys.get(0));
+        assertTrue(updates.get(1).complete);
+        assertTrue(updates.get(1).completedKeys.isEmpty());
         assertTrue(updates.get(1).records.isEmpty());
     }
 

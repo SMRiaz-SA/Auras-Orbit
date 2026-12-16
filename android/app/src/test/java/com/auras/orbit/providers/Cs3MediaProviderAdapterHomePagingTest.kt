@@ -14,6 +14,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Cs3MediaProviderAdapterHomePagingTest {
+    @Test fun rotatingKnownCredentialsButNotAmbiguousSessionOrContentSelectorsShareIdentity() {
+        fun identity(path: String): String {
+            val api = HomeFixtureApi(listOf("catalog")) { _, _ ->
+                HomePageResponse(listOf(shelf("Fixture", movie(path))), false)
+            }
+            return adapter(api).loadHomePage(HomeRequest(1, null, emptyList()))
+                .sections.single().items.single().stableId
+        }
+        assertEquals(identity("title?id=42&token=first"), identity("title?id=42&token=second"))
+        assertEquals(identity("title?id=42&nonce=first"), identity("title?id=42&nonce=second"))
+        // A generic session may denote content (for example a live/event session).
+        // Never erase it without a verified provider-specific contract.
+        assertFalse(identity("title?id=42&session=first") == identity("title?id=42&session=second"))
+        assertFalse(identity("title?id=42&session_id=first") == identity("title?id=42&session_id=second"))
+        assertFalse(identity("title?id=42") == identity("title?id=43"))
+        assertFalse(identity("title?id=42&episode=1") == identity("title?id=42&episode=2"))
+    }
+
     @Test
     fun initialRequestSkipsEmptyPagesAndReturnsContentWithTheNextDescriptorCursor() {
         val api = HomeFixtureApi(

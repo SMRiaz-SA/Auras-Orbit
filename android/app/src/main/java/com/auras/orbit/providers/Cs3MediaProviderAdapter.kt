@@ -1171,6 +1171,8 @@ internal class Cs3MediaProviderAdapter(
         const val MAX_ANIME_GROUPS = 16
 
         /** Explicit volatile credential, signature, expiry, and advertising keys only. */
+        // Generic session/session_id/sessionid may identify content, not credentials.
+        // Do not change persisted playback IDs without a verified provider-specific contract.
         val VOLATILE_IDENTITY_PARAMETERS = setOf(
             "access_token", "auth", "authorization", "auth_token", "authtoken",
             "token", "jwt", "signature", "sig", "sign", "hmac", "nonce",

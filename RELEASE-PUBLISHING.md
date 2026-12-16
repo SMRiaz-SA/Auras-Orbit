@@ -1,34 +1,39 @@
 # Release publishing guide
 
-Version 1.0.0.22 is published. Future releases require an owner decision before pushing a release tag.
+Version 1.0.0.30 is the current source release. Build and verify the release locally before publishing its assets.
 
-## Before publishing
+## Prepare
 
-1. Confirm `APP_VERSION` in `gradle.properties` and `ORBIT_RELEASE_VERSION_NAME` in `android/gradle.properties` both equal the intended tag without its `v` prefix.
-2. Review the source changes, including new source files, and exclude local releases, the `delete` folder, device data, logs, credentials and signing material. Commit the approved source before tagging.
-3. Verify the APK signature and update compatibility, Windows version metadata, archive contents and SHA-256 checksums. The current local signing pattern is accepted as non-blocking for 1.0.0.22.
-4. Check that the intended release files are each under 2 GiB. Keep the numeric Android APK name for updater discovery and retain the identical `Auras-Orbit.apk` alias.
+1. Confirm `APP_VERSION` in `gradle.properties` and `ORBIT_RELEASE_VERSION_NAME` in `android/gradle.properties` match the intended tag without the `v` prefix.
+2. Review and commit the approved source. Exclude local releases, device data, logs, credentials and signing material. Do not add the local signing properties or keystore.
+3. Build the Windows installer, portable ZIP, curated source ZIP and signed Android APK using the local deliverables script. Verify the APK signature and update compatibility, Windows version metadata, archive contents and SHA-256 checksums. Keep the numeric APK name for updater discovery and the identical `Auras-Orbit.apk` alias.
+4. Push the approved commit to main and push its version tag after authorization. Wait for the main CI and Release Tag Validation workflows to finish successfully. Tag validation builds and tests without publishing or requiring Android signing secrets.
 
-## Existing Actions workflow
+## Publish the locally verified assets
 
-`release.yml` starts on a pushed `v*` tag and can publish automatically. Push a tag only after explicit approval. The workflow requires a tag on current `main` for a new release, a matching version, Android signing secrets, and permission to write release contents. It builds its own assets, so compare the resulting asset names, versions and checksums with the intended release. Do not assume a CI rebuild is byte-identical to the local build.
+Create a draft for the existing tag using `gh release create v1.0.0.30 --draft --verify-tag`. Upload the reviewed files with `gh release upload v1.0.0.30 <files>`. The local deliverables output directory is `desktop-app/build/outputs`. The expected files are
 
-The workflow uploads the Windows installer, portable ZIP, curated source ZIP and Android APKs. The workflow sets overwrite_files to false, so a rerun preserves existing assets and can leave an older file in place. Compare the actual release assets and hashes before treating a rerun as a repair. The local SHA256SUMS.txt is not included in the workflow upload list. Actions test-report artifacts have a retention period and are separate from release assets. A tag pushed by a workflow using `GITHUB_TOKEN` generally does not trigger another push workflow. Use the approved owner-controlled tag process for this workflow.
+- `Auras-Orbit-Setup.exe`
+- `Auras-Orbit-Portable-1.0.0.30.zip`
+- `Auras-Orbit-Source-1.0.0.30.zip`
+- `1.0.0.30.apk`
+- `Auras-Orbit.apk`
 
-## Manual draft alternative
+Include the reviewed checksum manifest when available. Verify the draft tag target, asset names, sizes and SHA-256 hashes against the local files. Publish the draft after the authorized review. Verify the published release and updater asset names through GitHub.
 
-Use this only when the automatic tag-release workflow is explicitly coordinated or disabled for the release. Otherwise a tag push can race the manual upload or publish early. After the approved tag exists remotely, `gh release create <tag> --draft --verify-tag` can create a draft and `gh release upload <tag> <files>` can attach the reviewed assets. Inspect the draft and verify downloads and hashes before publishing. The owner must authorize the publication step.
+The tag workflow never creates or publishes a release. No workflow needs to be triggered by a tag or release created with a workflow token. Android release signing remains local for this publishing path. The separate Android repair workflow is manually dispatched and requires its configured signing secrets.
 
-Avoid `--clobber` for routine retries. It deletes the existing asset before uploading its replacement, so a failed upload can leave the asset missing. Inspect the draft after any failure and retry only missing files. Published immutable releases cannot have assets replaced when immutability is enabled.
+For 1.0.0.30, publish the qualified signed APK with SHA-256
+`16CF7201204E0DB034A3AB7E5E9AEA819EBD786FE3069E9998D88EE86F44295C`.
+A fresh local rebuild differed in two dex files and two baseline profile entries.
+The qualified APK remains the release artifact until a rebuilt APK is separately qualified.
 
-## Verification and recovery
+## Recovery
 
-Check the tag target, release status, asset names, sizes, checksums and workflow conclusion. Verify that the updater can find `1.0.0.22.apk` and that the installer is named `Auras-Orbit-Setup.exe` when using the existing workflow. If an upload fails, preserve the existing release and inspect what succeeded before retrying. Keep signing credentials in the approved secret store. Never include them in the source archive or logs.
+Inspect the existing draft and assets after any failed upload. Retry missing files without `--clobber`. Replacing an asset deletes the existing copy first and can leave it missing if the upload fails. Published immutable releases cannot have assets replaced. Keep signing credentials in the approved local store and never include them in source archives or logs.
 
-Official references
+## References
 
-- [Release limits and assets](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
-- [Workflow events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows)
-- [GITHUB_TOKEN behavior](https://docs.github.com/en/actions/concepts/security/github_token)
-- [Create a release](https://cli.github.com/manual/gh_release_create) and [upload assets](https://cli.github.com/manual/gh_release_upload)
-- [Verify release integrity](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/secure-your-dependencies/verify-release-integrity)
+- [GitHub releases](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
+- [Create a release](https://cli.github.com/manual/gh_release_create)
+- [Upload release assets](https://cli.github.com/manual/gh_release_upload)

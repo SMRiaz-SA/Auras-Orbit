@@ -11,6 +11,15 @@ import java.util.Collections;
 import org.junit.Test;
 
 public final class StremioHomePaginationTest {
+    @Test public void onlyExactStremioTitleIdsQualifyAsImdbIds() {
+        assertEquals("tt0133093", StremioMediaProvider.titleImdbId("tt0133093"));
+        assertEquals("tt12345678", StremioMediaProvider.titleImdbId("tt12345678"));
+        for (String id : Arrays.asList(null, "tt123456", "tt123456789", "tt0133093:1:2",
+                "imdb:tt0133093", " tt0133093", "https://example.invalid/tt0133093")) {
+            assertEquals("", StremioMediaProvider.titleImdbId(id));
+        }
+    }
+
     @Test public void sectionRequestTargetsOnlyItsCatalog() {
         StremioModels.CatalogDefinition first = catalog("movie", "popular", true);
         StremioModels.CatalogDefinition second = catalog("series", "popular", true);

@@ -1,4 +1,4 @@
-name: Build and Release
+name: Release Tag Validation
 
 on:
   push:
@@ -17,12 +17,12 @@ on:
       - '!v1.0.0.05'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
     - name: Checkout repository
@@ -206,83 +206,13 @@ jobs:
       with:
         packages: 'ndk;28.2.13676358'
 
-    - name: Build and verify Android APK
+    - name: Run Android unit tests
       timeout-minutes: 30
       shell: pwsh
-      env:
-        AURAS_RELEASE_KEYSTORE_BASE64: ${{ secrets.AURAS_RELEASE_KEYSTORE_BASE64 }}
-        AURAS_RELEASE_STORE_PASSWORD: ${{ secrets.AURAS_RELEASE_STORE_PASSWORD }}
-        AURAS_RELEASE_KEY_ALIAS: ${{ secrets.AURAS_RELEASE_KEY_ALIAS }}
-        AURAS_RELEASE_KEY_PASSWORD: ${{ secrets.AURAS_RELEASE_KEY_PASSWORD }}
-      run: |
-        $version = $env:GITHUB_REF_NAME.Substring(1)
-        if ([string]::IsNullOrWhiteSpace($env:AURAS_RELEASE_KEYSTORE_BASE64)) {
-          throw 'The stable Android release signing keystore is not configured.'
-        }
-        $keystorePath = Join-Path $env:RUNNER_TEMP 'auras-orbit-release.p12'
-        $keystoreBytes = [Convert]::FromBase64String($env:AURAS_RELEASE_KEYSTORE_BASE64)
-        [System.IO.File]::WriteAllBytes($keystorePath, $keystoreBytes)
-        [Array]::Clear($keystoreBytes, 0, $keystoreBytes.Length)
-        $env:AURAS_RELEASE_STORE_FILE = $keystorePath
-        Push-Location android
-        try {
-          .\gradlew.bat :app:assembleRelease "-PORBIT_RELEASE_VERSION_NAME=$version" --no-daemon --no-configuration-cache --console=plain --stacktrace --max-workers=2
-          if ($LASTEXITCODE -ne 0) { throw "Orbit Android APK build failed with exit code $LASTEXITCODE." }
-        } finally {
-          Pop-Location
-        }
+      working-directory: android
+      run: .\gradlew.bat :app:testDebugUnitTest --no-daemon --no-configuration-cache --console=plain --stacktrace --max-workers=2
 
-        $releaseDirectory = "android\app\build\outputs\apk\release"
-        $releaseApks = @(Get-ChildItem -LiteralPath $releaseDirectory -Filter "*.apk" -File)
-        if ($releaseApks.Count -ne 1) {
-          throw "Expected one Orbit release APK in $releaseDirectory; found $($releaseApks.Count)."
-        }
-        $apk = $releaseApks[0].FullName
-        .\.github\scripts\verify-android-apk.ps1 -ExpectedVersion $version -ApkPath $apk
-        $releaseOutput = "desktop-app\build\outputs"
-        New-Item -ItemType Directory -Force -Path $releaseOutput | Out-Null
-        # The legacy Android updater discovers stable APKs from numeric asset names.
-        Copy-Item -LiteralPath $apk -Destination (Join-Path $releaseOutput "$version.apk")
-        Copy-Item -LiteralPath $apk -Destination (Join-Path $releaseOutput "Auras-Orbit.apk")
-
-    - name: Install Inno Setup
-      run: choco install innosetup --yes
-
-    - name: Compile Installer with Inno Setup
+    - name: Validate release source
       shell: pwsh
       run: |
-        $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-        & $iscc "installer\setup.iss"
-        if ($LASTEXITCODE -ne 0) {
-          throw "Inno Setup failed with exit code $LASTEXITCODE."
-        }
-
-        $installerPath = "desktop-app\build\outputs\Auras-Orbit-Setup.exe"
-        if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
-          throw "Inno Setup completed but the expected installer was not found: $installerPath"
-        }
-        $installer = Get-Item -LiteralPath $installerPath
-        Write-Host "Installer verified: $($installer.FullName) ($($installer.Length) bytes)"
-        $expectedVersion = $env:GITHUB_REF_NAME.Substring(1)
-        .\.github\scripts\verify-distribution.ps1 -ExpectedVersion $expectedVersion -RequireInstaller
-
-    - name: Archive portable distribution
-      shell: pwsh
-      run: .\.github\scripts\build-local-deliverables.ps1 -PortableArchiveOnly -ForceArchives
-
-    - name: Create curated source archive
-      shell: pwsh
-      run: .\.github\scripts\build-local-deliverables.ps1 -SourceArchiveOnly -ForceArchives
-
-    - name: Publish Release
-      uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
-      with:
-        files: |
-          desktop-app/build/outputs/Auras-Orbit-Setup.exe
-          desktop-app/build/outputs/Auras-Orbit-Portable-*.zip
-          desktop-app/build/outputs/Auras-Orbit-Source-*.zip
-          desktop-app/build/outputs/*.apk
-        generate_release_notes: true
-        prerelease: false
-        # On reruns, preserve existing release assets and upload only missing files.
-        overwrite_files: false
+        Write-Host 'Tag validation completed. Publish verified locally signed assets using the release publishing guide.'

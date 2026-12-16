@@ -3616,6 +3616,7 @@ public final class OrbitPlayerActivity extends Activity {
                     next == null ? "" : next.episode.id, next == null ? "" : next.episode.title,
                     next == null ? -1 : next.episode.season, next == null ? -1 : next.episode.number,
                     artwork);
+            if (continuationCompletionPersisted) com.auras.orbit.tvhome.TvHomeIntegration.schedule(this);
             if (continuationCompletionPersisted && next != null) {
                 queueMissingContinuationArtwork(request, next.episode);
             }
@@ -7306,6 +7307,7 @@ public final class OrbitPlayerActivity extends Activity {
                     request.episode.id, request.episode.title, request.episode.season,
                     request.episode.number, TextUtils.isEmpty(resumeArtworkRef) ? null : resumeArtworkRef);
             if (recorded) {
+                com.auras.orbit.tvhome.TvHomeIntegration.schedule(this);
                 if ("MOVIE".equalsIgnoreCase(request.media.mediaType)) queueMovieResumeArtworkFetch(request);
                 else if ("SERIES".equalsIgnoreCase(request.media.mediaType)) {
                     if (TextUtils.isEmpty(resumeArtworkRef)) queueMissingContinuationArtwork(request, request.episode);

@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="com.android.providers.tv.permission.WRITE_EPG_DATA" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-feature
         android:name="android.software.leanback"
@@ -12,6 +14,11 @@
 
     <!-- Targeted visibility for the pinned external video actions; never enumerate all apps. -->
     <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+        <provider android:authorities="android.media.tv" />
         <package android:name="org.videolan.vlc" />
         <package android:name="is.xyz.mpv" />
         <package android:name="app.marlboroadvance.mpvex" />
@@ -77,6 +84,12 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
 
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="aurasorbit" android:host="tv-home" />
+            </intent-filter>
             <!-- Provisional CloudStream-compatible handoff routes. Payloads are only received. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -144,6 +157,19 @@
             android:excludeFromRecents="true"
             android:exported="false"
             android:theme="@style/OrbitPluginSettingsHostTheme" />
+        <receiver android:name=".tvhome.TvHomeBootReceiver"
+            android:enabled="false" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".tvhome.TvHomeDismissalReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.media.tv.action.WATCH_NEXT_PROGRAM_BROWSABLE_DISABLED" />
+                <action android:name="android.media.tv.action.PREVIEW_PROGRAM_BROWSABLE_DISABLED" />
+            </intent-filter>
+        </receiver>
         <receiver
             android:name=".update.PackageInstallerStatusReceiver"
             android:exported="false" />
@@ -157,6 +183,14 @@
         <receiver
             android:name=".player.OrbitPlayerActivity$PipActionReceiver"
             android:exported="false" />
+        <provider
+            android:name=".tvhome.TvHomeArtwork$Provider"
+            android:authorities="${applicationId}.tvhome.artwork"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/tv_home_artwork_paths" />
+        </provider>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.provider"

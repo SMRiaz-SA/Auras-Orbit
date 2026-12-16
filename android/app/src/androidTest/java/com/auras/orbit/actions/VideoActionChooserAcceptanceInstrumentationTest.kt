@@ -71,9 +71,11 @@ class VideoActionChooserAcceptanceInstrumentationTest {
     private lateinit var profilePreferences: SharedPreferences
     private lateinit var extensionPreferences: SharedPreferences
     private lateinit var providerPreferences: SharedPreferences
+    private lateinit var playbackPreferences: SharedPreferences
     private lateinit var profileSnapshot: PreferenceSnapshot
     private lateinit var extensionSnapshot: PreferenceSnapshot
     private lateinit var providerSnapshot: PreferenceSnapshot
+    private lateinit var playbackSnapshot: PreferenceSnapshot
     private lateinit var shell: OrbitShellActivity
     private lateinit var hostServices: OrbitCs3HostServices
     private lateinit var extensionManager: CloudStreamExtensionManager
@@ -88,10 +90,12 @@ class VideoActionChooserAcceptanceInstrumentationTest {
     private var playbackActivity: OrbitPlayerActivity? = null
     private lateinit var dialogEvidenceFile: File
     private var transaction: OrbitCs3HostServices.LoadTransaction? = null
+    private var syntheticRuntimeMarker: Any? = null
     private var profileCreated = false
     private var profileSnapshotCaptured = false
     private var extensionSnapshotCaptured = false
     private var providerSnapshotCaptured = false
+    private var playbackSnapshotCaptured = false
     private var originalActiveProfileId: String? = null
     private var originalRuntimeProfileId: String? = null
     private var initialActionOrder: List<VideoClickAction> = emptyList()
@@ -123,6 +127,9 @@ class VideoActionChooserAcceptanceInstrumentationTest {
         // Profile startup and Home rendering can create provider-selection keys before the
         // synthetic provider fixture is registered. Restore that snapshot even if setup fails.
         providerSnapshotCaptured = true
+        playbackPreferences = application.getSharedPreferences(PLAYBACK_PREFERENCES, Context.MODE_PRIVATE)
+        playbackSnapshot = snapshotPreferences(PLAYBACK_PREFERENCES, playbackPreferences)
+        playbackSnapshotCaptured = true
         originalActiveProfileId = application.localProfileStore.activeProfileId
         val baselineProfileId = originalActiveProfileId?.takeIf { it.isNotBlank() }
         val baselineFailures = application.cS3PluginRuntime.reconcileProfile(
@@ -138,6 +145,11 @@ class VideoActionChooserAcceptanceInstrumentationTest {
             ?: throw AssertionError("the isolated chooser profile could not be created")
         profileCreated = true
         profileId = profile.id
+        // An unavailable saved player exercises the production fallback to Always ask after
+        // Details resolves links. The default Orbit Player path opens the deferred player.
+        assertTrue("the temporary profile uses the unavailable-player fallback",
+            playbackPreferences.edit().putString("default_video_player:$profileId",
+                "fixture.unavailable-player:$profileId").commit())
         application.localProfileStore.selectProfile(profileId)
 
         val launched = instrumentation.startActivitySync(
@@ -249,6 +261,9 @@ class VideoActionChooserAcceptanceInstrumentationTest {
                             activeTransaction.rollback()
                             transaction = null
                         }) {
+                        attemptCleanup("removing the exact synthetic runtime handle") {
+                            removeSyntheticRuntimeMarker()
+                        }
                         attemptCleanup("finishing synthetic provider registry cleanup") {
                             registry.onPluginCleanupFinished(pluginId)
                         }
@@ -415,6 +430,11 @@ class VideoActionChooserAcceptanceInstrumentationTest {
                 assertSnapshotRestored(providerSnapshot, providerPreferences)
             }
         }
+        if (playbackSnapshotCaptured) {
+            attemptCleanup("restoring playback preferences") {
+                restorePreferences(playbackSnapshot, playbackPreferences)
+            }
+        }
         if (profileSnapshotCaptured) {
             attemptCleanup("verifying profile preference restoration") {
                 assertSnapshotRestored(profileSnapshot, profilePreferences)
@@ -554,7 +574,7 @@ class VideoActionChooserAcceptanceInstrumentationTest {
             selectedUri.port)
         assertNull("the selected source has no query string", selectedUri.rawQuery)
         assertEquals("the request labels the selected provider source and quality",
-            "$PROVIDER_NAME · 1080p · MP4", selected.label)
+            "[1080p] $SOURCE_B_LABEL - MP4", selected.label)
         assertEquals("the selected direct video retains its MP4 MIME type", "video/mp4",
             selected.mimeType)
         assertTrue("the metadata-only synthetic source carries no credentials or request headers",
@@ -779,12 +799,50 @@ class VideoActionChooserAcceptanceInstrumentationTest {
         fixturePlugin.registerVideoClickAction(multiSourceAction)
         fixturePlugin.registerVideoClickAction(oneSourceAction)
         transaction!!.commit()
+        installSyntheticRuntimeMarker(fixturePlugin)
         assertEquals("synthetic MainAPI metadata is ready before taking a provider snapshot",
             Cs3ProviderRegistry.MetadataReadiness.READY,
             application.cs3ProviderRegistry.awaitProviderMetadata(profileId, pluginId, 0, UI_TIMEOUT_MS))
         assertTrue("the two action rows are committed before chooser interaction",
             VideoClickActionHolder.allVideoClickActions.contains(multiSourceAction)
                 && VideoClickActionHolder.allVideoClickActions.contains(oneSourceAction))
+    }
+
+    /**
+     * The fixture commits a real host transaction without loading a CS3 archive. Details also
+     * checks the runtime's loaded-plugin map. Register only this synthetic handle, with no
+     * class loader or assets, and remove that exact object after provider calls drain.
+     */
+    private fun installSyntheticRuntimeMarker(plugin: FixturePlugin) {
+        val runtime = application.cS3PluginRuntime
+        val lock = findField(runtime.javaClass, "lifecycleLock").get(runtime)
+            ?: throw AssertionError("runtime lifecycle lock unavailable")
+        synchronized(lock) {
+            @Suppress("UNCHECKED_CAST")
+            val loaded = findField(runtime.javaClass, "loadedPlugins").get(runtime) as MutableMap<String, Any>
+            assertFalse("synthetic runtime ID must be unique", loaded.containsKey(pluginId))
+            val type = Class.forName(runtime.javaClass.name + "\$LoadedPlugin")
+            val constructor = type.declaredConstructors.single { it.parameterTypes.size == 6 }
+                .apply { isAccessible = true }
+            val marker = constructor.newInstance(plugin, null, registrationMarker, transaction, null, pluginId)
+            loaded[pluginId] = marker
+            syntheticRuntimeMarker = marker
+            assertTrue("the synthetic runtime handle is visible", runtime.isLoaded(pluginId))
+        }
+    }
+
+    private fun removeSyntheticRuntimeMarker() {
+        val marker = syntheticRuntimeMarker ?: return
+        val runtime = application.cS3PluginRuntime
+        val lock = findField(runtime.javaClass, "lifecycleLock").get(runtime)
+            ?: throw AssertionError("runtime lifecycle lock unavailable")
+        synchronized(lock) {
+            @Suppress("UNCHECKED_CAST")
+            val loaded = findField(runtime.javaClass, "loadedPlugins").get(runtime) as MutableMap<String, Any>
+            assertSame("only the fixture-owned runtime handle may be removed", marker, loaded[pluginId])
+            loaded.remove(pluginId)
+            syntheticRuntimeMarker = null
+        }
     }
 
     private fun continueIntoOrbitHome() {
@@ -1098,6 +1156,7 @@ class VideoActionChooserAcceptanceInstrumentationTest {
         private const val PROFILE_PREFERENCES = "orbit_shell_local_profiles_v1"
         private const val EXTENSION_PREFERENCES = "orbit_cloudstream_extensions_v1"
         private const val PROVIDER_PREFERENCES = "orbit_provider_selection_v1"
+        private const val PLAYBACK_PREFERENCES = "orbit_profile_playback_preferences_v1"
         private const val INSTALLED_KEY = "installed_plugins_json"
         private const val ENABLED_KEY = "profile_enabled_plugins_json"
         private const val PROVIDER_ID_PREFIX = "cs3:"

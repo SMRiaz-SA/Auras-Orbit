@@ -26,6 +26,8 @@ import com.auras.orbit.OrbitApplication;
 import com.auras.orbit.artwork.ArtworkRepository;
 import com.auras.orbit.library.LocalLibraryStore;
 import com.auras.orbit.metadata.ActorMetadata;
+import com.auras.orbit.metadata.MetadataDisplayProjection;
+import com.auras.orbit.metadata.store.OrbitMetadataUserDecisions;
 import com.auras.orbit.navigation.ShellRoute;
 import com.auras.orbit.navigation.ShellState;
 import com.auras.orbit.profile.LocalProfileStore;
@@ -37,6 +39,7 @@ import com.auras.orbit.providers.ProviderDescriptor;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Before;
+import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -95,11 +98,31 @@ public final class HomeCardSizingInstrumentationTest {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         activity = (OrbitShellActivity) instrumentation.startActivitySync(launch);
         assertNotNull("OrbitShellActivity must launch", activity);
-        awaitUi("Orbit Home", () -> findTagged("nav_HOME") != null
-                || findText("Continue") != null);
-        View continueButton = findText("Continue");
-        if (continueButton != null) click(continueButton);
-        awaitUi("Home navigation", () -> findTagged("nav_HOME") != null);
+        // Cold profile reconciliation may wait for provider quiescence for up to
+        // 15 seconds. Do not apply the ordinary layout assertion's 8s deadline.
+        long deadline = android.os.SystemClock.uptimeMillis() + 45_000L;
+        long lastContinue = 0L;
+        while (findTagged("nav_HOME") == null
+                && android.os.SystemClock.uptimeMillis() < deadline) {
+            long now = android.os.SystemClock.uptimeMillis();
+            if (now - lastContinue >= 1000L) {
+                instrumentation.runOnMainSync(() -> {
+                    View button = findTagged(activity.getWindow().getDecorView(), "profile_continue");
+                    if (button != null && button.isShown() && button.isEnabled()) button.performClick();
+                });
+                lastContinue = now;
+            }
+            android.os.SystemClock.sleep(100L);
+        }
+        assertNotNull("Cold profile reconciliation must complete before Home sizing assertions",
+                findTagged("nav_HOME"));
+    }
+
+    @After public void finishFixtureActivity() {
+        if (activity != null) {
+            instrumentation.runOnMainSync(() -> activity.finish());
+            instrumentation.waitForIdleSync();
+        }
     }
 
     @Test public void continueWatchingCardUsesEpisodeCardWidthAnd16To9ArtworkAtPhoneWidths()
@@ -695,8 +718,8 @@ public final class HomeCardSizingInstrumentationTest {
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT));
                 ViewGroup content = (ViewGroup) activity.findViewById(android.R.id.content);
-                int narrowViewportWidth = Math.round(600 * activity.getResources()
-                        .getDisplayMetrics().density);
+                int narrowViewportWidth = Math.min(Math.round(600 * activity.getResources()
+                        .getDisplayMetrics().density), homeRailContentWidthPx.get() * 2 / 3);
                 int viewportHeight = Math.round(420 * activity.getResources()
                         .getDisplayMetrics().density);
                 content.addView(host, new FrameLayout.LayoutParams(narrowViewportWidth,
@@ -822,6 +845,55 @@ public final class HomeCardSizingInstrumentationTest {
         }
     }
 
+    @Test public void savedChangeAfterClosingDetailsQueuesFreshHomeRead() {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            try {
+                MediaItem seed = new MediaItem("edited-" + UUID.randomUUID(), "Listed",
+                        MediaKind.MOVIE, "", "", "", "Listed synopsis");
+                String key = OrbitApplication.providerCatalogReadKey(profileId, "fixture",
+                        seed.stableId, seed.detailUrl);
+                String pendingKey = OrbitShellActivity.ProviderCatalogCardRequestBatch
+                        .providerCatalogCardPendingKey(ShellRoute.HOME, key);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> pending =
+                        (Map<String, Object>) activityField("providerCatalogCardPending");
+                Object stale = new Object();
+                pending.put(pendingKey, stale);
+                Method saved = OrbitShellActivity.class.getDeclaredMethod(
+                        "onProviderDisplayChangeSaved", String.class, String.class, MediaItem.class);
+                saved.setAccessible(true);
+                saved.invoke(activity, profileId, "fixture", seed);
+                assertNotNull("Home must request the saved projection", pending.get(pendingKey));
+                assertFalse("the stale read cannot own the new projection", pending.get(pendingKey) == stale);
+            } catch (Throwable error) {
+                failure.set(error);
+            }
+        });
+        if (failure.get() != null) throw new AssertionError("Post-save read failed", failure.get());
+    }
+
+    @Test public void synopsisEditorAndDetailsUseTheSameListingFallback() {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        instrumentation.runOnMainSync(() -> {
+            try {
+                setActivityField("providerDetailsSeedItem", new MediaItem("fixture", "Listed",
+                        MediaKind.MOVIE, "", "", "", "Listed synopsis"));
+                Method project = OrbitShellActivity.class.getDeclaredMethod("providerDisplayValue",
+                        OrbitMetadataUserDecisions.Field.class);
+                project.setAccessible(true);
+                MetadataDisplayProjection.Value value = (MetadataDisplayProjection.Value)
+                        project.invoke(activity, OrbitMetadataUserDecisions.Field.SYNOPSIS);
+                assertEquals("Listed synopsis", value.text);
+                assertEquals(MetadataDisplayProjection.Provenance.LISTING, value.provenance);
+                setActivityField("providerDetailsSeedItem", null);
+            } catch (Throwable error) {
+                failure.set(error);
+            }
+        });
+        if (failure.get() != null) throw new AssertionError("Synopsis projection failed", failure.get());
+    }
+
     @Test public void invalidatingCardProjectionDiscardsCachedDataAndInFlightReads()
             throws Exception {
         AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -829,7 +901,10 @@ public final class HomeCardSizingInstrumentationTest {
             try {
                 String providerId = "sizing-fixture";
                 String stableId = "card-correction-fixture";
-                String key = OrbitApplication.providerCatalogDisplayKey(profileId, providerId, stableId);
+                String key = OrbitApplication.providerCatalogReadKey(profileId, providerId, stableId,
+                        "https://provider.example/first");
+                String variantKey = OrbitApplication.providerCatalogReadKey(profileId, providerId,
+                        stableId, "https://provider.example/second");
                 @SuppressWarnings("unchecked")
                 Map<String, OrbitApplication.ProviderCatalogCardDisplay> records =
                         (Map<String, OrbitApplication.ProviderCatalogCardDisplay>) activityField(
@@ -837,11 +912,22 @@ public final class HomeCardSizingInstrumentationTest {
                 @SuppressWarnings("unchecked")
                 Set<String> checks = (Set<String>) activityField("providerCatalogCardChecks");
                 @SuppressWarnings("unchecked")
-                Set<String> pending = (Set<String>) activityField("providerCatalogCardPending");
+                Map<String, Object> pending =
+                        (Map<String, Object>) activityField("providerCatalogCardPending");
+                String pendingKey = OrbitShellActivity.ProviderCatalogCardRequestBatch
+                        .providerCatalogCardPendingKey(ShellRoute.HOME, key);
+                String variantPendingKey = OrbitShellActivity.ProviderCatalogCardRequestBatch
+                        .providerCatalogCardPendingKey(ShellRoute.SEARCH, variantKey);
+                Object oldRead = new Object();
                 records.put(key, new OrbitApplication.ProviderCatalogCardDisplay(
                         null, "Old correction", null, null, false));
+                records.put(variantKey, new OrbitApplication.ProviderCatalogCardDisplay(
+                        null, "Old correction", null, null, false));
                 checks.add(key);
-                pending.add("other-in-flight-key");
+                checks.add(variantKey);
+                pending.put(pendingKey, oldRead);
+                pending.put(variantPendingKey, oldRead);
+                pending.put("other-in-flight-key", oldRead);
                 int previousGeneration = activityIntField("providerCatalogCardRequestGeneration");
 
                 Method invalidate = OrbitShellActivity.class.getDeclaredMethod(
@@ -853,9 +939,18 @@ public final class HomeCardSizingInstrumentationTest {
                         records.containsKey(key));
                 assertFalse("the corrected title must be eligible for a fresh cache read",
                         checks.contains(key));
-                assertTrue("old batch reads must not remain marked in flight", pending.isEmpty());
-                assertEquals("old callbacks must fail their activity-generation check",
-                        previousGeneration + 1,
+                assertFalse("other URL variants must discard their old projections",
+                        records.containsKey(variantKey));
+                assertFalse("other URL variants must be eligible for fresh reads",
+                        checks.contains(variantKey));
+                assertFalse("the stale card read was cancelled", pending.containsKey(pendingKey));
+                assertFalse("the other URL's stale read was cancelled", pending.containsKey(variantPendingKey));
+                assertTrue("unrelated cards stay in flight", pending.remove("other-in-flight-key", oldRead));
+                pending.put(pendingKey, new Object());
+                assertFalse("old callbacks cannot finish a newer read", pending.remove(pendingKey, oldRead));
+                pending.remove(pendingKey);
+                assertEquals("editing a card should not invalidate the whole profile",
+                        previousGeneration,
                         activityIntField("providerCatalogCardRequestGeneration"));
             } catch (Throwable error) {
                 failure.set(error);
@@ -1041,6 +1136,8 @@ public final class HomeCardSizingInstrumentationTest {
         setActivityField("providerDetailsProfileId", profileId);
         setActivityField("providerDetailsReturnFocusTag", "fixture_return");
         shellState.navigateTo(route);
+        boolean previousTelevision = (Boolean) activityField("isTelevision");
+        setActivityField("isTelevision", television);
         try {
             LinearLayout page = new LinearLayout(activity);
             page.setOrientation(LinearLayout.VERTICAL);
@@ -1050,6 +1147,7 @@ public final class HomeCardSizingInstrumentationTest {
             addSimilar.invoke(activity, page, television);
             return page;
         } finally {
+            setActivityField("isTelevision", previousTelevision);
             shellState.navigateTo(previousRoute);
         }
     }
@@ -1101,6 +1199,8 @@ public final class HomeCardSizingInstrumentationTest {
         ShellState shellState = (ShellState) shellStateField.get(activity);
         ShellRoute previousRoute = shellState.getRoute();
         shellState.navigateTo(route);
+        boolean previousTelevision = (Boolean) activityField("isTelevision");
+        setActivityField("isTelevision", television);
         try {
             LinearLayout page = new LinearLayout(activity);
             List<MediaItem> items = Collections.singletonList(new MediaItem(
@@ -1146,6 +1246,7 @@ public final class HomeCardSizingInstrumentationTest {
             RecyclerView.ViewHolder card = rail.getAdapter().createViewHolder(rail, 0);
             return card.itemView.getLayoutParams().width;
         } finally {
+            setActivityField("isTelevision", previousTelevision);
             shellState.navigateTo(previousRoute);
         }
     }
@@ -1169,6 +1270,8 @@ public final class HomeCardSizingInstrumentationTest {
         ShellState shellState = (ShellState) shellStateField.get(activity);
         ShellRoute previousRoute = shellState.getRoute();
         shellState.navigateTo(route);
+        boolean previousTelevision = (Boolean) activityField("isTelevision");
+        setActivityField("isTelevision", true);
         try {
             int horizontalPaddingDp;
             if (route == ShellRoute.SEARCH) {
@@ -1185,6 +1288,7 @@ public final class HomeCardSizingInstrumentationTest {
             float density = activity.getResources().getDisplayMetrics().density;
             return televisionHomeViewportWidthPx() - 2 * Math.round(horizontalPaddingDp * density);
         } finally {
+            setActivityField("isTelevision", previousTelevision);
             shellState.navigateTo(previousRoute);
         }
     }

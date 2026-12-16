@@ -23,4 +23,5 @@
         <item quantity="one">Scanning…  •  %d link</item>
         <item quantity="other">Scanning…  •  %d links</item>
     </plurals>
+    <string name="tv_home_opening_player">Opening Orbit Player&#8230;</string>
 </resources>

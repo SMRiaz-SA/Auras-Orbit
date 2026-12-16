@@ -187,6 +187,197 @@ public final class OrbitMetadataPersistenceQualificationInstrumentationTest {
                 "tt0133093", "MOVIE", now + 7L * 24L * 60L * 60_000L + 1L));
     }
 
+    @Test public void refreshDropsRemovedCatalogFieldsAndKeepsMediaKindsSeparate() {
+        OrbitMetadataCacheDatabase cache = newCache(newIsolatedContext("catalog-refresh"));
+        saveCacheFixture(cache, 1_000L);
+        cache.saveCatalogTitle(new TitleCatalogRecord(123, "SERIES", "Series",
+                "Series overview", "", "", ""), 1_001L);
+        cache.saveCatalogTitle(new TitleCatalogRecord(123, "MOVIE", "Updated",
+                "", "", "", ""), 1_002L);
+        TitleCatalogRecord updated = cache.readCatalogTitle(123, "MOVIE", 1_003L);
+        assertEquals("Updated", updated.title);
+        assertEquals("", updated.synopsis);
+        assertEquals("", updated.year);
+        assertEquals("", updated.posterUrl);
+        assertEquals("", updated.backdropUrl);
+        assertEquals("Series overview", cache.readCatalogTitle(123, "SERIES", 1_003L).synopsis);
+    }
+
+    @Test public void catalogQuotaEvictsWholeOldestRecordsAndKeepsNewest() {
+        OrbitMetadataCacheDatabase cache = newCache(newIsolatedContext("catalog-quota"));
+        String synopsis = new String(new char[24_000]).replace('\0', '\u754c');
+        cache.resetCacheOnly();
+        for (int id = 1; id <= 120; id++) {
+            cache.saveCatalogTitle(new TitleCatalogRecord(id, "MOVIE", "Film " + id,
+                    synopsis, "", "", ""), id);
+        }
+        assertNull(cache.readCatalogTitle(1, "MOVIE", 121L));
+        assertEquals(synopsis, cache.readCatalogTitle(120, "MOVIE", 121L).synopsis);
+        try (Cursor rows = cache.getReadableDatabase().rawQuery("SELECT COUNT(*), "
+                + "COUNT(DISTINCT catalog_scope), SUM(length(CAST(value AS BLOB))+256) "
+                + "FROM catalog_field", null)) {
+            assertTrue(rows.moveToFirst());
+            assertEquals(rows.getLong(1) * 2, rows.getLong(0));
+            assertTrue(rows.getLong(2) <= 8L * 1024 * 1024);
+        }
+    }
+
+    @Test public void physicalCatalogFootprintAndPageReuseUnderRepeatedWrites() {
+        IsolatedDatabaseContext context = newIsolatedContext("physical-churn");
+        OrbitMetadataCacheDatabase cache = newCache(context);
+        SQLiteDatabase db = cache.getWritableDatabase();
+        String synopsis = new String(new char[4096]).replace('\0', 's');
+        long peakDb = 0L, peakWal = 0L, warmDb = 0L;
+        long now = 1_000_000L;
+        for (int i = 1; i <= 20_000; i++) {
+            int id = i <= 10_000 ? i : (i - 10_000);
+            cache.saveCatalogTitle(new TitleCatalogRecord(id, "MOVIE", "Film " + i,
+                    synopsis + i, "2024", "", ""), now + i);
+            if (i > 10_000) {
+                TitleCatalogRecord current = cache.readCatalogTitle(id, "MOVIE", now + i);
+                assertNotNull("Most recent replacement must survive quota eviction", current);
+                assertEquals("Film " + i, current.title);
+            }
+            if (i % 100 == 0) {
+                File file = context.getDatabasePath(OrbitMetadataCacheDatabase.DATABASE_NAME);
+                peakDb = Math.max(peakDb, file.length());
+                peakWal = Math.max(peakWal, new File(file.getPath() + "-wal").length());
+                if (i == 10_000) warmDb = file.length();
+            }
+        }
+        long finalPages = scalarLong(db, "PRAGMA page_count");
+        long freePages = scalarLong(db, "PRAGMA freelist_count");
+        File file = context.getDatabasePath(OrbitMetadataCacheDatabase.DATABASE_NAME);
+        long finalBytes = file.length() + new File(file.getPath() + "-wal").length()
+                + new File(file.getPath() + "-shm").length();
+        Log.i(TAG, "Physical churn: writes=20000 reads=10000 peakDb=" + peakDb
+                + " peakWal=" + peakWal + " warmDb=" + warmDb + " totalBytes=" + finalBytes
+                + " pages=" + finalPages + " freePages=" + freePages);
+        assertTrue("Repeated replacement should reuse pages, not linearly grow storage",
+                peakDb <= warmDb + 8L * 1024 * 1024);
+        assertTrue("Ordinary catalog workload physical footprint must be bounded",
+                finalBytes < 32L * 1024 * 1024);
+        assertTrue(scalarLong(db, "SELECT COUNT(DISTINCT catalog_scope) FROM catalog_field") <= 2500L);
+    }
+
+    @Test public void heldReaderDoesNotPermitUnboundedDisposableWalGrowth() throws Exception {
+        org.junit.Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 35);
+        IsolatedDatabaseContext context = newIsolatedContext("held-reader");
+        OrbitMetadataCacheDatabase cache = newCache(context);
+        SQLiteDatabase db = cache.getWritableDatabase();
+        String synopsis = new String(new char[4096]).replace('\0', 'w');
+        cache.saveCatalogTitle(new TitleCatalogRecord(1, "MOVIE", "Seed",
+                synopsis, "2024", "", ""), 1L);
+        final long holdMs = Long.parseLong(InstrumentationRegistry.getArguments()
+                .getString("metadata_hold_ms", "0"));
+        assertTrue("Requested hold is within the supported qualification range",
+                holdMs >= 0L && holdMs <= 1_800_000L);
+        java.util.concurrent.CountDownLatch pinned = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        AtomicReference<Throwable> readerFailure = new AtomicReference<>();
+        Thread reader = new Thread(() -> {
+            try {
+                db.beginTransactionReadOnly();
+                try {
+                    assertTrue(scalarLong(db, "SELECT COUNT(*) FROM catalog_field") > 0);
+                    pinned.countDown();
+                    if (!release.await(180_000L + holdMs, java.util.concurrent.TimeUnit.MILLISECONDS))
+                        throw new AssertionError("Reader hold timed out");
+                    db.setTransactionSuccessful();
+                } finally { db.endTransaction(); }
+            } catch (Throwable error) { readerFailure.set(error); pinned.countDown(); }
+        }, "metadata-pinned-reader");
+        reader.start();
+        File file = context.getDatabasePath(OrbitMetadataCacheDatabase.DATABASE_NAME);
+        File wal = new File(file.getPath() + "-wal");
+        long peakWal = 0;
+        long start = android.os.SystemClock.elapsedRealtime();
+        int writes = 3999;
+        try {
+            assertTrue(pinned.await(10, java.util.concurrent.TimeUnit.SECONDS));
+            assertNull(readerFailure.get());
+            for (int i = 2; i <= 4000; i++) {
+                cache.saveCatalogTitle(new TitleCatalogRecord(i, "MOVIE", "Film " + i,
+                        synopsis, "2024", "", ""), i);
+                if (i % 25 == 0) peakWal = Math.max(peakWal, wal.length());
+            }
+
+            long deadline = android.os.SystemClock.elapsedRealtime() + holdMs;
+            while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                int id = 4002 + writes++;
+                cache.saveCatalogTitle(new TitleCatalogRecord(id, "MOVIE", "Film " + id,
+                        synopsis, "2024", "", ""), id);
+                peakWal = Math.max(peakWal, wal.length());
+                assertTrue("Pinned reader WAL pressure must remain bounded throughout the hold",
+                        peakWal <= 64L * 1024 * 1024);
+                assertNull(readerFailure.get());
+                android.os.SystemClock.sleep(100L);
+            }
+        } finally {
+            release.countDown();
+            reader.join(15_000);
+        }
+        assertFalse("Pinned reader must be released", reader.isAlive());
+        assertNull(readerFailure.get());
+        Log.i(TAG, "Held reader: writes=" + writes + " peakWal=" + peakWal
+                + " heldMs=" + (android.os.SystemClock.elapsedRealtime() - start));
+        // Verify subsequent writes resume and SQLite can reclaim the pinned pages.
+        cache.saveCatalogTitle(new TitleCatalogRecord(4001, "MOVIE", "After reader",
+                synopsis, "2024", "", ""), 4001L);
+        assertNotNull(cache.readCatalogTitle(4001, "MOVIE", 4001L));
+        try (Cursor rows = db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null)) {
+            assertTrue(rows.moveToFirst());
+            assertEquals("Released reader must permit checkpoint", 0, rows.getInt(0));
+        }
+        assertTrue("Disposable WAL must not grow unbounded while the reader is pinned",
+                peakWal <= 64L * 1024 * 1024);
+        assertTrue("WAL should be reclaimable after reader release", wal.length() <= 4096L);
+    }
+
+    @Test public void repeatedEvictionAndProfileScopeQualification() {
+        IsolatedDatabaseContext context = newIsolatedContext("eviction-profile-churn");
+        OrbitMetadataCacheDatabase cache = newCache(context);
+        OrbitMetadataUserDecisions decisions = newDecisions(context);
+        SQLiteDatabase db = cache.getWritableDatabase();
+        String synopsis = new String(new char[4096]).replace('\0', 'e');
+        MediaItem seed = new MediaItem(STABLE_ID, "Fixture", MediaKind.MOVIE, DETAIL_URL, "", "2024", "");
+        for (int i = 0; i < 2; i++) {
+            String profile = "profile-" + i;
+            cache.saveProviderDisplay(profile, PROVIDER_ID, seed,
+                    new MediaItem(STABLE_ID, "Profile " + i, MediaKind.MOVIE, DETAIL_URL, "", "2024", ""), 1L);
+            decisions.put(profile, PROVIDER_ID, STABLE_ID, DETAIL_URL,
+                    OrbitMetadataUserDecisions.Field.TITLE, "Correction " + i, 1L);
+        }
+        File file = context.getDatabasePath(OrbitMetadataCacheDatabase.DATABASE_NAME);
+        long peakBytes = 0L;
+        for (int cycle = 0; cycle < 20; cycle++) {
+            int first = cycle * 2500 + 1;
+            int last = first + 2499;
+            for (int id = first; id <= last; id++) {
+                cache.saveCatalogTitle(new TitleCatalogRecord(id, "MOVIE", "Film " + id,
+                        synopsis, "2024", "", ""), id);
+            }
+            assertNotNull("Newest title remains available", cache.readCatalogTitle(last, "MOVIE", last));
+            if (cycle > 0) assertNull("Prior cycle's oldest title is evicted",
+                    cache.readCatalogTitle(first - 2500, "MOVIE", last));
+            assertTrue(scalarLong(db, "SELECT COUNT(DISTINCT catalog_scope) FROM catalog_field") <= 2500L);
+            peakBytes = Math.max(peakBytes, file.length() + new File(file.getPath() + "-wal").length()
+                    + new File(file.getPath() + "-shm").length());
+            assertTrue("Repeated quota eviction must bound physical storage", peakBytes < 32L * 1024 * 1024);
+            for (int step = 0; step < 5; step++) {
+                int index = (cycle * 5 + step) % 2;
+                String profile = "profile-" + index;
+                OrbitMetadataCacheDatabase.Display display = cache.readProviderDisplay(profile, PROVIDER_ID, seed, last);
+                assertNotNull(display);
+                assertEquals("Profile " + index, display.title);
+                assertEquals("Correction " + index, decisions.read(profile, PROVIDER_ID, STABLE_ID,
+                        DETAIL_URL, OrbitMetadataUserDecisions.Field.TITLE));
+            }
+            Log.i(TAG, "Eviction cycle " + (cycle + 1) + "/20 complete, peakBytes=" + peakBytes);
+        }
+        Log.i(TAG, "Extended eviction: cycles=20 writes=50000 profileScopeSwitches=100 peakBytes=" + peakBytes);
+    }
+
     @Test public void walCacheAndDurableOverridesSurviveHelperCloseAndReopen() {
         IsolatedDatabaseContext context = newIsolatedContext("wal-reopen");
         OrbitMetadataCacheDatabase cache = newCache(context);

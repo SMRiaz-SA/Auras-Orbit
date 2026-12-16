@@ -156,3 +156,11 @@ vega-bridge/t e m p _ c o m p o s e _ n a v 2 . t x t
 /ci_jobs.json
 /release_jobs.json
 /skills-lock.json
+
+# Local Android qualification output
+/android/*.log
+/android/*.err
+
+# Python qualification fixtures
+__pycache__/
+*.pyc

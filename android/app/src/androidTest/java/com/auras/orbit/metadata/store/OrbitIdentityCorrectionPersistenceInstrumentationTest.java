@@ -114,10 +114,178 @@ public final class OrbitIdentityCorrectionPersistenceInstrumentationTest {
                 "v3-title", "https://provider.invalid/v3-title", "MOVIE");
         assertNotNull(read);
         assertEquals(603, read.id);
-        assertEquals(1L, scalarLong(upgraded,
+        assertEquals("v3 user title", decisions.read(PROFILE, PROVIDER_A, "v3-title",
+                "rotated", OrbitMetadataUserDecisions.Field.TITLE));
+        assertTrue(decisions.undoLastTmdbLinkChange(PROFILE, PROVIDER_A, "v3-title",
+                "rotated", "MOVIE", 1_000L));
+        assertNull(decisions.readTmdbLink(PROFILE, PROVIDER_A, "v3-title",
+                "https://provider.invalid/v3-title", "MOVIE"));
+        assertEquals(2L, scalarLong(upgraded,
                 "SELECT COUNT(*) FROM user_decision_history WHERE profile_scope='" + profileScope + "'"));
         assertTableExists(upgraded, "user_identity_assignment");
         assertTableExists(upgraded, "identity_correction_history");
+    }
+
+    @Test public void rotatingUrlsPreserveRejectionsOverridesAndUndoAcrossReopen() {
+        IsolatedContext context = isolatedContext("url-rotation");
+        OrbitMetadataUserDecisions decisions = newDecisions(context);
+        OrbitMetadataUserDecisions.Field title = OrbitMetadataUserDecisions.Field.TITLE;
+        decisions.put(PROFILE, PROVIDER_A, "stable", "old", title, "User title", 1L);
+        decisions.putTmdbLink(PROFILE, PROVIDER_A, "stable", "old", "MOVIE", 603, true, 2L);
+        decisions.close();
+        decisions = newDecisions(context);
+        assertEquals("User title", decisions.read(PROFILE, PROVIDER_A, "stable", "new", title));
+        assertTrue(decisions.readTmdbLink(PROFILE, PROVIDER_A, "stable", "new", "MOVIE").rejected);
+        assertNull(decisions.read(PROFILE, PROVIDER_B, "stable", "new", title));
+        assertNull(decisions.readTmdbLink(PROFILE, PROVIDER_A, "stable", "new", "SERIES"));
+        decisions.clear(PROFILE, PROVIDER_A, "stable", "new", title);
+        decisions.clearTmdbLink(PROFILE, PROVIDER_A, "stable", "new", "MOVIE");
+        assertNull(decisions.read(PROFILE, PROVIDER_A, "stable", "old", title));
+        assertTrue(decisions.undoLastDisplayChange(PROFILE, PROVIDER_A, "stable", "", title, 3L));
+        assertTrue(decisions.undoLastTmdbLinkChange(PROFILE, PROVIDER_A, "stable", "", "MOVIE", 4L));
+        assertTrue(decisions.readTmdbLink(PROFILE, PROVIDER_A, "stable", "other", "MOVIE").rejected);
+    }
+
+    @Test public void historyFreeConflictsUseEditTimeThenRejectionInEitherEncounterOrder() {
+        IsolatedContext context = isolatedContext("legacy-order");
+        OrbitMetadataUserDecisions decisions = newDecisions(context);
+        SQLiteDatabase db = decisions.getWritableDatabase();
+        String scope = OrbitMetadataCacheDatabase.sourceKey(PROFILE, "", "", "");
+        for (int index = 0; index < 6; index++) {
+            String stable = "stable-" + index;
+            String link = OrbitMetadataCacheDatabase.sourceKey(PROFILE, PROVIDER_A, stable, "link");
+            String reject = OrbitMetadataCacheDatabase.sourceKey(PROFILE, PROVIDER_A, stable, "reject");
+            db.execSQL("INSERT INTO user_catalog_link VALUES (?,?, 'TMDB','MOVIE',603,'LINK',2,10)",
+                    new Object[]{scope, link});
+            db.execSQL("INSERT INTO user_catalog_link VALUES (?,?, 'TMDB','MOVIE',42,'REJECT',3,?)",
+                    new Object[]{scope, reject, 11 - index / 2});
+            decisions.readTmdbLink(PROFILE, PROVIDER_A, stable, index % 2 == 0 ? "link" : "reject", "MOVIE");
+            decisions.readTmdbLink(PROFILE, PROVIDER_A, stable, index % 2 == 0 ? "reject" : "link", "MOVIE");
+        }
+        assertEquals(6L, scalarLong(db, "SELECT COUNT(*) FROM user_catalog_link"));
+        decisions.close();
+        decisions = newDecisions(context);
+        for (int index = 0; index < 6; index++) {
+            OrbitMetadataUserDecisions.TmdbLink result = decisions.readTmdbLink(
+                    PROFILE, PROVIDER_A, "stable-" + index, "rotated", "MOVIE");
+            assertEquals(index < 4, result.rejected);
+            assertEquals(index < 4 ? 42 : 603, result.id);
+        }
+    }
+
+    @Test public void clearBeforeSeeingOldUrlBlocksLegacyResurrection() {
+        IsolatedContext context = isolatedContext("late-legacy");
+        OrbitMetadataUserDecisions decisions = newDecisions(context);
+        SQLiteDatabase db = decisions.getWritableDatabase();
+        String scope = OrbitMetadataCacheDatabase.sourceKey(PROFILE, "", "", "");
+        String old = OrbitMetadataCacheDatabase.sourceKey(PROFILE, PROVIDER_A, "stable", "old");
+        db.execSQL("INSERT INTO user_catalog_link VALUES (?,?, 'TMDB','MOVIE',603,'LINK',2,10)",
+                new Object[]{scope, old});
+        db.execSQL("INSERT INTO user_catalog_link VALUES (?,?, 'TMDB','SERIES',42,'REJECT',3,11)",
+                new Object[]{scope, old});
+        decisions.clearTmdbLink(PROFILE, PROVIDER_A, "stable", "new", "MOVIE");
+        assertNull(decisions.readTmdbLink(PROFILE, PROVIDER_A, "stable", "old", "MOVIE"));
+        assertTrue(decisions.readTmdbLink(PROFILE, PROVIDER_A, "stable", "new", "SERIES").rejected);
+        decisions.close();
+        decisions = newDecisions(context);
+        assertNull(decisions.readTmdbLink(PROFILE, PROVIDER_A, "stable", "old", "MOVIE"));
+    }
+
+    @Test public void repeatedClearSupersedesLateLegacyHistoryAndPreservesUndo() {
+        OrbitMetadataUserDecisions decisions = newDecisions(isolatedContext("repeat-clear"));
+        OrbitMetadataUserDecisions.Field title = OrbitMetadataUserDecisions.Field.TITLE;
+        decisions.put(PROFILE, PROVIDER_A, "stable", "new", title, "Original", 1L);
+        decisions.clear(PROFILE, PROVIDER_A, "stable", "new", title);
+        decisions.clear(PROFILE, PROVIDER_A, "stable", "new", title);
+        assertTrue(decisions.undoLastDisplayChange(PROFILE, PROVIDER_A, "stable", "new", title, 2L));
+        assertEquals("Original", decisions.read(PROFILE, PROVIDER_A, "stable", "new", title));
+        decisions.clear(PROFILE, PROVIDER_A, "stable", "new", title);
+        decisions.clearTmdbLink(PROFILE, PROVIDER_A, "stable", "new", "MOVIE");
+        SQLiteDatabase db = decisions.getWritableDatabase();
+        String scope = OrbitMetadataCacheDatabase.sourceKey(PROFILE, "", "", "");
+        String old = OrbitMetadataCacheDatabase.sourceKey(PROFILE, PROVIDER_A, "stable", "old");
+        db.execSQL("INSERT INTO user_display_override VALUES (?,?, 'TITLE','Legacy',1,10)",
+                new Object[]{scope, old});
+        db.execSQL("INSERT INTO user_catalog_link VALUES (?,?, 'TMDB','MOVIE',603,'LINK',1,10)",
+                new Object[]{scope, old});
+        db.execSQL("INSERT INTO user_decision_history(profile_scope,source_key,field,previous_value,next_value,operation,modified_ms)"
+                + " VALUES (?,?, 'TITLE','','Legacy','SET',10)", new Object[]{scope, old});
+        db.execSQL("INSERT INTO user_decision_history(profile_scope,source_key,field,previous_value,next_value,operation,modified_ms)"
+                + " VALUES (?,?, 'TMDB_MOVIE','','603:LINK','SET',10)", new Object[]{scope, old});
+        decisions.clear(PROFILE, PROVIDER_A, "stable", "new", title);
+        decisions.clearTmdbLink(PROFILE, PROVIDER_A, "stable", "new", "MOVIE");
+        assertNull(decisions.read(PROFILE, PROVIDER_A, "stable", "old", title));
+        assertNull(decisions.readTmdbLink(PROFILE, PROVIDER_A, "stable", "old", "MOVIE"));
+    }
+
+    @Test public void conflictingLegacyIdentityGroupsRemainSeparateAndUndoAsGroups() {
+        IsolatedContext context = isolatedContext("identity-address-conflict");
+        OrbitMetadataUserDecisions decisions = newDecisions(context);
+        OrbitMetadataUserDecisions.IdentitySource a = source(PROVIDER_A, "shared", IdentityProvenance.Kind.MOVIE);
+        OrbitMetadataUserDecisions.IdentitySource rotated = new OrbitMetadataUserDecisions.IdentitySource(
+                PROVIDER_A, "shared", "https://provider.invalid/rotated", IdentityProvenance.Kind.MOVIE);
+        OrbitMetadataUserDecisions.IdentitySource b = source(PROVIDER_B, "legacy-peer", IdentityProvenance.Kind.MOVIE);
+        OrbitMetadataUserDecisions.IdentitySource c = source(PROVIDER_C, "canonical-peer", IdentityProvenance.Kind.MOVIE);
+        String legacyGroup = decisions.linkIdentitySources(PROFILE, a, b, 1L);
+        decisions.put(PROFILE, a.providerId, a.stableId, a.detailUrl,
+                OrbitMetadataUserDecisions.Field.TITLE, "Legacy title", 2L);
+        moveToLegacyAddress(decisions.getWritableDatabase(), a);
+        String canonicalGroup = decisions.linkIdentitySources(PROFILE, rotated, c, 3L);
+        decisions.put(PROFILE, rotated.providerId, rotated.stableId, rotated.detailUrl,
+                OrbitMetadataUserDecisions.Field.TITLE, "Canonical title", 4L);
+        assertNotEquals(legacyGroup, canonicalGroup);
+        decisions.close();
+        decisions = newDecisions(context);
+
+        assertEquals(legacyGroup, decisions.readIdentityAssignment(PROFILE, a).identityId);
+        assertEquals(legacyGroup, decisions.readIdentityAssignment(PROFILE, b).identityId);
+        assertEquals(canonicalGroup, decisions.readIdentityAssignment(PROFILE, rotated).identityId);
+        assertEquals("Legacy title", decisions.read(PROFILE, a.providerId, a.stableId, a.detailUrl,
+                OrbitMetadataUserDecisions.Field.TITLE));
+        assertEquals("Canonical title", decisions.read(PROFILE, rotated.providerId, rotated.stableId,
+                rotated.detailUrl, OrbitMetadataUserDecisions.Field.TITLE));
+        assertTrue(decisions.undoLastIdentityCorrection(PROFILE, a, 5L));
+        assertNull(decisions.readIdentityAssignment(PROFILE, a));
+        assertNull(decisions.readIdentityAssignment(PROFILE, b));
+        assertEquals(canonicalGroup, decisions.readIdentityAssignment(PROFILE, rotated).identityId);
+        assertEquals(canonicalGroup, decisions.readIdentityAssignment(PROFILE, c).identityId);
+        assertTrue(decisions.undoLastIdentityCorrection(PROFILE, c, 6L));
+        assertNull(decisions.readIdentityAssignment(PROFILE, rotated));
+        assertNull(decisions.readIdentityAssignment(PROFILE, c));
+        // History alone must keep the legacy address separate after both assignments are undone.
+        assertEquals(OrbitMetadataUserDecisions.IdentityCorrectionOperation.UNDO,
+                decisions.readIdentityCorrectionHistory(PROFILE, a).get(0).operation);
+        assertEquals("Legacy title", decisions.read(PROFILE, a.providerId, a.stableId, a.detailUrl,
+                OrbitMetadataUserDecisions.Field.TITLE));
+    }
+
+    @Test public void uncontestedLegacyIdentityMovesWithItsCorrectionGroup() {
+        IsolatedContext context = isolatedContext("identity-address-move");
+        OrbitMetadataUserDecisions decisions = newDecisions(context);
+        OrbitMetadataUserDecisions.IdentitySource a = source(PROVIDER_A, "legacy", IdentityProvenance.Kind.MOVIE);
+        OrbitMetadataUserDecisions.IdentitySource b = source(PROVIDER_B, "peer", IdentityProvenance.Kind.MOVIE);
+        String group = decisions.linkIdentitySources(PROFILE, a, b, 1L);
+        moveToLegacyAddress(decisions.getWritableDatabase(), a);
+        decisions.close();
+        decisions = newDecisions(context);
+        assertEquals(group, decisions.readIdentityAssignment(PROFILE, a).identityId);
+        assertEquals(group, decisions.readIdentityAssignment(PROFILE, b).identityId);
+        assertTrue(decisions.undoLastIdentityCorrection(PROFILE, a, 2L));
+        assertNull(decisions.readIdentityAssignment(PROFILE, a));
+        assertNull(decisions.readIdentityAssignment(PROFILE, b));
+    }
+
+    /** Simulates an older URL-addressed identity correction without changing its group ID. */
+    private static void moveToLegacyAddress(SQLiteDatabase db,
+            OrbitMetadataUserDecisions.IdentitySource source) {
+        String scope = OrbitMetadataCacheDatabase.sourceKey(PROFILE, "", "", "");
+        String canonical = OrbitMetadataUserDecisions.decisionKey(PROFILE, source.providerId, source.stableId);
+        String legacy = OrbitMetadataCacheDatabase.sourceKey(PROFILE, source.providerId, source.stableId, source.detailUrl);
+        for (String table : new String[]{"user_identity_assignment", "identity_correction_history",
+                "user_display_override", "user_decision_history"}) {
+            db.execSQL("UPDATE " + table + " SET source_key=? WHERE profile_scope=? AND source_key=?",
+                    new Object[]{legacy, scope, canonical});
+        }
     }
 
     @Test public void linkMergeSplitUnlinkUndoAndAuditSurviveHelperReopen() {
@@ -192,7 +360,7 @@ public final class OrbitIdentityCorrectionPersistenceInstrumentationTest {
         assertEquals(OrbitMetadataUserDecisions.IdentityCorrectionOperation.LINK, history.get(3).operation);
         assertTrue(history.get(0).eventId > history.get(1).eventId);
         String bSourceKey = OrbitMetadataCacheDatabase.sourceKey(PROFILE, PROVIDER_B,
-                "movie-b", "https://provider.invalid/movie-b");
+                "movie-b", "");
         try (Cursor row = decisions.getReadableDatabase().rawQuery(
                 "SELECT source_key FROM identity_correction_history "
                         + "WHERE profile_scope=? AND source_key=? LIMIT 1",
@@ -214,7 +382,7 @@ public final class OrbitIdentityCorrectionPersistenceInstrumentationTest {
                 PROVIDER_B, "movie-b", IdentityProvenance.Kind.MOVIE);
         String profileScope = OrbitMetadataCacheDatabase.sourceKey(PROFILE, "", "", "");
         String bSourceKey = OrbitMetadataCacheDatabase.sourceKey(PROFILE, PROVIDER_B,
-                "movie-b", "https://provider.invalid/movie-b");
+                "movie-b", "");
         db.execSQL("CREATE TRIGGER reject_p6_second_assignment BEFORE INSERT ON user_identity_assignment "
                 + "WHEN NEW.source_key='" + bSourceKey + "' BEGIN SELECT RAISE(IGNORE); END");
 

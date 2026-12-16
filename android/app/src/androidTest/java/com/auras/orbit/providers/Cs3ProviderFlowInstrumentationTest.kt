@@ -110,6 +110,191 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class Cs3ProviderFlowInstrumentationTest {
+    @get:org.junit.Rule
+    val testName = org.junit.rules.TestName()
+    private var fixtureSetupStarted = false
+    @Test
+    fun holdPrivateLauncherFixture() {
+        assertEquals("true", InstrumentationRegistry.getArguments().getString("orbitTvLauncherFixture"))
+        val profileId = activeProfileId ?: error("fixture profile was not prepared")
+        val pluginId = FIXTURE_PLUGIN_ID
+        assertNull("the fixture plugin ID must not already be installed",
+            extensionManager.getInstalledPlugin(pluginId))
+        assertFalse("the fixture plugin must not already own a registration",
+            hostServices.hasOutstandingRegistrations(pluginId))
+        assertFalse("the fixture plugin must not already own a runtime handle",
+            runtime.isLoaded(pluginId))
+        assertFalse("APIHolder must not already contain a fixture provider",
+            APIHolder.INSTANCE.allProviders.any { it is FixtureMainApi })
+
+        val markerRoot = File(target.cacheDir, FIXTURE_DIRECTORY_NAME)
+        assertTrue("fixture marker directory must be app-private", markerRoot.mkdirs() || markerRoot.isDirectory)
+        fixtureMarker = File(markerRoot, "registration.fixture-marker")
+        assertTrue("the non-package registration marker must be created", fixtureMarker!!.createNewFile())
+        fixtureOutputDirectory = createScreenshotDirectory()
+
+        val movieAUrl = "https://cw-resume-${UUID.randomUUID().toString().replace("-", "")}.invalid/title/movie-a"
+        mediaServer = LoopbackMediaFixtureServer(instrumentation.context)
+        val queriedSourceUrl = mediaServer!!.url("query-source.mp4?fixture=local-only")
+        val subtitleUrl = mediaServer!!.url("captions.en.vtt")
+        val selectedSourceUrl = mediaServer!!.url(
+            if (realFcastAcceptanceEnabled) "fcast-source.mp4" else "selected-source.mp4")
+        val coastArtworkUrl = mediaServer!!.url("provider-artwork/home-coast.png")
+        val miraArtworkUrl = mediaServer!!.url("provider-artwork/mira.png")
+        val hannahArtworkUrl = mediaServer!!.url("provider-artwork/hannah.png")
+        val additionalSearchMovies = listOf(
+            FixtureMovie(MOVIE_C_TITLE, MOVIE_C_URL, coastArtworkUrl),
+            FixtureMovie(MOVIE_D_TITLE, MOVIE_D_URL, hannahArtworkUrl),
+            FixtureMovie(MOVIE_E_TITLE, MOVIE_E_URL, miraArtworkUrl),
+            FixtureMovie(MOVIE_F_TITLE, MOVIE_F_URL, coastArtworkUrl),
+        )
+        val provider = FixtureMainApi(
+            movieAUrl,
+            mediaServer!!.url("first-source.mp4"),
+            selectedSourceUrl,
+            queriedSourceUrl,
+            subtitleUrl,
+            coastArtworkUrl,
+            miraArtworkUrl,
+            additionalSearchMovies,
+            pauseAfterFirstLinkCallback = false,
+        )
+        val secondaryProvider = FixtureMainApi(
+            SECONDARY_MOVIE_G_URL,
+            mediaServer!!.url("first-source.mp4"),
+            selectedSourceUrl,
+            queriedSourceUrl,
+            subtitleUrl,
+            coastArtworkUrl,
+            hannahArtworkUrl,
+            emptyList(),
+            providerName = SECONDARY_PROVIDER_NAME,
+            providerUrl = SECONDARY_PROVIDER_URL,
+            movieATitle = SECONDARY_MOVIE_G_TITLE,
+            movieBTitle = SECONDARY_MOVIE_H_TITLE,
+            movieBUrl = SECONDARY_MOVIE_H_URL,
+            shelfATitle = SECONDARY_SHELF_A_TITLE,
+            shelfBTitle = SECONDARY_SHELF_B_TITLE,
+            homeRequestAName = SECONDARY_HOME_REQUEST_A_NAME,
+            homeRequestBName = SECONDARY_HOME_REQUEST_B_NAME,
+        )
+        fakeApis = listOf(provider, secondaryProvider)
+        extensionFixtureWritten = true
+        addFixtureExtensionGrant(profileId, pluginId)
+        fixturePackagePath = File(extensionManager.getInstalledPlugin(pluginId)!!.filePath)
+        assertFalse("the metadata-only fixture must not create a .cs3 package", fixturePackagePath!!.exists())
+        val providerId = "$PROVIDER_ID_PREFIX$pluginId:provider-0"
+        val secondaryProviderId = "$PROVIDER_ID_PREFIX$pluginId:provider-1"
+        selectionFixtureWritten = true
+        val selectedProviderIds = listOf(providerId, secondaryProviderId)
+        selectionStore.setOrderedProviderIds(profileId, selectedProviderIds)
+        selectionStore.setSelectedProviderIds(profileId, selectedProviderIds, selectedProviderIds)
+
+        val fakePlugin = object : BasePlugin() { }
+        transaction = hostServices.beginPluginLoad(pluginId, fixtureMarker!!.absolutePath, fakePlugin)
+        fakePlugin.registerMainAPI(provider)
+        fakePlugin.registerMainAPI(secondaryProvider)
+        transaction!!.commit()
+        seedLoadedPluginHandle(fakePlugin, fixtureMarker!!, transaction!!, pluginId)
+        assertTrue("the fixture must retain its committed plugin runtime handle", runtime.isLoaded(pluginId))
+
+        val registered = APIHolder.INSTANCE.allProviders
+        assertTrue("the exact fake MainAPI identity must be visible through APIHolder",
+            registered.any { it === provider })
+        assertTrue("the second fake MainAPI identity must be visible through APIHolder",
+            registered.any { it === secondaryProvider })
+        assertTrue("the provider registry must expose the committed fake registration",
+            hostServices.committedProviderRegistrations.any {
+                it.pluginId == pluginId && it.provider === provider && it.registrationIndex == 0
+            })
+        assertTrue("the provider registry must expose the second committed fake registration",
+            hostServices.committedProviderRegistrations.any {
+                it.pluginId == pluginId && it.provider === secondaryProvider && it.registrationIndex == 1
+            })
+
+        assertTrue("the synthetic MainAPI reports its Home capability", provider.hasMainPage)
+        assertEquals("the registry publishes the fixture metadata before capability assertions",
+            Cs3ProviderRegistry.MetadataReadiness.READY,
+            registry.awaitProviderMetadata(profileId, pluginId, 0, 5_000L))
+        assertEquals("the registry publishes the second fixture metadata before capability assertions",
+            Cs3ProviderRegistry.MetadataReadiness.READY,
+            registry.awaitProviderMetadata(profileId, pluginId, 1, 5_000L))
+
+        val providerAdapter = application.getMediaProvidersForProfile(profileId).first()
+        val stableMethod = providerAdapter.javaClass.getDeclaredMethod("stableId", String::class.java)
+        stableMethod.isAccessible = true
+        val stable = stableMethod.invoke(providerAdapter, movieAUrl) as String
+        val title = LocalLibraryStore.SavedTitle(stable, providerId, MOVIE_A_TITLE,
+            "MOVIE", movieAUrl, coastArtworkUrl, "2026", "Private launcher fixture")
+        val library = application.localLibraryStore
+        val signal = File(target.cacheDir, "orbit-tv-launcher-stop")
+        assertTrue("A stale launcher stop signal must be removable", !signal.exists() || signal.delete())
+        val watchUri = android.net.Uri.parse("content://android.media.tv/watch_next_program")
+        val artworkUris = mutableSetOf<android.net.Uri>()
+        fun fixtureWatchPresent(): Boolean {
+            val resolver = target.contentResolver
+            var found = false
+            resolver.query(watchUri, arrayOf("package_name", "title", "internal_provider_id", "poster_art_uri"),
+                null, null, null)?.use { rows ->
+                while (rows.moveToNext()) {
+                    if (rows.getString(0) == target.packageName && rows.getString(1) == MOVIE_A_TITLE &&
+                        rows.getString(2)?.startsWith("orbit_tv_") == true) {
+                        found = true
+                        rows.getString(3)?.let { android.net.Uri.parse(it) }?.let {
+                            if (it.scheme == "content") artworkUris.add(it)
+                        }
+                    }
+                }
+            } ?: throw AssertionError("TV Watch query must return a cursor")
+            return found
+        }
+        fun hasFixtureGrants(): Boolean {
+            val pm = target.packageManager
+            val home = android.content.Intent(android.content.Intent.ACTION_MAIN)
+                .addCategory(android.content.Intent.CATEGORY_HOME)
+            val uids = listOfNotNull(
+                pm.resolveActivity(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+                    ?.activityInfo?.applicationInfo?.uid,
+                pm.resolveContentProvider("android.media.tv", 0)?.applicationInfo?.uid
+            ).distinct()
+            return artworkUris.any { uri -> uids.any { uid ->
+                target.checkUriPermission(uri, -1, uid, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+            } }
+        }
+        try {
+            assertTrue(library.recordPlaybackProgress(profileId, title, 10_000L, 30_000L,
+                "", "", -1, -1, null))
+            com.auras.orbit.tvhome.TvHomeIntegration.setEnabled(target, profileId, false, true)
+            val publishDeadline = SystemClock.elapsedRealtime() + UI_TIMEOUT_MS
+            while (!fixtureWatchPresent() && SystemClock.elapsedRealtime() < publishDeadline) {
+                SystemClock.sleep(250L)
+            }
+            assertTrue("the fixture Watch row must be published", fixtureWatchPresent())
+            Log.i("OrbitTvLauncherFixture", "READY profile=" + profileId + " title=" + MOVIE_A_TITLE)
+            val deadline = SystemClock.elapsedRealtime() + 300_000L
+            while (!signal.isFile && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(250L)
+            assertTrue("the operator must signal completion before the timeout", signal.isFile)
+        } finally {
+            try {
+                try {
+                    fixtureWatchPresent()
+                } finally {
+                    com.auras.orbit.tvhome.TvHomeIntegration.setEnabled(target, profileId, false, false)
+                    library.clearContinueWatching(profileId)
+                    com.auras.orbit.tvhome.TvHomeIntegration.schedule(target)
+                }
+                val cleanupDeadline = SystemClock.elapsedRealtime() + UI_TIMEOUT_MS
+                while ((fixtureWatchPresent() || hasFixtureGrants()) &&
+                    SystemClock.elapsedRealtime() < cleanupDeadline) SystemClock.sleep(250L)
+                assertFalse("the fixture Watch row must be removed", fixtureWatchPresent())
+                assertFalse("fixture artwork grants must be revoked", hasFixtureGrants())
+            } finally {
+                signal.delete()
+            }
+        }
+    }
+
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private lateinit var target: Context
     private lateinit var application: OrbitApplication
@@ -202,6 +387,11 @@ class Cs3ProviderFlowInstrumentationTest {
 
     @Before
     fun prepareIsolatedOrbitAndCaptureState() {
+        if (testName.methodName == "holdPrivateLauncherFixture") {
+            org.junit.Assume.assumeTrue("private launcher fixture requires explicit opt-in",
+                InstrumentationRegistry.getArguments().getString("orbitTvLauncherFixture") == "true")
+        }
+        fixtureSetupStarted = true
         target = instrumentation.targetContext
         assertEquals("provider flow must run in the isolated queueRender application",
             "com.auras.orbit.meta", target.packageName)
@@ -1292,9 +1482,8 @@ class Cs3ProviderFlowInstrumentationTest {
             SECONDARY_PROVIDER_NAME, SECONDARY_MOVIE_G_TITLE,
         ))
 
-        onMain {
-            assertTrue("the first universal Search result opens its details", resultA.performClick())
-        }
+        clickSearchResult(activity, expectedPrimarySearchDescriptions[0],
+            "the first universal Search result opens its details")
         await("Movie Details must render the seed item while the provider callback is pending") {
             findTagged(activity, "provider_details_title")?.let {
                 (it as? TextView)?.text?.toString() == MOVIE_A_TITLE
@@ -2020,9 +2209,7 @@ class Cs3ProviderFlowInstrumentationTest {
                 val result = findContentDescription(activity, seriesDescription)
                 result != null && result.isClickable
             }
-            val seriesResult = findContentDescription(activity, seriesDescription)!!
-            bringIntoView(seriesResult)
-            onMain { assertTrue("the TV series result opens provider Details", seriesResult.performClick()) }
+            clickSearchResult(activity, seriesDescription, "the TV series result opens provider Details")
             await("the real provider Details screen must expose its first episode") {
                 findTagged(activity, "provider_details_title")?.let {
                     (it as? TextView)?.text?.toString() == FIXTURE_SERIES_TITLE
@@ -2370,10 +2557,7 @@ class Cs3ProviderFlowInstrumentationTest {
         await("the synthetic LIVE result must appear in universal Search") {
             findContentDescription(activity, liveDescription)?.isClickable == true
         }
-        val liveResult = findContentDescription(activity, liveDescription)!!
-        bringIntoView(liveResult)
-        onMain { assertTrue("the LIVE result opens the actual provider Details screen",
-            liveResult.performClick()) }
+        clickSearchResult(activity, liveDescription, "the LIVE result opens the actual provider Details screen")
 
         await("the first open must load its own dynamic LIVE payload") {
             readField(activity, "providerDetailsLoading") == false
@@ -2410,11 +2594,7 @@ class Cs3ProviderFlowInstrumentationTest {
             shellState(activity).route == ShellRoute.SEARCH
                 && readField(activity, "providerTitleDetailsOpen") == false
         }
-        val reopenedResult = findContentDescription(activity, liveDescription)
-            ?: throw AssertionError("the LIVE Search result must remain available after Back")
-        bringIntoView(reopenedResult)
-        onMain { assertTrue("reopening the LIVE result starts a new Details session",
-            reopenedResult.performClick()) }
+        clickSearchResult(activity, liveDescription, "reopening the LIVE result starts a new Details session")
         await("a new open must reload changed dynamic LIVE data") {
             readField(activity, "providerDetailsLoading") == false
                 && ((readField(activity, "providerDetailsItem") as? MediaItem)?.providerData
@@ -2501,9 +2681,7 @@ class Cs3ProviderFlowInstrumentationTest {
         await("the initial registration must return the synthetic series") {
             findContentDescription(activity, resultDescription)?.isClickable == true
         }
-        val result = findContentDescription(activity, resultDescription)!!
-        bringIntoView(result)
-        onMain { assertTrue("the provider result opens Details", result.performClick()) }
+        clickSearchResult(activity, resultDescription, "the provider result opens Details")
         await("the initial registration must load its episode action context") {
             findTagged(activity, "provider_episode_select_0") != null
                 && readField(activity, "providerDetailsLoading") == false
@@ -2680,6 +2858,7 @@ class Cs3ProviderFlowInstrumentationTest {
 
     @After
     fun removeFixtureRestoreSnapshotsAndLeaveHomeForeground() {
+        if (!fixtureSetupStarted) return
         episodeProgressiveFixture?.allowLinkResolutionReturn?.countDown()
         episodeProgressiveFixture = null
         if (!::libraryRuntimeSnapshot.isInitialized) {
@@ -4084,6 +4263,37 @@ class Cs3ProviderFlowInstrumentationTest {
         findView(activity.window.decorView) {
             matchesFixtureDescription(it.contentDescription?.toString(), description)
         }
+
+    private fun clickSearchResult(activity: OrbitShellActivity, description: String, message: String) {
+        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
+        fun currentCard(): View? = findView(activity.window.decorView) {
+            matchesFixtureDescription(it.contentDescription?.toString(), description)
+                && isVisibleLaidOut(it) && it.isEnabled && it.isClickable && it.hasOnClickListeners()
+                && findAncestorRecyclerView(it)?.findContainingViewHolder(it)?.bindingAdapterPosition
+                    ?.let { position -> position != RecyclerView.NO_POSITION } == true
+        }
+        while (SystemClock.uptimeMillis() < deadline) {
+            val found = onMain {
+                val card = currentCard() ?: return@onMain false
+                scrollAncestorToView(card, ScrollView::class.java)
+                scrollAncestorToView(card, HorizontalScrollView::class.java)
+                true
+            }
+            if (found) {
+                instrumentation.waitForIdleSync()
+                val clicked = onMain {
+                    val card = currentCard()
+                    hasOnScreenGeometry(card) && card?.performClick() == true
+                }
+                if (clicked) {
+                    assertTrue(message, true)
+                    return
+                }
+            }
+            SystemClock.sleep(40L)
+        }
+        assertTrue(message, false)
+    }
 
     private fun findProviderHomeShelfCard(activity: OrbitShellActivity, descriptionPrefix: String): View? =
         findView(activity.window.decorView) {

@@ -398,7 +398,13 @@ public final class StremioMediaProvider implements MediaProvider {
                 meta.poster, meta.releaseInfo, meta.description, providerData,
                 meta.genres, parseRuntimeMinutes(meta.runtime), "", meta.background, meta.logo,
                 Collections.emptyMap(), meta.imdbRating, Collections.emptyList(),
-                Collections.emptyList(), episodes);
+                Collections.emptyList(), episodes, null, Collections.emptyList(), null,
+                titleImdbId(meta.id), "");
+    }
+
+    // Only a complete title ID is evidence. Episode IDs and provider-prefixed IDs are opaque.
+    static String titleImdbId(String id) {
+        return id != null && id.matches("tt[0-9]{7,8}") ? id : "";
     }
 
     private List<MediaItem> mapPreviews(List<StremioModels.MetaPreview> previews, int maximum) {
@@ -417,7 +423,9 @@ public final class StremioMediaProvider implements MediaProvider {
                     safeDisplay(preview.name, "Untitled", 512), kind, detailToken,
                     preview.poster, preview.releaseInfo, preview.description, providerData,
                     preview.genres, 0, "", preview.background, preview.logo,
-                    Collections.emptyMap(), preview.imdbRating, Collections.emptyList());
+                    Collections.emptyMap(), preview.imdbRating, Collections.emptyList(),
+                    Collections.emptyList(), Collections.emptyList(), null, Collections.emptyList(),
+                    null, titleImdbId(preview.id), "");
             result.putIfAbsent(item.stableId, item);
         }
         return Collections.unmodifiableList(new ArrayList<>(result.values()));
