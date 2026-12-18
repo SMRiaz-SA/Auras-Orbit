@@ -235,9 +235,6 @@ class EmbeddedPlayerViewModel(
         linkRetries.clear()
         val currentData = uiState.value.launchData ?: return
         val epId = currentData.history.episodeId
-        if (epId != null) {
-            LinkCache.remove(epId)
-        }
         updateState {
             copy(
                 failedLinks = emptyMap(),
@@ -248,6 +245,7 @@ class EmbeddedPlayerViewModel(
         val provider = com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(apiName)
         val targetEp = currentData.episodes.find { it.data == epId }
         if (provider != null && epId != null) {
+            LinkCache.remove(LinkCache.Key(provider, ProfileManager.activeProfileId, currentData.history.showUrl, epId))
             scrapeAttemptGeneration.incrementAndGet()
             updatePhase(PlayerPhase.Scraping, emptyMap())
             loadLinksJob?.cancel()
@@ -562,7 +560,14 @@ class EmbeddedPlayerViewModel(
         }
         // Fast-path: Check EnrichedDetailsCache for immediately available logo, backdrop, or actors
         val showUrl = adjustedData.loadResponse?.url ?: adjustedData.history.showUrl
-        val cachedState = if (showUrl.isNotBlank()) com.lagradost.cloudstream3.desktop.ui.screens.details.EnrichedDetailsCache.get(showUrl) else null
+        val cacheOwnerName = adjustedData.loadResponse?.apiName ?: adjustedData.history.apiName
+        val cacheOwner = com.lagradost.cloudstream3.APIHolder.apis
+            .filter { it.name == cacheOwnerName }.singleOrNull()
+        val cachedState = if (showUrl.isNotBlank() && cacheOwner != null) {
+            com.lagradost.cloudstream3.desktop.ui.screens.details.EnrichedDetailsCache.get(cacheOwner, showUrl)
+        } else {
+            null
+        }
         val hydratedData = if (cachedState != null) {
             adjustedData.copy(
                 enrichedLogoUrl = adjustedData.enrichedLogoUrl?.takeIf { it.isNotBlank() } ?: cachedState.enrichedLogoUrl,
@@ -1074,12 +1079,16 @@ class EmbeddedPlayerViewModel(
         targetEpisodeId: String,
         baseLaunchData: VideoLaunchData,
         targetEpisodeData: Episode? = null,
+        allowSelfHealing: Boolean = true,
     ) {
         val scrapeAttempt = scrapeAttemptGeneration.incrementAndGet()
         val hasStartedPlaying = AtomicBoolean(false)
 
         // Fetch DB data outside of the callbacks and StateFlow CAS loops!
-        val current = uiState.value.launchData ?: baseLaunchData
+        val current = if (allowSelfHealing) uiState.value.launchData ?: baseLaunchData else baseLaunchData
+        val cacheKey = LinkCache.Key(provider, ProfileManager.activeProfileId, current.history.showUrl, targetEpisodeId)
+        fun isCurrentAttempt(): Boolean = scrapeAttempt == scrapeAttemptGeneration.get() &&
+            cacheKey.profileId == ProfileManager.activeProfileId
         val pastHistory = if (targetEpisodeData != null) {
             DesktopDataStore.getEpisodeWatched(
                 parentId = current.history.parentId,
@@ -1146,9 +1155,10 @@ class EmbeddedPlayerViewModel(
             }
         }
 
-        val cached = LinkCache.get(targetEpisodeId)
+        if (!isCurrentAttempt()) return
+        val cached = LinkCache.get(cacheKey)
         if (cached != null && cached.links.isNotEmpty()) {
-            AppLogger.i("EmbeddedPlayerViewModel:${provider.name}", "Using cached links for episode: $targetEpisodeId")
+            AppLogger.i("EmbeddedPlayerViewModel:${provider.name}", "Using cached links for episode")
             val sortedLinks = sortLinks(cached.links, startPos)
 
             val newLaunchData = if (targetEpisodeData != null && newHistory != null) {
@@ -1177,7 +1187,8 @@ class EmbeddedPlayerViewModel(
             }
 
             val bestLink = pickBestActiveLink(sortedLinks, emptySet(), startPos)
-            AppLogger.i("EmbeddedPlayerViewModel:${provider.name}", "Cache hit — picked link: ${bestLink?.url?.take(60)}")
+            if (!isCurrentAttempt()) return
+            AppLogger.i("EmbeddedPlayerViewModel:${provider.name}", "Cache hit — playable link selected: ${bestLink != null}")
             updateState {
                 copy(
                     nextEpisodeLinks = sortedLinks,
@@ -1237,11 +1248,11 @@ class EmbeddedPlayerViewModel(
                     links to refresh
                 }
 
-                if (scrapeAttempt != scrapeAttemptGeneration.get()) return@flush
+                if (!isCurrentAttempt()) return@flush
                 if (batchLinks.isEmpty() && !refreshOrdering) return@flush
 
                 updateState {
-                    if (scrapeAttempt != scrapeAttemptGeneration.get()) return@updateState this
+                    if (!isCurrentAttempt()) return@updateState this
                     val sortedLinks = sortLinks(nextEpisodeLinks + batchLinks, startPos)
                     val currentLaunch = launchData
                     val updatedLaunch = if (currentLaunch != null && currentLaunch.history.episodeId == targetEpisodeId) {
@@ -1256,7 +1267,7 @@ class EmbeddedPlayerViewModel(
                     )
                 }
 
-                if (scrapeAttempt != scrapeAttemptGeneration.get()) return@flush
+                if (!isCurrentAttempt()) return@flush
                 val currentState = uiState.value
                 if (currentState.phase is PlayerPhase.Exhausted && !hasStartedPlaying.get()) {
                     val sortedLinks = currentState.nextEpisodeLinks
@@ -1264,7 +1275,7 @@ class EmbeddedPlayerViewModel(
                     if (best != null && hasStartedPlaying.compareAndSet(false, true)) {
                         val launch = buildLaunchData(sortedLinks, currentState.nextEpisodeSubtitles)
                         updateState {
-                            if (scrapeAttempt != scrapeAttemptGeneration.get() || phase !is PlayerPhase.Exhausted) {
+                            if (!isCurrentAttempt() || phase !is PlayerPhase.Exhausted) {
                                 this
                             } else {
                                 copy(
@@ -1275,13 +1286,13 @@ class EmbeddedPlayerViewModel(
                             }
                         }
                         if (
-                            scrapeAttempt == scrapeAttemptGeneration.get() &&
+                            isCurrentAttempt() &&
                             uiState.value.phase is PlayerPhase.Exhausted &&
                             uiState.value.launchData?.history?.episodeId == targetEpisodeId
                         ) {
-                            LinkCache.set(targetEpisodeId, sortedLinks, currentState.nextEpisodeSubtitles)
+                            LinkCache.set(cacheKey, sortedLinks, currentState.nextEpisodeSubtitles)
                             viewModelScope.launch {
-                                if (scrapeAttempt == scrapeAttemptGeneration.get() && uiState.value.phase is PlayerPhase.Exhausted) {
+                                if (isCurrentAttempt() && uiState.value.phase is PlayerPhase.Exhausted) {
                                     updatePhase(PlayerPhase.Probing(best, false))
                                 }
                             }
@@ -1299,7 +1310,7 @@ class EmbeddedPlayerViewModel(
             targetEpisodeData = targetEpisodeData,
             onSubtitle = { cleanSub ->
                 updateState {
-                    if (scrapeAttempt != scrapeAttemptGeneration.get()) return@updateState this
+                    if (!isCurrentAttempt()) return@updateState this
                     val newSubs = (nextEpisodeSubtitles + cleanSub).distinctBy { it.url.trim().lowercase() }
                     if (!hasStartedPlaying.get()) {
                         copy(nextEpisodeSubtitles = newSubs)
@@ -1315,14 +1326,14 @@ class EmbeddedPlayerViewModel(
                 }
             },
             onLink = { link ->
-                if (scrapeAttempt != scrapeAttemptGeneration.get()) return@executeScrape
+                if (!isCurrentAttempt()) return@executeScrape
                 synchronized(streamBatchLock) {
                     pendingStreamLinks.add(link)
                 }
                 scheduleStreamUpdateFlush()
             },
             onSeekabilityResolved = { _ ->
-                if (scrapeAttempt != scrapeAttemptGeneration.get()) return@executeScrape
+                if (!isCurrentAttempt()) return@executeScrape
                 synchronized(streamBatchLock) {
                     pendingSeekabilityRefresh = true
                 }
@@ -1342,11 +1353,11 @@ class EmbeddedPlayerViewModel(
             durationMs = ((System.nanoTime() - scrapeStartedAtNanos) / 1_000_000L).coerceAtLeast(0L),
         )
 
-        if (scrapeAttempt != scrapeAttemptGeneration.get()) return
+        if (!isCurrentAttempt()) return
         if (result.isSuccess) {
             var bestLinkToProbe: ExtractorLink? = null
             updateState {
-                if (scrapeAttempt != scrapeAttemptGeneration.get()) return@updateState this
+                if (!isCurrentAttempt()) return@updateState this
                 val sortedLinks = sortLinks(nextEpisodeLinks, startPos)
 
                 if (!hasStartedPlaying.get()) {
@@ -1356,7 +1367,7 @@ class EmbeddedPlayerViewModel(
                         if (best != null) {
                             bestLinkToProbe = best
                             val launch = buildLaunchData(sortedLinks, nextEpisodeSubtitles)
-                            LinkCache.set(targetEpisodeId, sortedLinks, nextEpisodeSubtitles)
+                            LinkCache.set(cacheKey, sortedLinks, nextEpisodeSubtitles)
                             copy(
                                 nextEpisodeLinks = sortedLinks,
                                 launchData = launch,
@@ -1396,16 +1407,17 @@ class EmbeddedPlayerViewModel(
             }
         } else {
             val ex = result.exceptionOrNull()
-            LinkCache.remove(targetEpisodeId)
+            LinkCache.remove(cacheKey)
 
             val isJsonParseError = ex is com.fasterxml.jackson.core.JsonParseException ||
                 ex?.message?.contains("Unrecognized token") == true ||
                 ex?.cause is com.fasterxml.jackson.core.JsonParseException
 
             val showUrl = current.loadResponse?.url ?: current.history.showUrl
-            if (isJsonParseError && targetEpisodeId.startsWith("http")) {
-                AppLogger.w("Plugin:${provider.name}", "Detected invalid episode data payload ($targetEpisodeId). Performing automatic self-healing re-fetch from $showUrl...")
+            if (allowSelfHealing && isJsonParseError && targetEpisodeId.startsWith("http")) {
+                AppLogger.w("Plugin:${provider.name}", "Detected invalid episode data payload. Attempting one automatic recovery.")
                 val healed = scraper.attemptSelfHealing(provider, targetEpisodeId, showUrl)
+                if (!isCurrentAttempt()) return
                 if (healed != null) {
                     val (freshDataUrl, freshResp) = healed
                     val newTargetEp = provider.newEpisode(freshDataUrl) {
@@ -1416,14 +1428,14 @@ class EmbeddedPlayerViewModel(
                         loadResponse = freshResp,
                         history = current.history.copy(episodeId = freshDataUrl),
                     )
-                    scrapeAndPlay(provider, freshDataUrl, updatedLaunch, newTargetEp)
+                    scrapeAndPlay(provider, freshDataUrl, updatedLaunch, newTargetEp, allowSelfHealing = false)
                     return
                 }
             }
 
             var bestFallbackToProbe: ExtractorLink? = null
             updateState {
-                if (scrapeAttempt != scrapeAttemptGeneration.get()) return@updateState this
+                if (!isCurrentAttempt()) return@updateState this
                 if (hasStartedPlaying.get()) {
                     return@updateState this
                 } else if (nextEpisodeLinks.isNotEmpty()) {
@@ -1433,7 +1445,7 @@ class EmbeddedPlayerViewModel(
                     if (best != null) {
                         bestFallbackToProbe = best
                         val launch = buildLaunchData(sortedLinks, nextEpisodeSubtitles)
-                        LinkCache.set(targetEpisodeId, sortedLinks, nextEpisodeSubtitles)
+                        LinkCache.set(cacheKey, sortedLinks, nextEpisodeSubtitles)
                         copy(
                             nextEpisodeLinks = sortedLinks,
                             launchData = launch,

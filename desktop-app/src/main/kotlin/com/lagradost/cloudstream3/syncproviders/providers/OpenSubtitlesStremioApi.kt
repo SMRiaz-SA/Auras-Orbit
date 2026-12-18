@@ -32,6 +32,7 @@ class OpenSubtitlesStremioApi : SubtitleAPI() {
                 season = query.seasonNumber,
                 episode = query.epNumber,
                 imdbId = query.imdbId,
+                year = query.year,
             )
 
             return@withContext rawResults.map { map ->
@@ -46,6 +47,8 @@ class OpenSubtitlesStremioApi : SubtitleAPI() {
                     year = query.year,
                 )
             }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             AppLogger.e(TAG, "Failed to query Stremio subtitle addons: ${e.message}", e)
             return@withContext emptyList()

@@ -7,6 +7,7 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.common.db.DatabaseFactory
 import com.lagradost.common.logging.AppLogger
+import com.lagradost.common.net.readBoundedBytes
 import com.lagradost.common.platform.PlatformPaths
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
@@ -149,6 +150,9 @@ object DesktopDataStore {
     private const val LEGACY_MIGRATION_KEY = "orbit_legacy_migration_sha256_v1"
     private const val DELETED_PROFILE_IDS_KEY = "deleted_profile_ids_v1"
 
+    private fun readLegacyBytes(file: File): ByteArray =
+        file.inputStream().use { it.readBoundedBytes(64 * 1024 * 1024) }
+
     private fun legacyDigest(bytes: ByteArray): String =
         java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes))
 
@@ -159,9 +163,9 @@ object DesktopDataStore {
     private fun archiveMigratedLegacy(digest: String) {
         // The transaction marker proves these exact bytes were committed.
         // Never overwrite a different existing recovery backup.
-        check(legacyDigest(dataFile.readBytes()) == digest) { "Legacy source changed after migration" }
+        check(legacyDigest(readLegacyBytes(dataFile)) == digest) { "Legacy source changed after migration" }
         val preferred = File(PlatformPaths.dataDir, "datastore.json.bak")
-        if (preferred.isFile && legacyDigest(preferred.readBytes()) == digest) {
+        if (preferred.isFile && legacyDigest(readLegacyBytes(preferred)) == digest) {
             java.nio.file.Files.delete(dataFile.toPath())
             return
         }
@@ -170,7 +174,7 @@ object DesktopDataStore {
         } else {
             File(PlatformPaths.dataDir, "datastore.json.$digest.bak")
         }
-        if (backup.isFile && legacyDigest(backup.readBytes()) == digest) {
+        if (backup.isFile && legacyDigest(readLegacyBytes(backup)) == digest) {
             java.nio.file.Files.delete(dataFile.toPath())
         } else {
             java.nio.file.Files.move(dataFile.toPath(), backup.toPath())
@@ -234,7 +238,7 @@ object DesktopDataStore {
             if (dataFile.exists() && dataFile.length() > 0L) {
                 try {
                     AppLogger.i("Migrating legacy datastore.json to SQLDelight...")
-                    val bytes = dataFile.readBytes()
+                    val bytes = readLegacyBytes(dataFile)
                     val digest = legacyDigest(bytes)
                     val committed = readSharedKey(LEGACY_MIGRATION_KEY)?.let { mapper.readValue<String>(it) }
                     if (committed != null) {

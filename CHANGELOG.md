@@ -4,6 +4,126 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
+- Windows: create private browser worker folders with protected permissions from the start.
+
+- Windows: improve plugin update reliability with shorter browser worker paths, verified conversion reuse, clearer installation errors and safer recovery.
+
+- Windows: allow the installer to package a selected app image and exclude the portable marker from standard installations.
+
+- Windows: preserve plugin bytecode frames during compatibility processing and recover idle worker capacity. Strict worker mode now supports separately provisioned, scoped network access and rejects untrusted installations.
+
+- Android: public Stremio catalogues can follow bounded, validated HTTPS redirects. Local APKs omit encrypted Play dependency metadata to support reproducible builds.
+
+- Android TV: keep featured launcher selections available while Home and providers restore, so selecting a movie or series can open playback.
+
+- Hardened Windows worker staging and scoped directory access checks. Plugin entry classes now load from their admitted archive while shared host APIs retain their class identity.
+
+- Added an Android isolated UID worker with verified FD transfer, in-memory DEX, bounded registration/search and explicitly granted HTTPS GET capability. Windows worker host RPC is bound to the originating coroutine operation and serializes final-frame retirement. Android minSdk remains 26.
+
+- Hardened opt-in Windows AppContainer qualification: reject unrestricted conversion, in-process loading and compatibility launcher paths; disable unprovisioned browser integration and host delegation, avoid worker-writable classpath caches. Android: enforce exact managed archive admission and revoke completed shared extraction results on profile cancellation.
+
+- Hardened canonical Stremio series identity and added bounded in-flight sharing for immutable, profile-scoped Stremio extraction results. Cancelled reference and extraction calls retain their reservations until actual retirement; stateful CS3 action/verifier sessions remain request-owned.
+
+- Windows: opt-in pre-provisioned AppContainer qualification route for provider workers; reject unprovisioned launches and unrestricted host extractor delegation. Android: exact next-episode preload identity, Stremio canonical episode checks, role-specific artwork credentials, renewed artwork retries, and launcher metadata.
+
+- Added native surface ownership and bounded startup/retirement handling; hardened Android provider verification and TV artwork cleanup.
+
+- Windows: reject host-owned plugin entry classes, clean up failed loader initialization, avoid closing shared application loaders, and bind MPV synchronization teardown to the actual engine handle; stop previous media before releasing transport resources.
+- Android: retain failed plugin activation handles until quiescence and registration rollback, publish admitted package identity before provider notifications, and release plugin assets after cleanup.
+
+- Windows: add an opt-in, pre-staged AppContainer launcher primitive with suspended-child token checks; production provider routing remains in compatibility mode pending integration.
+- Android: bind CS3 provider registration and hook restoration to the actually loaded package digest; bound normalization work and reverify package admission.
+- Android: reject invalid update digests before offering downloads, validate HTTPS redirect origins and transfer size, and check download-folder capabilities off the UI thread.
+- Android: handle synchronous media-source creation failures without recursive failover and stop stale-profile TV preview cleanup.
+
+- Windows: restore the complete native JNI bridge, bound native worker process trees, sanitize the worker environment, and reject missing packaged worker-host resources.
+- Android: verify installed CS3 archive digests at activation and capture credential-free artifact identity at playback failure.
+
+- Windows: stop and confirm idle before changing owner transport state; clear stale headers and resume offsets, use structured MPV commands, and bind subtitle work to the active playback coroutine.
+
+- Windows: serialize native surface lifecycle, marshal host callbacks to the WebView UI thread, discard retired surface work, handle startup failures, and separate packaged player resources from development overrides.
+- Android: require complete person-search totals, verified person names and both filmography sections.
+
+- Windows: prevent provider-supplied titles, links, track names and artwork from being interpreted as player-control markup or script.
+
+- Windows: restore normal WebView2 browser security and guard player initialization when its browser loader or temporary directory is unavailable.
+
+- Windows: enforce the trusted controls/trailer navigation and message-origin policy in the split CMake WebView2 bridge, and refuse readiness when its security handler cannot register.
+
+- Windows: preserve failed download records until replacement admission commits, prevent resume during deletion, and require complete unambiguous title/year metadata search results instead of popularity-ranked guesses.
+- Windows: validate filmography response types and include crew credits within the existing bounded filmography model.
+
+- Windows: release WebView2 callback references and clean up partially initialized controllers if registration fails; use monotonic TMDB throttling; reject ambiguous archive paths and redact credential-bearing URL paths.
+- Android: validate the complete resume episode variant before queue publication, reject mismatched resume media types, and reject inconsistent empty actor search responses.
+
+- Android and Windows: verify selected filmography listings using full provider Details and typed external-ID comparison, reject conflicts, and explicitly confirm unverified listings.
+- Windows: scope raw and enriched Details caches and in-flight keys to provider object and profile; remove implicit cross-provider title fallback and validate TMDB response identity before enrichment.
+
+- Windows: reserve download identity before asynchronous database admission, suppress dispatch during bulk cancellation, pin staging to the saved destination, preserve unowned partial files and directories, and retain records when requested file deletion fails.
+
+- Android: reject explicitly declared non-media HTTP documents before playback parsing; remove superseded queued actor lookups and reject incomplete person-search/filmography responses.
+- Windows: prevent bulk pause persistence from overwriting newer download state, publish pause/cancel state before cancelling jobs, and preserve unowned legacy partial files during cleanup.
+
+- Windows: refuse plugin host-process fallback when a worker factory is configured, prevent closed workers from relaunching, clean up interrupted process launches, and make process waits cancellation-aware.
+- Android and Windows: require explicit selection for unverified filmography matches, reject conflicting title/type/year evidence and suppress stale search results.
+
+- Windows: retain TMDB actor IDs through cast navigation, avoid merging homonymous official cast entries, and validate returned person identity.
+- Windows: make WebView2 warmup shutdown event-driven, serialize restart with cleanup, and release COM resources on early failures.
+- Windows: coordinate completed-download publication with pause/cancel and release job slots even when work is cancelled before starting.
+- Windows: enforce archive path and transformed-output size limits during plugin processing.
+- Android: bound resume episode catalogue preparation and discard cancelled preparation jobs or unavailable saved progress.
+
+- Android: reuse resolved movie/series cast credits and person IDs for actor profiles, cache recent lookups, distinguish incomplete or ambiguous searches, and reject conflicting-year filmography matches.
+
+- Android TV: position title details metadata, synopsis, actions and genres near the bottom of the hero, with matching spacing around the metadata rules.
+
+- Android: resume eligible Continue Watching titles directly in Finding Links, restoring the saved position and validating the current provider and episode.
+
+- Android TV: place title-page Back actions in the fixed header using the square Sources-button theme; preserve return routing, focus tags and the existing phone layout.
+
+- Windows: bind metadata identity to the exact origin and profile, use explicit Stremio movie/episode identity for playback, scope addon requests and callbacks to each discovery attempt, and guard offline episode selection.
+- Windows: preserve existing completed files during download publication, use distinct destination names for new downloads, and persist current download state instead of stale queued progress writes.
+- Android: enforce catalogue write/read size parity, clean failed staging writes and retain previous catalogue data for recovery.
+
+- Windows: reject invalid browser debugging endpoints and oversized or invalid avatar images, preserve the previous avatar when an image download fails, and guard native string access against failed JNI allocations.
+
+- Windows: synchronize JNI listener replacement, dispatch and teardown; bound local browser, torrent and update responses; preserve original plugin archives on transformation failure.
+- Windows: bound plugin class and preference reads, match coroutine compatibility signatures precisely, bound legacy data migration reads and strengthen diagnostic redaction.
+- Android: serialize Jellyfin credential operations across store instances and shut down the reporting worker even when a terminal playback snapshot is unavailable.
+
+- Windows: isolate cached playback sources by provider instance, profile and title; use the selected episode for addon discovery, preserve watch history during source recovery and limit automatic recovery to one attempt.
+- Windows: preserve caller cancellation across plugin deadlines and prevent stale-profile discovery updates.
+- Android: bind update sessions to Orbit's package identity and use unique installer session callbacks.
+- Windows: keep distinct browser routes separate in the clearance cache, use monotonic cache expiry and omit raw stream URLs from selected diagnostics.
+- Android: enforce subtitle count limits using a single admission snapshot, revalidate resolved playback references and stop TV Home writes when a profile changes during launcher queries.
+
+- Android: separated bounded playback reference preparation from extraction workers, published Stremio stream candidates before optional subtitles, coalesced discovery updates and reused unchanged owner projections. Reserved later-provider representation under source-budget pressure; clarified unverified link counts and unsupported media responses.
+
+- Android keeps manual source choices during recovery, defers playback while backgrounded, and reports clearer provider matching outcomes while retaining usable partial links.
+
+- Android: expose live per-provider discovery outcomes and admitted link counts, preserve provider ownership in the Sources picker, and distinguish unmatched titles from empty stream results.
+
+- Android fixes movie and episode player handoff after CS3 provider refreshes.
+- Android retries the affected provider when a playback link expires, including freshly discovered links.
+- Android avoids ambiguous matches across search pages and shares concurrent provider discovery.
+- Android TV retries failed channel visibility requests.
+
+- Android TV Home: deterministic owned-row fault reconciliation, verified duplicate-channel cleanup, opt-in/profile transition checks and artwork candidate recovery during concurrent refresh.
+
+- Android: recognize bounded series premiere-year ranges; reject incomplete or unlocatable alternative search results; isolate failed canonical lookups and diagnostic failures from independent provider outcomes. Added deterministic cached-origin, metadata-only, and partial-search fixtures.
+
+- Android: updated Coil and Compose; removed obsolete SDK checks for the existing Android 8 minimum, hardened durable TV launcher state, and rejected ambiguous episode coordinates and invalidated playback references.
+
+- Android playback reuses verified provider-local references briefly and resolves compatible stream-only series after independent episode evidence checks.
+
+- Android TV Home now prepares eligible artwork independently, retries temporary failures, validates continuation eligibility and verifies launcher database reconciliation.
+
+- Android rejects updates without a valid published APK digest before opening an installation session.
+- Android rolls back newly acquired download-folder permissions when the selection cannot be saved.
+- Android journals incomplete folder selection transactions and reconciles them before admitting new downloads.
+- Android unifies eligible providers in Orbit Player link discovery, preserving original title history and provider-specific playback ownership. Adds combined movie, episode, next-episode and catalogue discovery with bounded identity matching.
+- Android TV retains authorised featured previews and artwork during temporary channel failures and retries unconfirmed launcher cleanup.
+
 ## [1.0.0.30](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.30) — 2026-12-16
 
 - Android adds isolated signed-release performance qualification tooling for seeded catalogues and metadata endurance.

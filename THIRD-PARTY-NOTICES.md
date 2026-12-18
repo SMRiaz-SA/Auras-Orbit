@@ -14,7 +14,7 @@ This file records the principal third-party components used by the Auras Orbit d
 
 | Component | License / notice location |
 | --- | --- |
-| `libmpv-2.dll` | Auras Orbit Windows distributions pin `mpv-dev-x86_64-20261007-git-eb0ee10315.7z` from [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261007) (archive SHA-256 `3fd93055d437310ad094d3f80c9b04f9a56e8b138bcb7d9c5cf01870abbfe5a5`). The extracted DLL SHA-256 is `872827614ed0adfca11e68def5273bcfcaea6acf38bbf1950c35980b59f43a5f`; its product version is `v0.41.0-1104-geb0ee1031`. mpv is GPL-2.0-or-later for this build; the matching [upstream license](https://github.com/mpv-player/mpv/blob/eb0ee1031590b3f369a5b783e8aa91eeaaded7e6/LICENSE.GPL) and build/source provenance are packaged under `legal/`. `.github/scripts/fetch-mpv.ps1` verifies both hashes. |
+| `libmpv-2.dll` | Windows distributions pin `mpv-dev-x86_64-20261210-git-afd386480c.7z` from [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210). Archive SHA-256 `9F7CB0C52E4E1297AA5AB2E33FE59273B81646A8D93B9361042D8D4C875D3AF5`. DLL SHA-256 `0CDEA144D82472C0FA7B74E6184D30CBEA123D2BCAD9F4F8DEC9BDED4FCCB62A`. The [matching upstream GPL text](https://github.com/mpv-player/mpv/blob/afd386480c27e8556e9fdef503a9ca82ab754d4f/LICENSE.GPL) and build provenance are packaged under `legal/`. `.github/scripts/fetch-mpv.ps1` verifies both hashes. |
 | `player_bridge.dll` | Auras Orbit native bridge source is under this repository's GPLv3-compatible project terms; it links against Windows system libraries and uses the WebView2 SDK headers. |
 | WebView2 SDK and `WebView2Loader.dll` | Microsoft `LICENSE.txt` and `NOTICE.txt` are retained under `desktop-app/src/main/cpp/webview2/` and copied into the packaged `legal/` directory. |
 | Microsoft WebView2 Runtime | Normally supplied by the user's Windows installation or installed separately; it is not the same artifact as the loader DLL. Follow Microsoft's runtime distribution terms. |
@@ -22,6 +22,8 @@ This file records the principal third-party components used by the Auras Orbit d
 ## Direct JVM dependencies
 
 The portable application contains third-party JARs from the Gradle dependency graph, including Kotlin, Compose Multiplatform, JNA, OkHttp, Jackson, Gson, Bouncy Castle, Conscrypt, Coil, Decompose, SQLDelight, Logback, SLF4J, ASM, Rhino, NewPipe Extractor, NiceHttp, and related transitive components. Their license and notice files are retained in their JAR metadata where supplied and in the generated JDK runtime `runtime/legal` directory where applicable.
+
+NewPipe Extractor v0.27.1 and NiceHttp 0.4.18 declare GPL version 3 in their resolved metadata. See [NewPipe Extractor](https://github.com/TeamNewPipe/NewPipeExtractor/tree/v0.27.1) and [NiceHttp](https://github.com/Blatzar/NiceHttp/tree/0.4.18). The pinned [nanojson source](https://github.com/TeamNewPipe/nanojson/blob/e9d656ddb49a412a5a0a5d5ef20ca7ef09549996/src/main/java/com/grack/nanojson/JsonObject.java) carries Apache 2.0 notices.
 
 `plugin-runtime` includes an adapted copy of Raku/nqp's `AutosplitMethodWriter` to split JVM methods at safe control-flow boundaries. It is licensed under Artistic License 2.0; the full license is packaged at `META-INF/third-party/LICENSE-NQP-Artistic-2.0.txt`. Auras changes the ASM API level, reserves helper names against plugin methods, and corrects `PUTFIELD` and `NEWARRAY` stack effects.
 

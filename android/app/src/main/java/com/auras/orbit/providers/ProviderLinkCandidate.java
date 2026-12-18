@@ -28,6 +28,8 @@ public final class ProviderLinkCandidate {
     public final List<AudioTrackCandidate> audioTracks;
     /** Ephemeral CS3 interceptor/verifier ownership; never queue or persistence metadata. */
     public final Cs3PlaybackHooks cs3PlaybackHooks;
+    /** Host-issued authority, absent for ordinary providers and never serialized. */
+    public final com.auras.orbit.extensions.IsolatedPlaybackCapability isolatedPlayback;
 
     public ProviderLinkCandidate(String id, String name, String source, String uri, String referer,
                                  int quality, String type, String extractorData,
@@ -64,6 +66,16 @@ public final class ProviderLinkCandidate {
                                  Map<String, String> headers, List<AudioTrackCandidate> audioTracks,
                                  Cs3PlaybackHooks cs3PlaybackHooks, String mimeType,
                                  String unavailableReason) {
+        this(id, name, source, uri, referer, quality, type, extractorData, headers, audioTracks,
+                cs3PlaybackHooks, mimeType, unavailableReason, null);
+    }
+
+    public ProviderLinkCandidate(String id, String name, String source, String uri, String referer,
+            int quality, String type, String extractorData, Map<String, String> headers,
+            List<AudioTrackCandidate> audioTracks, Cs3PlaybackHooks cs3PlaybackHooks,
+            String mimeType, String unavailableReason,
+            com.auras.orbit.extensions.IsolatedPlaybackCapability isolatedPlayback) {
+        this.isolatedPlayback = isolatedPlayback;
         this.id = requiredWithin(id, "link id", 4096);
         this.name = boundedOptional(name, 512);
         this.source = boundedOptional(source, 512);

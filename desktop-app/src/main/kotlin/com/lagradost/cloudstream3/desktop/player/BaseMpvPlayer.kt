@@ -9,11 +9,21 @@ import com.lagradost.cloudstream3.desktop.ui.screens.player.PlayerState
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.player.impl.PlayerLinkHandler
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.awt.Canvas
 import java.awt.Color
 import java.awt.event.*
 import java.io.File
+
+/** Do not reconfigure transport until the previous media is no longer active. */
+internal suspend fun awaitMpvIdle(readIdle: () -> String?, wait: suspend () -> Unit = { delay(50) }): Boolean {
+    repeat(20) {
+        if (readIdle() == "yes") return true
+        wait()
+    }
+    return readIdle() == "yes"
+}
 
 internal fun extractVideoHost(url: String): String? {
     if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) return null
@@ -21,7 +31,7 @@ internal fun extractVideoHost(url: String): String? {
     return try {
         java.net.URI(url).host
     } catch (e: Exception) {
-        com.lagradost.common.logging.AppLogger.w("Failed to extract host from video URL", e)
+        com.lagradost.common.logging.AppLogger.w("Failed to extract host from video URL")
         null
     }
 }
@@ -170,6 +180,7 @@ fun BaseMpvPlayer(
     onFullscreenToggle: (() -> Unit)? = null,
     playerState: com.lagradost.cloudstream3.desktop.ui.screens.player.PlayerState? = null,
     modifier: Modifier = Modifier.fillMaxSize(),
+    nativeSurface: com.lagradost.cloudstream3.desktop.player.webview.NativeSurfaceSession? = null,
     // Called once when the MPV event loop is running, before any loadfile.
     // Used by ComposeNativeWebPlayer to start the C++ sync thread.
     onEventLoopReady: ((handle: com.sun.jna.Pointer) -> Unit)? = null,
@@ -232,6 +243,12 @@ fun BaseMpvPlayer(
     LaunchedEffect(engine, link, isEngineReady, playbackGeneration) {
         if (!isEngineReady) return@LaunchedEffect
 
+        // Retire the preceding transport before releasing its proxy or changing its options.
+        if (engine.executeCommand("stop") < 0 || !awaitMpvIdle({ engine.getPropertyString("idle-active") })) {
+            currentOnPlaybackError("Previous media did not stop safely")
+            return@LaunchedEffect
+        }
+        ensureActive()
         activeProxySessionId?.let(com.lagradost.player.impl.proxy.LocalStreamProxy::unregisterSession)
         activeProxySessionId = null
 
@@ -239,7 +256,6 @@ fun BaseMpvPlayer(
             engine.playbackStateToRestore = null
             lastLoadedLink = null
             com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.stopStream()
-            engine.executeCommand("stop")
             engine.setPropertyString("pause", "yes")
             playerState?._isPaused?.value = true
             playerState?.reset()
@@ -256,6 +272,8 @@ fun BaseMpvPlayer(
         val resolvedLink = if (com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.isTorrentLink(link)) {
             try {
                 com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.transformLink(link)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 currentOnPlaybackError("Torrent Stream Error: ${e.message}")
                 return@LaunchedEffect
@@ -280,6 +298,8 @@ fun BaseMpvPlayer(
                         return@LaunchedEffect
                     }
                     engine.configureYtDlpIfInstalled()
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
                     currentOnPlaybackError("Stream Resolver Error: ${e.message}")
                     return@LaunchedEffect
@@ -308,6 +328,12 @@ fun BaseMpvPlayer(
 
         playerState?.reset()
 
+        // The old media was retired before resolving this link or changing its transport.
+        ensureActive()
+        engine.setPropertyString("http-header-fields", "")
+        engine.setPropertyString("user-agent", com.lagradost.cloudstream3.USER_AGENT)
+        engine.setPropertyString("referrer", "")
+
         // Clear previous lavf options to prevent bleeding across stream loads
         engine.setPropertyString("demuxer-lavf-o", "")
         engine.setPropertyString("stream-lavf-o", "")
@@ -318,7 +344,7 @@ fun BaseMpvPlayer(
             // YouTube / yt-dlp streams:
             // 1. Leave demuxer-lavf-o and stream-lavf-o empty so FFmpeg does not send raw reconnect Range headers to Google CDN.
             // 2. force-seekable MUST be "no" to prevent Matroska demuxer from seeking to end of file for Cues.
-            // 3. Do not overwrite user-agent or http-header-fields (preserves yt-dlp signed client tokens).
+            // 3. Leave clean transport defaults for yt-dlp to supply its own signed client tokens.
             // 4. Configure generous MPV RAM caching for instant intra-cache seeking.
             engine.setPropertyString("cache", "yes")
             engine.setPropertyString("demuxer-max-bytes", "250000000")
@@ -416,9 +442,7 @@ fun BaseMpvPlayer(
             engine.setPropertyString("sub-delay", (restore.subtitleDelayMs / 1000.0).toString())
             engine.setPropertyString("sub-visibility", if (restore.subtitlesVisible) "yes" else "no")
         }
-        if (startSec > 0 && !isLiveStream) {
-            engine.setPropertyString("start", startSec.toString())
-        }
+        engine.setPropertyString("start", if (startSec > 0 && !isLiveStream) startSec.toString() else "none")
 
         // Reset video track selection so new video files don't inherit disabled video
         engine.setPropertyString("vid", "auto")
@@ -436,21 +460,9 @@ fun BaseMpvPlayer(
         }
 
         val safeUrl = urlTarget.replace("\\", "/")
-        com.lagradost.common.logging.AppLogger.i("Loading embedded MPV URL: $safeUrl")
+        com.lagradost.common.logging.AppLogger.i("Loading embedded MPV media")
 
-        engine.executeCommand("stop")
-
-        var waitAttempts = 0
-        while (waitAttempts < 10) {
-            try {
-                val pos = engine.getPropertyDouble("time-pos", 0.0)
-                if (pos <= 0.0) break
-            } catch (_: Exception) {
-                break
-            }
-            kotlinx.coroutines.delay(50)
-            waitAttempts++
-        }
+        ensureActive()
 
         val cmdResult = try {
             engine.executeCommandArray(arrayOf("loadfile", safeUrl, "replace", null))
@@ -458,8 +470,9 @@ fun BaseMpvPlayer(
             -1
         }
 
-        if (cmdResult != 0) {
-            engine.executeCommand("loadfile \"$safeUrl\"")
+        if (cmdResult < 0) {
+            currentOnPlaybackError("MPV rejected the media load command")
+            return@LaunchedEffect
         }
 
         val shouldPause = restoreSnapshot?.isPaused ?: (shouldPauseForResume && startSec > 0)
@@ -478,7 +491,7 @@ fun BaseMpvPlayer(
                         fixedUrl = fixedUrl.replace(subUri.host, videoUrlHost)
                     }
                 } catch (e: Exception) {
-                    com.lagradost.common.logging.AppLogger.w("Failed to parse subtitle URI: $fixedUrl", e)
+                    com.lagradost.common.logging.AppLogger.w("Failed to parse subtitle URI")
                 }
             }
             if (sessionId != null) {
@@ -490,17 +503,20 @@ fun BaseMpvPlayer(
 
         engine.setPropertyString("network-timeout", "20")
 
-        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        val subtitleEngine = engine
+        withContext(kotlinx.coroutines.Dispatchers.IO) {
             finalSubtitles.forEach { sub ->
-                if (engine.isHandleValid()) {
-                    val escapedSub = sub.url.replace("\\", "\\\\").replace("\"", "\\\"")
-                    val escapedTitle = sub.lang.replace("\\", "\\\\").replace("\"", "\\\"")
+                ensureActive()
+                if (subtitleEngine.isHandleValid()) {
                     try {
                         val subEnabled = com.lagradost.common.storage.DesktopDataStore.getKey<Boolean>(PlayerConfig.PREF_SUB_ENABLED)
                             ?: (com.lagradost.common.storage.DesktopDataStore.getKey<String>(PlayerConfig.PREF_PREFERRED_SUB_LANG) != "off")
                         val flag = if (!subEnabled) "no" else "auto"
-                        engine.executeCommand("sub-add \"$escapedSub\" $flag \"$escapedTitle\"")
-                    } catch (_: Throwable) {}
+                        ensureActive()
+                        subtitleEngine.executeCommandArray(arrayOf("sub-add", sub.url, flag, sub.lang, null))
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {}
                 }
             }
         }
@@ -512,6 +528,15 @@ fun BaseMpvPlayer(
                 background = java.awt.Color.BLACK
             }
             var keyDispatcher: java.awt.KeyEventDispatcher? = null
+            var peerRetry: javax.swing.Timer? = null
+            var peerWaitAttempts = 0
+            var peerDisposed = false
+
+            fun disposePeerRetry() {
+                peerDisposed = true
+                peerRetry?.stop()
+                peerRetry = null
+            }
 
             override fun paint(g: java.awt.Graphics?) {
                 g?.color = java.awt.Color.BLACK
@@ -523,6 +548,26 @@ fun BaseMpvPlayer(
 
             override fun addNotify() {
                 super.addNotify()
+                peerWaitAttempts = 0
+                initializePeer()
+            }
+
+            private fun initializePeer() {
+                if (peerDisposed || !isDisplayable) return
+                if (!engine.isHandleValid() && nativeSurface != null && !nativeSurface.canOpen()) {
+                    if (++peerWaitAttempts > 100) {
+                        currentOnPlaybackError("Previous native surface did not retire safely")
+                        return
+                    }
+                    peerRetry?.stop()
+                    peerRetry = javax.swing.Timer(50) { initializePeer() }.apply {
+                        isRepeats = false
+                        start()
+                    }
+                    return
+                }
+                peerRetry?.stop()
+                peerRetry = null
 
                 if (engine.isHandleValid()) {
                     playerState?.attachEngine(engine)
@@ -573,7 +618,10 @@ fun BaseMpvPlayer(
                         onPostInitialize?.invoke(h)
                     },
                 )
-                if (handle == null) return
+                if (handle == null) {
+                    nativeSurface?.retire()
+                    return
+                }
 
                 playerState?.attachEngine(activeEngine)
                 isEngineReady = true
@@ -594,11 +642,11 @@ fun BaseMpvPlayer(
                         override fun mousePressed(e: MouseEvent) {
                             if (e.button == 4) {
                                 engine.executeCommand("seek -10")
-                                com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("if (window.triggerSeekFeedback) window.triggerSeekFeedback('left');")
+                                nativeSurface?.executeScript("if (window.triggerSeekFeedback) window.triggerSeekFeedback('left');")
                                 return
                             } else if (e.button == 5) {
                                 engine.executeCommand("seek 10")
-                                com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("if (window.triggerSeekFeedback) window.triggerSeekFeedback('right');")
+                                nativeSurface?.executeScript("if (window.triggerSeekFeedback) window.triggerSeekFeedback('right');")
                                 return
                             }
                             canvas.requestFocusInWindow()
@@ -624,7 +672,7 @@ fun BaseMpvPlayer(
 
                     canvas.addFocusListener(object : java.awt.event.FocusAdapter() {
                         override fun focusGained(e: java.awt.event.FocusEvent?) {
-                            com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.focusWebView()
+                            nativeSurface?.focusWebView()
                         }
                     })
 
@@ -638,7 +686,7 @@ fun BaseMpvPlayer(
                             val mpvKey = awtKeyToMpv(e)
                             val lower = mpvKey?.lowercase() ?: ""
                             val isSeek = lower == "left" || lower == "right" || lower == "shift+left" || lower == "shift+right" || lower == "ctrl+right" || (lower.length == 1 && lower[0].isDigit())
-                            com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("if (window.onNativeKeyActivity) window.onNativeKeyActivity($isSeek);")
+                            nativeSurface?.executeScript("if (window.onNativeKeyActivity) window.onNativeKeyActivity($isSeek);")
                             if (mpvKey?.contains("QUIT_OVERRIDE") == true || e.keyCode == KeyEvent.VK_ESCAPE) {
                                 currentOnCloseRequest()
                             } else if (mpvKey != null) {
@@ -646,39 +694,39 @@ fun BaseMpvPlayer(
                                     lower == "space" || lower == "k" -> engine.executeCommand("cycle pause")
                                     lower == "left" -> {
                                         engine.executeCommand("seek -10")
-                                        com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("if (window.triggerKeyboardSeekingHud) window.triggerKeyboardSeekingHud();")
+                                        nativeSurface?.executeScript("if (window.triggerKeyboardSeekingHud) window.triggerKeyboardSeekingHud();")
                                     }
                                     lower == "right" -> {
                                         engine.executeCommand("seek 10")
-                                        com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("if (window.triggerKeyboardSeekingHud) window.triggerKeyboardSeekingHud();")
+                                        nativeSurface?.executeScript("if (window.triggerKeyboardSeekingHud) window.triggerKeyboardSeekingHud();")
                                     }
                                     lower == "shift+left" -> {
                                         engine.executeCommand("seek -2")
-                                        com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("if (window.triggerKeyboardSeekingHud) window.triggerKeyboardSeekingHud();")
+                                        nativeSurface?.executeScript("if (window.triggerKeyboardSeekingHud) window.triggerKeyboardSeekingHud();")
                                     }
                                     lower == "shift+right" -> {
                                         engine.executeCommand("seek 2")
-                                        com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("if (window.triggerKeyboardSeekingHud) window.triggerKeyboardSeekingHud();")
+                                        nativeSurface?.executeScript("if (window.triggerKeyboardSeekingHud) window.triggerKeyboardSeekingHud();")
                                     }
                                     lower == "ctrl+right" -> {
                                         engine.executeCommand("seek 85")
-                                        com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("if (window.triggerKeyboardSeekingHud) window.triggerKeyboardSeekingHud();")
+                                        nativeSurface?.executeScript("if (window.triggerKeyboardSeekingHud) window.triggerKeyboardSeekingHud();")
                                     }
                                     lower == "up" -> {
                                         engine.executeCommand("add volume 5")
                                         val vol = ((playerState?._volume?.value ?: 100f) + 5f).coerceIn(0f, 100f)
-                                        com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("if (window.showVolumeOsd) window.showVolumeOsd($vol);")
+                                        nativeSurface?.executeScript("if (window.showVolumeOsd) window.showVolumeOsd($vol);")
                                     }
                                     lower == "down" -> {
                                         engine.executeCommand("add volume -5")
                                         val vol = ((playerState?._volume?.value ?: 100f) - 5f).coerceIn(0f, 100f)
-                                        com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("if (window.showVolumeOsd) window.showVolumeOsd($vol);")
+                                        nativeSurface?.executeScript("if (window.showVolumeOsd) window.showVolumeOsd($vol);")
                                     }
                                     lower == "m" -> {
                                         playerState?.toggleMute()
                                         val isM = playerState?._isMuted?.value ?: false
                                         val vol = playerState?._volume?.value ?: 100f
-                                        com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("if (window.showVolumeOsd) window.showVolumeOsd($vol, $isM);")
+                                        nativeSurface?.executeScript("if (window.showVolumeOsd) window.showVolumeOsd($vol, $isM);")
                                     }
                                     lower == "+" || lower == "=" || lower == "]" -> engine.executeCommand("add speed 0.25")
                                     lower == "-" || lower == "_" || lower == "[" -> engine.executeCommand("add speed -0.25")
@@ -713,6 +761,8 @@ fun BaseMpvPlayer(
             }
 
             override fun removeNotify() {
+                peerRetry?.stop()
+                peerRetry = null
                 val focusManager = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager()
                 this.keyDispatcher?.let {
                     focusManager.removeKeyEventDispatcher(it)
@@ -723,6 +773,7 @@ fun BaseMpvPlayer(
                 isEngineReady = false
                 playerState?.detachEngine()
                 engine.destroy()
+                nativeSurface?.retire()
                 super.removeNotify()
             }
         }.apply {
@@ -740,10 +791,12 @@ fun BaseMpvPlayer(
 
     DisposableEffect(Unit) {
         onDispose {
+            videoCanvas.disposePeerRetry()
             videoCanvas.isVisible = false
             isEngineReady = false
             playerState?.detachEngine()
             engine.destroy()
+            nativeSurface?.retire()
         }
     }
 

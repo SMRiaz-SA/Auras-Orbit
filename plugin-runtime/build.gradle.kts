@@ -14,6 +14,8 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
 }
 
 dependencies {
+    implementation(libs.jna)
+    implementation(libs.jna.platform)
     // Needs access to stubs to pass to plugins
     implementation(project(":android-stubs"))
 

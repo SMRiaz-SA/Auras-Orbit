@@ -74,6 +74,9 @@ internal class Cs3PlaybackHooks @JvmOverloads constructor(
         if (validateCurrentOnInit && !isStillCurrent()) close()
     }
 
+    /** Non-secret identity captured when this link hook was constructed. */
+    fun registeredPluginArchiveSha256(): String = pluginArchiveSha256
+
     /** A distinct, independently cancellable owner for one playback or download use. */
     fun fork(): Cs3PlaybackHooks = synchronized(lock) {
         if (closed.get()) {

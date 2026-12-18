@@ -34,6 +34,7 @@ fun EmbeddedVideoPlayer(
     onError: (String) -> Unit = {},
 ) {
     val coroutineScope = rememberCoroutineScope()
+    val nativeSurface = remember(viewModel) { com.lagradost.cloudstream3.desktop.player.webview.NativeSurfaceSession() }
     val uriHandler = LocalUriHandler.current
     var webView2RuntimeAvailable by remember { mutableStateOf<Boolean?>(null) }
     var downloadLinkFailed by remember { mutableStateOf(false) }
@@ -87,7 +88,7 @@ fun EmbeddedVideoPlayer(
         viewModel.effectFlow.collect { effect ->
             when (effect) {
                 is com.lagradost.cloudstream3.desktop.ui.screens.player.contract.PlayerUiEffect.ShowToast -> {
-                    com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.postMessage(
+                    nativeSurface.postMessage(
                         "{\"type\":\"show_toast\",\"message\":\"${effect.message.replace("\"", "\\\"")}\"}",
                     )
                 }
@@ -280,6 +281,7 @@ fun EmbeddedVideoPlayer(
                     }
 
                     ComposeNativeWebPlayer(
+                        nativeSurface = nativeSurface,
                         link = safeLink,
                         title = displayTitle,
                         seriesPosterUrl = resolvedSeriesPosterUrl,
@@ -372,7 +374,7 @@ fun EmbeddedVideoPlayer(
                             }
                             isLoading = false
                             viewModel.onEvent(PlayerUiEvent.OnPlaybackReady)
-                            com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.postMessage("{\"type\":\"dismiss_probing\"}")
+                            nativeSurface.postMessage("{\"type\":\"dismiss_probing\"}")
 
                             val currentEp = episodes.find { it.data == actualLaunchData.history.episodeId }
                             val epNum = currentEp?.episode ?: 1
@@ -415,7 +417,7 @@ fun EmbeddedVideoPlayer(
                             isLoading = false
                             val hasNext = uiState.hasNextEpisode
                             val autoPlay = uiState.autoPlayEnabled
-                            com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("window.showVideoEnded && window.showVideoEnded($hasNext, $autoPlay);")
+                            nativeSurface.executeScript("window.showVideoEnded && window.showVideoEnded($hasNext, $autoPlay);")
                             viewModel.onEvent(PlayerUiEvent.OnPlaybackFinished)
                         },
                         onPlaybackError = { err ->

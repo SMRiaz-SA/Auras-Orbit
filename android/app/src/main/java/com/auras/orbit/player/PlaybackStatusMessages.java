@@ -17,7 +17,17 @@ final class PlaybackStatusMessages {
         return FAILED_SOURCE;
     }
 
+    static String unsupportedMediaSourceMessage() {
+        return "This link did not return a supported media stream. Trying the next source…";
+    }
+
     static String sourceFailureMessage(int errorCode) {
+        if(errorCode==PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE
+                ||errorCode==PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+                ||errorCode==PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                ||errorCode==PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
+                ||errorCode==PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED)
+            return unsupportedMediaSourceMessage();
         if (errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
                 || errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED) {
             return UNSUPPORTED_SOURCE;

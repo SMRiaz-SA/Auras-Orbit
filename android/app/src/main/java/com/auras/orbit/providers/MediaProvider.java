@@ -16,6 +16,9 @@ public interface MediaProvider {
     /** Optional ownership scope used to cancel stale operations during profile/plugin changes. */
     default String owningPluginId() { return null; }
 
+    /** Installed package digest captured with the provider registration; never a stream URL. */
+    default String registeredPluginArchiveSha256() { return ""; }
+
     /** Optional active-profile scope used to cancel stale operations during profile changes. */
     default String profileScopeId() { return null; }
 
@@ -52,6 +55,11 @@ public interface MediaProvider {
         throw new UnsupportedOperationException("Title search is not supported by this provider");
     }
 
+    /** Search with explicit completeness evidence. Unknown providers cannot prove uniqueness. */
+    default ProviderSearchPage searchPage(SearchRequest request) throws Exception {
+        return new ProviderSearchPage(search(request), -1);
+    }
+
     /** Home-only short query path; providers without a CS3 quick-search override remain unsupported. */
     default List<MediaItem> quickSearch(SearchRequest request) throws Exception {
         throw new UnsupportedOperationException("Quick search is not supported by this provider");
@@ -67,6 +75,22 @@ public interface MediaProvider {
     default MediaItem loadDetails(String providerItemId) throws Exception {
         throw new UnsupportedOperationException("Title details are not supported by this provider");
     }
+
+    /** Optional declared native external-ID lookup; return provider-owned details for verification. */
+    default MediaItem loadDetailsByExternalIdentity(PlaybackTargetIdentity target) throws Exception {
+        return null;
+    }
+
+    /** Only a provider with a declared canonical metadata namespace may supply episode evidence. */
+    default boolean canSupplyCanonicalEpisodeEvidence(PlaybackTargetIdentity target){return false;}
+
+    /** Optional canonical stream identity, only for an adapter with a verified namespace contract. */
+    default String canonicalPlaybackPayload(PlaybackTargetIdentity target) throws Exception {
+        return "";
+    }
+
+    /** Opt-in only for immutable direct metadata; never share CS3 action or verifier state. */
+    default boolean supportsSharedLinkExtraction() { return false; }
 
     /** Resolves a provider item into stream and subtitle candidates without starting playback. */
     default ProviderLinkResult resolveLinks(String providerItemId, boolean isCasting) throws Exception {

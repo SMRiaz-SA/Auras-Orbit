@@ -21,6 +21,8 @@ import java.util.Locale
  * Not part of the public API — consumed by the desktop plugin repository and lifecycle UI.
  */
 internal object PluginFileUtils {
+    internal class ConversionFailure(pluginName: String, cause: Throwable) :
+        IllegalStateException("Plugin DEX conversion failed for $pluginName", cause)
 
     fun getExtensionsDir(): File = PlatformPaths.extensionsDir
 
@@ -81,6 +83,25 @@ internal object PluginFileUtils {
 
     /** Manifest internalName is the stable identity across versions and repositories. */
     internal fun installedPluginIdentity(internalName: String): String = internalName
+
+    /** Read the candidate itself without the installed-manifest cache. */
+    internal fun requireCandidateIdentity(file: File, expected: String) {
+        val manifest = java.util.zip.ZipFile(file).use { zip ->
+            val entry = zip.getEntry("manifest.json") ?: error("Candidate manifest is missing")
+            require(entry.size in 1L..65536L) { "Candidate manifest exceeds the size limit" }
+            zip.getInputStream(entry).use { input ->
+                val bytes = input.readNBytes(65537)
+                require(bytes.size <= 65536) { "Candidate manifest exceeds the size limit" }
+                PluginNetworkClient.mapper.readTree(bytes)
+            }
+        }
+        val actual = manifest.path("internalName").takeIf { it.isTextual }?.asText()
+            ?: manifest.path("name").takeIf { it.isTextual }?.asText()
+            ?: manifest.path("pluginClassName").takeIf { it.isTextual }?.asText()?.substringAfterLast('.')
+        require(!actual.isNullOrBlank() && actual == expected) {
+            "Candidate plugin identity '${actual ?: "missing"}' does not match '$expected'"
+        }
+    }
 
     /** Adds each JVM archive's cache identity marker to a rollback or cleanup set. */
     internal fun withCacheIdentityFiles(files: List<File>): List<File> = files
@@ -420,7 +441,9 @@ internal object PluginFileUtils {
             val jvmTempFile = File.createTempFile(jvmDestFile.name, ".tmp", jvmDestFile.parentFile)
             val jvmTempIdentityFile = File(jvmTempFile.path + ".identity")
             var preparedJvmSidecar = false
-            if (!plugin.jarUrl.isNullOrBlank() && !plugin.jarHash.isNullOrBlank()) {
+            if (!com.lagradost.runtime.security.PluginIsolationPolicy.requiresExternalWorker &&
+                !plugin.jarUrl.isNullOrBlank() && !plugin.jarHash.isNullOrBlank()
+            ) {
                 try {
                     require(PluginNetworkClient.isAllowedRepositoryUrl(plugin.jarUrl)) {
                         "Pre-compiled plugin downloads require HTTPS"
@@ -467,8 +490,15 @@ internal object PluginFileUtils {
             try {
                 // A DEX candidate must translate before replacing installed files.
                 // A valid precompiled sidecar keeps its existing fast path.
-                if (!preparedJvmSidecar) {
-                    preparedJvmSidecar = ExtensionLoader.prepareDexJvmJarIfNeeded(tempFile, jvmTempFile)
+                if (!preparedJvmSidecar && !com.lagradost.runtime.security.PluginIsolationPolicy.requiresExternalWorker) {
+                    try {
+                        val conversionCache = PlatformPaths.appDataDir.resolve("plugin-conversion-cache")
+                        preparedJvmSidecar = ExtensionLoader.prepareDexJvmJarIfNeeded(tempFile, jvmTempFile, conversionCache)
+                    } catch (failure: CancellationException) {
+                        throw failure
+                    } catch (failure: Exception) {
+                        throw ConversionFailure(plugin.internalName, failure)
+                    }
                 }
                 withFileRollback(withCacheIdentityFiles(listOf(destFile, jvmDestFile, secureDestFile, dexPackageFile, extractedDexFile)), backupRoot = backupRoot) {
                     moveReplacing(tempFile, destFile)
@@ -494,6 +524,8 @@ internal object PluginFileUtils {
 
             return@withContext destFile
         } catch (e: CancellationException) {
+            throw e
+        } catch (e: ConversionFailure) {
             throw e
         } catch (e: Exception) {
             AppLogger.e("Failed to download or unzip plugin ${plugin.url}", e)

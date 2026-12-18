@@ -493,6 +493,7 @@ object DesktopRepositoryManager {
         val alternateUrls = PluginFileUtils.alternatePluginUrls(plugin, getAllPlugins())
         return PluginCandidateTransaction.install(
             destination = target,
+            expectedInternalName = plugin.internalName,
             current = { ExtensionLoader.getLoadedPluginPath(plugin.internalName) ?: currentJar },
             stagingRoot = com.lagradost.common.platform.PlatformPaths.appDataDir.resolve("plugin-candidates"),
             rollbackRoot = getExtensionsDir(),

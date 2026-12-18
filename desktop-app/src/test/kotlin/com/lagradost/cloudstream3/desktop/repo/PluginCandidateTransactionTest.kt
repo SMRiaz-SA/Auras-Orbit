@@ -7,6 +7,74 @@ import java.nio.file.Files
 import kotlin.test.*
 
 class PluginCandidateTransactionTest {
+    private fun writeManifest(file: File, internalName: String) {
+        java.util.zip.ZipOutputStream(file.outputStream()).use { zip ->
+            zip.putNextEntry(java.util.zip.ZipEntry("manifest.json"))
+            zip.write("""{"internalName":"$internalName","pluginClassName":"example.Shared"}""".toByteArray())
+            zip.closeEntry()
+        }
+    }
+
+    @Test fun rejectsDifferentInternalNameEvenWhenEntryClassMatches() = fixture { extensions, stage, active ->
+        val events = mutableListOf<String>()
+        val failure = assertFailsWith<IllegalStateException> {
+            PluginCandidateTransaction.install(
+                active,
+                { active },
+                stage,
+                extensions,
+                download = { candidate, _ -> candidate.also { writeManifest(it, "Other") } },
+                validate = { _, _ -> events.add("validate") },
+                unload = { events.add("unload") },
+                activate = { events.add("activate") },
+                expectedInternalName = "Expected",
+            )
+        }
+        assertTrue(failure.message.orEmpty().contains("identity validation"))
+        assertEquals("working", active.readText())
+        assertTrue(events.isEmpty())
+    }
+
+    @Test fun matchingInternalNamePassesIdentityValidation() = fixture { extensions, stage, active ->
+        PluginCandidateTransaction.install(
+            active,
+            { active },
+            stage,
+            extensions,
+            download = { candidate, _ -> candidate.also { writeManifest(it, "Expected") } },
+            validate = { _, _ -> },
+            unload = {},
+            activate = {},
+            expectedInternalName = "Expected",
+        )
+        PluginFileUtils.requireCandidateIdentity(active, "Expected")
+    }
+
+    @Test fun repeatedUpdatesKeepVariantsWithSharedEntryClassSeparate() = fixture { extensions, stage, active ->
+        val other = extensions.resolve("StreamplayForAuras.jar")
+        writeManifest(other, "StreamplayForAuras")
+        val otherHash = PluginFileUtils.sha256(other)
+        repeat(3) {
+            PluginCandidateTransaction.install(
+                active, { active }, stage, extensions,
+                download = { candidate, _ -> candidate.also { writeManifest(it, "StreamPlay") } },
+                validate = { _, _ -> }, unload = {}, activate = {}, expectedInternalName = "StreamPlay",
+            )
+            PluginFileUtils.requireCandidateIdentity(active, "StreamPlay")
+            assertEquals(otherHash, PluginFileUtils.sha256(other))
+        }
+        assertFailsWith<IllegalStateException> {
+            PluginCandidateTransaction.install(
+                active, { active }, stage, extensions,
+                download = { candidate, _ -> candidate.also { writeManifest(it, "StreamPlay") } },
+                validate = { _, _ -> error("worker startup failed") },
+                unload = { error("must retain active version") }, activate = {}, expectedInternalName = "StreamPlay",
+            )
+        }
+        PluginFileUtils.requireCandidateIdentity(active, "StreamPlay")
+        assertEquals(otherHash, PluginFileUtils.sha256(other))
+    }
+
     private fun fixture(operation: suspend (File, File, File) -> Unit) = runBlocking {
         val root = Files.createTempDirectory("orbit-candidate-test-").toFile()
         try {

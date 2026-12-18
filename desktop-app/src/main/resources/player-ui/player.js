@@ -36,6 +36,10 @@
             .replace(/'/g, '&#39;');
     };
 
+    // Encode a JS string literal, then encode the containing HTML attribute.
+    // Escaping HTML alone is not sufficient for inline event-handler arguments.
+    const inlineString = (value) => escapeHtml(JSON.stringify(String(value ?? '')));
+
     const normalizeAudioName = (name) => {
         if (!name) return '';
         return String(name)
@@ -226,7 +230,7 @@
         }
 
         list.innerHTML = currentLyrics.map((line, idx) => `
-            <div class="lyric-line" data-idx="${idx}" data-time="${line.timeMs}">
+            <div class="lyric-line" data-idx="${idx}" data-time="${Number(line.timeMs)}">
                 ${line.text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}
             </div>
         `).join('');
@@ -1466,7 +1470,7 @@
         
         const order = ['All', '4K', '1080p', '720p', '480p / SD', 'Auto / HLS', 'MP4 (Downloadable)'];
         const chipsHtml = order.filter(c => availableChips.has(c)).map(c => 
-            `<div class="filter-chip ${activeServerFilter === c ? 'active' : ''}" onclick="setServerFilter('${c}')">${c}</div>`
+            `<div class="filter-chip ${activeServerFilter === c ? 'active' : ''}" onclick="setServerFilter(${inlineString(c)})">${c}</div>`
         ).join('');
         
         const filterContainer = document.getElementById('filterChipsContainer');
@@ -1515,22 +1519,22 @@
                 badgeClass = 'hd';
             }
             
-            const urlEncoded = encodeURIComponent(l.url || '');
+            const linkArgument = inlineString(l.url);
             const itemClasses = ['srv-item'];
             if (l.isActive) itemClasses.push('active');
             if (isFailed) itemClasses.push('failed');
 
             const cleanName = escapeHtml(l.name || ('Source ' + (l.index + 1)));
-            const tooltip = isFailed ? (failedInfo.reason || 'Playback Failed') : cleanName;
+            const tooltip = isFailed ? escapeHtml(failedInfo.reason || 'Playback Failed') : cleanName;
             const showExtraQuality = qStr && qStr.toLowerCase() !== badgeText.toLowerCase() && badgeText !== '1080p' && badgeText !== '4K' && badgeText !== '720p';
-            const qualitySpan = showExtraQuality ? `<span class="srv-quality">${qStr}</span>` : '';
+            const qualitySpan = showExtraQuality ? `<span class="srv-quality">${escapeHtml(qStr)}</span>` : '';
 
-            return `<div class="${itemClasses.join(' ')}" onclick="send('changeLink', decodeURIComponent('${urlEncoded}'));closeAllPanels();" title="${tooltip}">
+            return `<div class="${itemClasses.join(' ')}" onclick="send('changeLink', ${linkArgument});closeAllPanels();" title="${tooltip}">
                 <span class="srv-check">${l.isActive ? SVGS.check : ''}</span>
                 <svg class="srv-icon" viewBox="0 0 24 24" fill="currentColor"><path d="M4 1h16c.55 0 1 .45 1 1v4c0 .55-.45 1-1 1H4c-.55 0-1-.45-1-1V2c0-.55.45-1 1-1zm0 8h16c.55 0 1 .45 1 1v4c0 .55-.45 1-1 1H4c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1zm0 8h16c.55 0 1 .45 1 1v4c0 .55-.45 1-1 1H4c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1z"/><circle cx="19" cy="4" r="1" fill="currentColor"/><circle cx="19" cy="12" r="1" fill="currentColor"/><circle cx="19" cy="20" r="1" fill="currentColor"/></svg>
                 <span class="srv-name">${cleanName}</span>
                 ${qualitySpan}
-                <span class="srv-badge ${badgeClass}">${badgeText}</span>
+                <span class="srv-badge ${badgeClass}">${escapeHtml(badgeText)}</span>
             </div>`;
         }).join('');
     };
@@ -1567,7 +1571,7 @@
                     const start = cIdx * EPISODE_CHUNK_SIZE + 1;
                     const end = Math.min((cIdx + 1) * EPISODE_CHUNK_SIZE, filtered.length);
                     const isChunkActive = cIdx === currentSelectedChunk;
-                    return `<button class="chunk-chip ${isChunkActive ? 'active' : ''}" onclick="renderFilteredEpisodes(${selectedSeason}, ${cIdx})">
+                    return `<button class="chunk-chip ${isChunkActive ? 'active' : ''}" onclick="renderFilteredEpisodes(${Number(selectedSeason)}, ${cIdx})">
                         ${start}–${end}
                     </button>`;
                 }).join('');
@@ -1585,12 +1589,12 @@
             const isAudioActive = !!(document.body.classList.contains('audio-mode-active') || (window.lastMeta && window.lastMeta.isAudioMode));
             listEl.innerHTML = episodesToRender.map((ep, i) => {
                 const num = ep.episode || (i + 1 + (currentSelectedChunk * EPISODE_CHUNK_SIZE));
-                const epIdEncoded = encodeURIComponent(ep.id || '');
-                const epTitleEscaped = (ep.title || ('Episode ' + num)).replace(/</g, "&lt;").replace(/>/g, "&gt;");
+                const episodeArgument = inlineString(ep.id);
+                const epTitleEscaped = escapeHtml(ep.title || ('Episode ' + num));
                 const cleanDesc = (ep.description || '')
                     .replace(/\|\|DATE:[^|]*\|\|/gi, '')
                     .trim();
-                const descEscaped = cleanDesc ? cleanDesc.replace(/</g, "&lt;").replace(/>/g, "&gt;") : '';
+                const descEscaped = escapeHtml(cleanDesc);
 
                 let metaText = '';
                 if (isAudioActive) {
@@ -1601,7 +1605,7 @@
                 }
 
                 const thumbImg = ep.posterUrl 
-                    ? `<img src="${ep.posterUrl}" class="ep-card-desk-thumb" alt="${epTitleEscaped}" onerror="this.style.display='none'">` 
+                    ? `<img src="${escapeHtml(ep.posterUrl)}" class="ep-card-desk-thumb" alt="${epTitleEscaped}" onerror="this.style.display='none'">`
                     : '';
 
                 let progressPercent = 0;
@@ -1621,7 +1625,7 @@
                     ? `<div class="ep-card-prog-bar"><div class="ep-card-prog-fill" style="width: ${progressPercent}%;"></div></div>`
                     : '';
 
-                return `<div class="ep-card-desk ${ep.isActive ? 'active' : ''}" onclick="send('loadEpisode', decodeURIComponent('${epIdEncoded}'));closeAllPanels();">
+                return `<div class="ep-card-desk ${ep.isActive ? 'active' : ''}" onclick="send('loadEpisode', ${episodeArgument});closeAllPanels();">
                     <div class="ep-card-desk-thumb-wrap">
                         <svg class="ep-card-desk-thumb-fallback" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
                         ${thumbImg}
@@ -1630,7 +1634,7 @@
                     <div class="ep-card-desk-info">
                         ${ep.isActive ? `<div class="ep-card-now-playing">NOW PLAYING</div>` : ''}
                         <div class="ep-card-desk-title">${epTitleEscaped}</div>
-                        <div class="ep-card-desk-meta">${metaText}${ep.isActive && progressPercent > 0 ? ` • ${progressPercent}% watched` : ''}</div>
+                        <div class="ep-card-desk-meta">${escapeHtml(metaText)}${ep.isActive && progressPercent > 0 ? ` • ${progressPercent}% watched` : ''}</div>
                         ${progBar}
                         ${descEscaped ? `<div class="ep-card-desk-desc">${descEscaped}</div>` : ''}
                     </div>
@@ -1991,9 +1995,9 @@
 
                     let avatarHtml = '';
                     if (actor.image && actor.image.trim().length > 0) {
-                        avatarHtml = `<img class="pause-cast-avatar" src="${actor.image}" alt="${safeName}" onerror="this.outerHTML='<div class=\\\'pause-cast-avatar-fallback\\\'>${initial}</div>'" />`;
+                        avatarHtml = `<img class="pause-cast-avatar" src="${escapeHtml(actor.image)}" alt="${safeName}" />`;
                     } else {
-                        avatarHtml = `<div class="pause-cast-avatar-fallback">${initial}</div>`;
+                        avatarHtml = `<div class="pause-cast-avatar-fallback">${escapeHtml(initial)}</div>`;
                     }
 
                     const roleText = actor.role ? `<div class="pause-cast-role">${escapeHtml(actor.role)}</div>` : '';
@@ -2005,6 +2009,18 @@
                             ${roleText}
                         </div>
                     `;
+
+                    const avatar = card.querySelector('img.pause-cast-avatar');
+                    if (avatar) {
+                        const showFallback = () => {
+                            const fallback = document.createElement('div');
+                            fallback.className = 'pause-cast-avatar-fallback';
+                            fallback.textContent = initial;
+                            avatar.replaceWith(fallback);
+                        };
+                        avatar.addEventListener('error', showFallback, { once: true });
+                        if (avatar.complete && avatar.naturalWidth === 0) showFallback();
+                    }
 
                     card.addEventListener('mouseenter', () => {
                         showActorInShowcase(actor);
@@ -2469,7 +2485,7 @@
                 sChipsBar.innerHTML = seasons.map(s => {
                     const count = meta.episodes.filter(ep => (ep.season !== undefined && ep.season !== null ? ep.season : 1) === s).length;
                     const isSActive = s === activeSeason;
-                    return `<button class="ep-season-btn ${isSActive ? 'active' : ''}" onclick="onSeasonChipClick(${s})">
+                    return `<button class="ep-season-btn ${isSActive ? 'active' : ''}" onclick="onSeasonChipClick(${Number(s)})">
                         <span>Season ${s}</span>
                         <span class="ep-season-badge">${count} Eps</span>
                     </button>`;
@@ -2520,7 +2536,7 @@
                 const isSelected = t.isSelected && !meta.activeLazyAudioTrackUrl;
 
                 audioHtml += `
-                    <div class="track-item ${isSelected ? 'active' : ''}" onclick="send('setAudioTrack','${t.id}');closeAllPanels();">
+                    <div class="track-item ${isSelected ? 'active' : ''}" onclick="send('setAudioTrack',${inlineString(t.id)});closeAllPanels();">
                         <span class="track-check">${isSelected ? SVGS.check : ''}</span>
                         <span class="track-name">${escapeHtml(displayName)}</span>
                     </div>`;
@@ -2537,7 +2553,7 @@
 
                 if (isActive || !isNameRendered) {
                     audioHtml += `
-                        <div class="track-item ${isActive ? 'active' : ''}" onclick="send('loadLazyAudioTrack','${t.url}');closeAllPanels();">
+                        <div class="track-item ${isActive ? 'active' : ''}" onclick="send('loadLazyAudioTrack',${inlineString(t.url)});closeAllPanels();">
                             <span class="track-check">${isActive ? SVGS.check : ''}</span>
                             <span class="track-name">${escapeHtml(displayName)}</span>
                         </div>`;
@@ -2569,7 +2585,7 @@
                 const isActive = index === activeLazyVideoIndex;
                     
                 videoHtml += `
-                    <div class="track-item ${isActive ? 'active' : ''}" onclick="send('loadLazyVideoTrack','${t.url}');closeAllPanels();">
+                    <div class="track-item ${isActive ? 'active' : ''}" onclick="send('loadLazyVideoTrack',${inlineString(t.url)});closeAllPanels();">
                         <span class="track-check">${isActive ? SVGS.check : ''}</span>
                         <span class="track-name">${escapeHtml(displayName)} ${resBadge}</span>
                     </div>`;
@@ -2590,7 +2606,7 @@
                 const resBadge = `<span class="srv-badge ${hd ? 'hd' : 'sd'}">${hd ? 'HD' : 'SD'}</span>`;
                 const isSelected = Boolean(t.isSelected) && !meta.activeLazyVideoTrackUrl;
                 videoHtml += `
-                    <div class="track-item ${isSelected ? 'active' : ''}" onclick="send('setVideoTrack','${t.id}');closeAllPanels();">
+                    <div class="track-item ${isSelected ? 'active' : ''}" onclick="send('setVideoTrack',${inlineString(t.id)});closeAllPanels();">
                         <span class="track-check">${isSelected ? SVGS.check : ''}</span>
                         <span class="track-name">${escapeHtml(displayName)} ${resBadge}</span>
                     </div>`;
@@ -2633,7 +2649,7 @@
             subHtml += meta.subTracks.map((t, index) => {
                 const displayName = escapeHtml(t.name || ('Subtitle ' + (index + 1)));
                 return `
-                    <div class="sub-item ${t.isSelected ? 'active' : ''}" onclick="send('setSubtitleTrack','${t.id}');closeAllPanels();">
+                    <div class="sub-item ${t.isSelected ? 'active' : ''}" onclick="send('setSubtitleTrack',${inlineString(t.id)});closeAllPanels();">
                         <span class="check-icon">${t.isSelected ? SVGS.check : ''}</span>
                         <span class="sub-name">${displayName}</span>
                     </div>`;
@@ -2641,7 +2657,7 @@
         }
         if (meta.lazySubTracks && meta.lazySubTracks.length > 0) {
             subHtml += meta.lazySubTracks.map((t, index) => `
-                <div class="sub-item" onclick="send('loadLazySubtitleTrack','${t.url}');closeAllPanels();">
+                <div class="sub-item" onclick="send('loadLazySubtitleTrack',${inlineString(t.url)});closeAllPanels();">
                     <span class="check-icon"></span>
                     <span class="sub-name">${escapeHtml(t.name || ('Subtitle ' + (index + 1)))}</span>
                 </div>`).join('');
@@ -2661,7 +2677,7 @@
         if (subFontInput && meta.availableSubtitleFonts !== undefined) {
             let optionsHtml = '<option value="" style="background:#222;">Default</option>';
             meta.availableSubtitleFonts.forEach(font => {
-                optionsHtml += `<option value="${font}" style="background:#222;">${font}</option>`;
+                optionsHtml += `<option value="${escapeHtml(font)}" style="background:#222;">${escapeHtml(font)}</option>`;
             });
             subFontInput.innerHTML = optionsHtml;
             subFontInput.value = meta.activeSubtitleFont || '';
@@ -2756,8 +2772,8 @@
         </div>`;
         if (meta.shaders && meta.shaders.length > 0) {
             shaderHtml += meta.shaders.map(s => `
-                <div class="sub-item ${s === meta.activeShader ? 'active' : ''}" onclick="send('selectShader','${s}');closeAllPanels();">
-                    <span class="sub-name">${s.replace('.glsl', '')}</span>
+                <div class="sub-item ${s === meta.activeShader ? 'active' : ''}" onclick="send('selectShader',${inlineString(s)});closeAllPanels();">
+                    <span class="sub-name">${escapeHtml(s.replace('.glsl', ''))}</span>
                     <span class="check-icon">${SVGS.check}</span>
                 </div>
             `).join('');
@@ -2963,7 +2979,7 @@
             chaptersList.innerHTML = chapters.map((ch, idx) => {
                 const isActive = idx === activeIndex;
                 return `
-                    <div class="chapter-item ${isActive ? 'active' : ''}" onclick="send('seekTo', ${ch.timeMs}); closeAllPanels();">
+                    <div class="chapter-item ${isActive ? 'active' : ''}" onclick="send('seekTo', ${Number(ch.timeMs)}); closeAllPanels();">
                         <div class="chapter-info">
                             <div class="chapter-num">${idx + 1}</div>
                             <div class="chapter-title">${escapeHtml(ch.title || `Chapter ${idx + 1}`)}</div>
@@ -3497,7 +3513,7 @@
         listEl.innerHTML = filtered.map(l => {
             const isSelected = l.code === currentCode;
             return `
-            <div class="custom-lang-option ${isSelected ? 'selected' : ''}" onclick="selectCustomLanguage('${l.code}', '${l.label}')">
+            <div class="custom-lang-option ${isSelected ? 'selected' : ''}" onclick="selectCustomLanguage(${inlineString(l.code)}, ${inlineString(l.label)})">
                 <span>${l.label}</span>
                 <span class="custom-lang-option-badge">${l.badge}</span>
             </div>`;
@@ -3761,7 +3777,7 @@
         }
 
         // Build Language Counts for Quick Filter Chips
-        const langCounts = {};
+        const langCounts = Object.create(null);
         results.forEach(r => {
             const l = (r.langName || r.lang || 'Other');
             langCounts[l] = (langCounts[l] || 0) + 1;
@@ -3771,7 +3787,7 @@
             chipsEl.style.display = 'flex';
             let chipHtml = `<div class="subsearch-quick-chip active" data-lang="all" onclick="filterSubResults('all')">All (${results.length})</div>`;
             for (const [langName, count] of Object.entries(langCounts)) {
-                chipHtml += `<div class="subsearch-quick-chip" data-lang="${langName}" onclick="filterSubResults('${langName}')">${langName} (${count})</div>`;
+                chipHtml += `<div class="subsearch-quick-chip" data-lang="${escapeHtml(langName)}" onclick="filterSubResults(${inlineString(langName)})">${escapeHtml(langName)} (${count})</div>`;
             }
             chipsEl.innerHTML = chipHtml;
         }
@@ -3825,15 +3841,15 @@
 
             return `
             <div class="sub-result-item" onclick="downloadSubtitle(event, ${originalIndex})">
-                <div class="sub-lang-pill ${badgeClass}">${badge}</div>
+                <div class="sub-lang-pill ${badgeClass}">${escapeHtml(badge)}</div>
                 <div style="flex:1;min-width:0;">
                     <div style="display:flex;align-items:center;gap:8px;">
-                        <span style="color:#f0f0f0;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${name}</span>
-                        ${epTag ? `<span style="color:#90caf9;background:rgba(33,150,243,0.12);border:1px solid rgba(33,150,243,0.25);padding:1px 6px;border-radius:5px;font-size:11px;font-weight:700;white-space:nowrap;">${epTag}</span>` : ''}
+                        <span style="color:#f0f0f0;font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(name)}</span>
+                        ${epTag ? `<span style="color:#90caf9;background:rgba(33,150,243,0.12);border:1px solid rgba(33,150,243,0.25);padding:1px 6px;border-radius:5px;font-size:11px;font-weight:700;white-space:nowrap;">${escapeHtml(epTag)}</span>` : ''}
                     </div>
                     <div style="color:#777;font-size:12px;margin-top:3px;display:flex;align-items:center;gap:5px;">
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zm6.93 6h-2.95c-.32-1.25-.78-2.45-1.38-3.56 1.84.63 3.37 1.91 4.33 3.56zM12 4.04c.83 1.2 1.48 2.53 1.91 3.96h-3.82c.43-1.43 1.08-2.76 1.91-3.96zM4.26 14C4.1 13.36 4 12.69 4 12s.1-1.36.26-2h3.38c-.08.66-.14 1.32-.14 2 0 .68.06 1.34.14 2H4.26zm.82 2h2.95c.32 1.25.78 2.45 1.38 3.56-1.84-.63-3.37-1.9-4.33-3.56zm2.95-8H5.08c.96-1.66 2.49-2.93 4.33-3.56C8.81 5.55 8.35 6.75 8.03 8zM12 19.96c-.83-1.2-1.48-2.53-1.91-3.96h3.82c-.43 1.43-1.08 2.76-1.91 3.96zM14.34 14H9.66c-.09-.66-.16-1.32-.16-2 0-.68.07-1.35.16-2h4.68c.09.65.16 1.32.16 2 0 .68-.07 1.34-.16 2zm.25 5.56c.6-1.11 1.06-2.31 1.38-3.56h2.95c-.96 1.65-2.49 2.93-4.33 3.56zM16.36 14c.08-.66.14-1.32.14-2 0-.68-.06-1.34-.14-2h3.38c.16.64.26 1.31.26 2s-.1 1.36-.26 2h-3.38z"/></svg>
-                        <span>${source}</span>
+                        <span>${escapeHtml(source)}</span>
                     </div>
                 </div>
                 <button class="sub-download-btn" id="subDlBtn_${originalIndex}" onclick="downloadSubtitle(event, ${originalIndex})" title="Download and Apply Subtitle">
@@ -5070,8 +5086,8 @@
                     if (norm) rendered.add(norm);
 
                     html += `
-                        <div class="ctx-sub-item ${t.isSelected ? 'active' : ''}" onclick="send('setAudioTrack','${t.id}');closeContextMenu();">
-                            <span>${name}</span>
+                        <div class="ctx-sub-item ${t.isSelected ? 'active' : ''}" onclick="send('setAudioTrack',${inlineString(t.id)});closeContextMenu();">
+                            <span>${escapeHtml(name)}</span>
                             <span class="ctx-sub-check">${t.isSelected ? SVGS.check : ''}</span>
                         </div>`;
                 }
@@ -5086,8 +5102,8 @@
 
                     if (!isAttached && !isRendered) {
                         html += `
-                            <div class="ctx-sub-item" onclick="send('loadLazyAudioTrack','${t.url}');closeContextMenu();">
-                                <span>${name}</span>
+                            <div class="ctx-sub-item" onclick="send('loadLazyAudioTrack',${inlineString(t.url)});closeContextMenu();">
+                                <span>${escapeHtml(name)}</span>
                                 <span class="ctx-sub-check"></span>
                             </div>`;
                     }
@@ -5134,7 +5150,7 @@
                 for (const [index, t] of meta.subTracks.entries()) {
                     const name = escapeHtml(t.name || ('Subtitle ' + (index + 1)));
                     html += `
-                        <div class="ctx-sub-item ${t.isSelected ? 'active' : ''}" onclick="send('setSubtitleTrack','${t.id}');closeContextMenu();">
+                        <div class="ctx-sub-item ${t.isSelected ? 'active' : ''}" onclick="send('setSubtitleTrack',${inlineString(t.id)});closeContextMenu();">
                             <span>${name}</span>
                             <span class="ctx-sub-check">${t.isSelected ? SVGS.check : ''}</span>
                         </div>`;
@@ -5145,7 +5161,7 @@
                 for (const t of meta.lazySubTracks) {
                     const name = escapeHtml(t.name || 'Subtitle');
                     html += `
-                        <div class="ctx-sub-item" onclick="send('loadLazySubtitleTrack','${t.url}');closeContextMenu();">
+                        <div class="ctx-sub-item" onclick="send('loadLazySubtitleTrack',${inlineString(t.url)});closeContextMenu();">
                             <span>${name}</span>
                             <span class="ctx-sub-check"></span>
                         </div>`;
@@ -5187,8 +5203,8 @@
                 meta.lazyVideoTracks.forEach((t, index) => {
                     const isActive = anyMatched ? isTrackMatchingResolution(t.name, t.url, meta) : (index === 0);
                     html += `
-                        <div class="ctx-sub-item ${isActive ? 'active' : ''}" onclick="send('loadLazyVideoTrack','${t.url}');closeContextMenu();">
-                            <span>${t.name}</span>
+                        <div class="ctx-sub-item ${isActive ? 'active' : ''}" onclick="send('loadLazyVideoTrack',${inlineString(t.url)});closeContextMenu();">
+                            <span>${escapeHtml(t.name)}</span>
                             <span class="ctx-sub-check">${isActive ? SVGS.check : ''}</span>
                         </div>`;
                 });
@@ -5198,16 +5214,16 @@
                     for (const t of validVideoTracks) {
                         const name = t.name || ('Track ' + t.id);
                         html += `
-                            <div class="ctx-sub-item ${t.isSelected ? 'active' : ''}" onclick="send('setVideoTrack','${t.id}');closeContextMenu();">
-                                <span>${name}</span>
+                            <div class="ctx-sub-item ${t.isSelected ? 'active' : ''}" onclick="send('setVideoTrack',${inlineString(t.id)});closeContextMenu();">
+                                <span>${escapeHtml(name)}</span>
                                 <span class="ctx-sub-check">${t.isSelected ? SVGS.check : ''}</span>
                             </div>`;
                     }
                 } else {
-                    html += `<div class="ctx-sub-item active"><span>Default (${activeRes})</span><span class="ctx-sub-check">${SVGS.check}</span></div>`;
+                    html += `<div class="ctx-sub-item active"><span>Default (${escapeHtml(activeRes)})</span><span class="ctx-sub-check">${SVGS.check}</span></div>`;
                 }
             } else {
-                html += `<div class="ctx-sub-item active"><span>Default (${activeRes})</span><span class="ctx-sub-check">${SVGS.check}</span></div>`;
+                html += `<div class="ctx-sub-item active"><span>Default (${escapeHtml(activeRes)})</span><span class="ctx-sub-check">${SVGS.check}</span></div>`;
             }
 
             html += `
@@ -5237,8 +5253,8 @@
                 for (const s of meta.shaders) {
                     const isAct = (s === meta.activeShader);
                     html += `
-                        <div class="ctx-sub-item ${isAct ? 'active' : ''}" onclick="send('selectShader','${s}');closeContextMenu();">
-                            <span>${s}</span><span class="ctx-sub-check">${isAct ? SVGS.check : ''}</span>
+                        <div class="ctx-sub-item ${isAct ? 'active' : ''}" onclick="send('selectShader',${inlineString(s)});closeContextMenu();">
+                            <span>${escapeHtml(s)}</span><span class="ctx-sub-check">${isAct ? SVGS.check : ''}</span>
                         </div>`;
                 }
             }
@@ -5257,8 +5273,8 @@
                     const isAct = (idx === meta.currentChapterIndex);
                     const time = fmt(ch.timeMs);
                     html += `
-                        <div class="ctx-sub-item ${isAct ? 'active' : ''}" onclick="send('seekToChapter',${ch.index});closeContextMenu();">
-                            <span>${ch.title} <span style="opacity: 0.5; font-size: 11px;">(${time})</span></span>
+                        <div class="ctx-sub-item ${isAct ? 'active' : ''}" onclick="send('seekToChapter',${Number(ch.index)});closeContextMenu();">
+                            <span>${escapeHtml(ch.title)} <span style="opacity: 0.5; font-size: 11px;">(${time})</span></span>
                             <span class="ctx-sub-check">${isAct ? SVGS.check : ''}</span>
                         </div>`;
                 });

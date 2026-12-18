@@ -13,6 +13,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import com.auras.orbit.R;
 import com.auras.orbit.providers.ProviderLinkLabelFormatter;
@@ -27,7 +28,10 @@ final class TvLinkDiscoveryView extends FrameLayout {
     private static final int MUTED = 0xffa2acb2, TEAL = 0xff55ceb8;
     final ImageView backdrop, poster;
     final Button primary, back;
-    private final TextView count, providerStatus, qualities;
+    private final TextView count, providerStatus, qualities, providerName;
+    private boolean unified;
+    private final ScrollView providerScroll;
+    private final LinearLayout providerCard, providerTable, providerRows;
     private final float scale;
     private final boolean loading;
 
@@ -105,7 +109,7 @@ final class TvLinkDiscoveryView extends FrameLayout {
         if (loading) headingParams.leftMargin = d(12);
         headline.addView(heading, headingParams);
         info.addView(headline, spaced(20));
-        count = label(loading ? "0 links found  •  scanning provider" : status, 14, MUTED, false);
+        count = label(loading ? getResources().getQuantityString(R.plurals.player_tv_discovery_links_found,0,0) : status, 14, MUTED, false);
         count.setTag("player_discovery_count");
         count.setMaxLines(loading ? 2 : 4);
         info.addView(count, spaced(5));
@@ -122,17 +126,54 @@ final class TvLinkDiscoveryView extends FrameLayout {
         LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(-1, -2);
         detailParams.topMargin = d(16);
         info.addView(details, detailParams);
-        LinearLayout providerCard = column();
+        providerCard = column();
         providerCard.setPadding(d(13), d(10), d(13), d(10));
         providerCard.setBackground(shape(0xb5171b1f, 8, 0xff364347));
         details.addView(providerCard, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView providerName = label(provider, 16, WHITE, true);
+        providerName = label(provider, 16, WHITE, true);
         providerName.setSingleLine(true);
         providerName.setEllipsize(TextUtils.TruncateAt.END);
         providerCard.addView(providerName, wrap());
         providerStatus = label(loading ? "Scanning…" : "No playable links", 13, MUTED, false);
         providerStatus.setTag("player_discovery_provider_status");
-        providerCard.addView(providerStatus, spaced(5));
+        providerScroll=new ScrollView(context) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                if (unified && View.MeasureSpec.getMode(heightSpec) != View.MeasureSpec.EXACTLY) {
+                    int cap = d(180);
+                    if (View.MeasureSpec.getMode(heightSpec) == View.MeasureSpec.AT_MOST)
+                        cap = Math.min(cap, View.MeasureSpec.getSize(heightSpec));
+                    heightSpec = View.MeasureSpec.makeMeasureSpec(cap, View.MeasureSpec.AT_MOST);
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        providerScroll.setId(View.generateViewId());
+        providerScroll.setFocusable(false);
+        providerScroll.setVerticalScrollBarEnabled(true);
+        LinearLayout providerContent = column();
+        providerScroll.addView(providerContent, new ScrollView.LayoutParams(-1, -2));
+        providerContent.addView(providerStatus, new LinearLayout.LayoutParams(-1, -2));
+        providerTable = column();
+        providerTable.setTag("player_discovery_provider_table");
+        providerTable.setVisibility(View.GONE);
+        LinearLayout.LayoutParams tableParams = new LinearLayout.LayoutParams(-1, -2);
+        tableParams.topMargin = d(4);
+        providerContent.addView(providerTable, tableParams);
+        ProviderTextRow header = new ProviderTextRow(true);
+        header.setText("Provider", "Status", "Links", MUTED, MUTED, MUTED);
+        providerTable.addView(header.layout, new LinearLayout.LayoutParams(-1, -2));
+        View divider = new View(context);
+        divider.setBackgroundColor(0xff364347);
+        providerTable.addView(divider, new LinearLayout.LayoutParams(-1, Math.max(1, d(1))));
+        providerRows = column();
+        providerRows.setTag("player_discovery_provider_rows");
+        providerTable.addView(providerRows, new LinearLayout.LayoutParams(-1, -2));
+        providerScroll.addOnLayoutChangeListener((v, l, t, right, bottom, ol, ot, oright, obottom) -> {
+            if (unified) updateProviderScrollFocus();
+        });
+        LinearLayout.LayoutParams scrollParams=new LinearLayout.LayoutParams(-1,-2);
+        scrollParams.topMargin=d(5);
+        providerCard.addView(providerScroll,scrollParams);
 
         LinearLayout discovered = column();
         LinearLayout.LayoutParams discoveredParams = new LinearLayout.LayoutParams(0, -2, 1);
@@ -189,11 +230,110 @@ final class TvLinkDiscoveryView extends FrameLayout {
         }
     }
 
+    void updateProviderStatus(String status) {
+        if (loading && !status.contentEquals(providerStatus.getText())) providerStatus.setText(status);
+    }
+
+    void updateProviders(PlaybackDiscoveryPresentation presentation) {
+        if (!unified) {
+            unified = true;
+            providerName.setText(R.string.player_discovery_providers);
+            providerStatus.setTextSize(11 * scale);
+            providerStatus.setMaxLines(Integer.MAX_VALUE);
+            // Give the three text columns enough room without changing the surrounding screen.
+            LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) providerCard.getLayoutParams();
+            params.weight = 1.65f;
+            providerCard.setLayoutParams(params);
+            providerTable.setVisibility(View.VISIBLE);
+        }
+        String summary = presentation.summary();
+        if (!summary.contentEquals(providerStatus.getText())) providerStatus.setText(summary);
+
+        int size = presentation.rows.size();
+        while (providerRows.getChildCount() > size)
+            providerRows.removeViewAt(providerRows.getChildCount() - 1);
+        for (int i = 0; i < size; i++) {
+            ProviderTextRow textRow;
+            if (i < providerRows.getChildCount()) {
+                textRow = (ProviderTextRow) providerRows.getChildAt(i).getTag();
+            } else {
+                textRow = new ProviderTextRow(false);
+                textRow.layout.setTag(textRow);
+                providerRows.addView(textRow.layout, new LinearLayout.LayoutParams(-1, -2));
+            }
+            PlaybackDiscoveryPresentation.Row item = presentation.rows.get(i);
+            String status = item.state + (item.cached ? " (cached)" : "");
+            boolean active = "Matching".equals(item.state) || "Resolving".equals(item.state);
+            int statusColor = active || item.accepted > 0 ? TEAL : MUTED;
+            textRow.setText(item.name, status, Integer.toString(item.accepted),
+                    WHITE, statusColor, item.accepted > 0 ? TEAL : MUTED);
+        }
+        providerScroll.post(this::updateProviderScrollFocus);
+    }
+
+    private void updateProviderScrollFocus() {
+        boolean overflow = providerScroll.canScrollVertically(1) || providerScroll.canScrollVertically(-1);
+        boolean hadFocus = providerScroll.hasFocus();
+        providerScroll.setFocusable(overflow);
+        primary.setNextFocusUpId(overflow ? providerScroll.getId() : primary.getId());
+        back.setNextFocusUpId(overflow ? providerScroll.getId() : back.getId());
+        providerScroll.setNextFocusDownId(primary.isEnabled() ? primary.getId() : back.getId());
+        if (!overflow && hadFocus) (primary.isEnabled() ? primary : back).requestFocus();
+    }
+
+    /** Three shared column widths, with ordinary proportional text rather than padded strings. */
+    private final class ProviderTextRow {
+        final LinearLayout layout = row();
+        final TextView name, status, links;
+
+        ProviderTextRow(boolean heading) {
+            layout.setMinimumHeight(d(16));
+            layout.setFocusable(false);
+            name = cell(heading);
+            status = cell(heading);
+            links = cell(heading);
+            name.setTag("player_discovery_row_name");
+            status.setTag("player_discovery_row_status");
+            links.setTag("player_discovery_row_links");
+            name.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            status.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            links.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(0, -2, 1.15f);
+            nameParams.rightMargin = d(8);
+            layout.addView(name, nameParams);
+            LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(0, -2, 1f);
+            statusParams.rightMargin = d(6);
+            layout.addView(status, statusParams);
+            layout.addView(links, new LinearLayout.LayoutParams(d(38), -2));
+        }
+
+        private TextView cell(boolean heading) {
+            TextView text = label("", 11, MUTED, heading);
+            text.setSingleLine(true);
+            text.setEllipsize(TextUtils.TruncateAt.END);
+            text.setIncludeFontPadding(false);
+            text.setFocusable(false);
+            return text;
+        }
+
+        void setText(String provider, String state, String count, int nameColor, int statusColor, int countColor) {
+            updateCell(name, provider, nameColor);
+            updateCell(status, state, statusColor);
+            updateCell(links, count, countColor);
+        }
+
+        private void updateCell(TextView cell, String value, int color) {
+            if (!value.contentEquals(cell.getText())) cell.setText(value);
+            if (cell.getCurrentTextColor() != color) cell.setTextColor(color);
+        }
+    }
+
     void updateSources(List<PlaybackRequest.Source> sources) {
         if (!loading) return;
         int n = sources.size();
-        count.setText(getResources().getQuantityString(R.plurals.player_tv_discovery_links_found, n, n));
-        providerStatus.setText(getResources().getQuantityString(R.plurals.player_tv_discovery_scanning, n, n));
+        String countLabel=getResources().getQuantityString(R.plurals.player_tv_discovery_links_found,n,n);
+        if(!countLabel.contentEquals(count.getText()))count.setText(countLabel);
+        if (!unified) providerStatus.setText(getResources().getQuantityString(R.plurals.player_tv_discovery_scanning, n, n));
         LinkedHashSet<String> labels = new LinkedHashSet<>();
         boolean subtitles = false;
         boolean audio = false;

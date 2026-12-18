@@ -51,6 +51,20 @@ class TmdbImdbIdentityResolverTest {
     }
 
     @Test
+    fun filmographyComparisonDistinguishesConflictFromMissingEvidence() {
+        fun compare(vararg candidates: TmdbExternalIdCandidate): Boolean? =
+            TmdbImdbIdentityResolver(FakeSource { _, _ -> success(*candidates) })
+                .compare("tt0133093", MOVIE, 603)
+
+        assertEquals(true, compare(movie(603)))
+        assertEquals(false, compare(movie(604)))
+        assertEquals(false, compare(series(603)))
+        assertNull(compare(movie(0)))
+        assertNull(compare())
+        assertNull(compare(movie(603), series(603)))
+    }
+
+    @Test
     fun rejectsNonPositiveResultIdsAndNonSuccessfulResponses() {
         val invalidId = FakeSource { _, _ -> success(movie(0)) }
         val failedResponse = FakeSource { _, _ -> TmdbExternalIdResponse(503) }

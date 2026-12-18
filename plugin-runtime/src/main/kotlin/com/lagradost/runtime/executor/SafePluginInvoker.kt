@@ -4,6 +4,8 @@ import com.lagradost.common.logging.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.TimeoutException
@@ -83,6 +85,8 @@ object SafePluginInvoker {
             AppLogger.i(loggerTag, "Completed successfully in ${elapsedMs}ms")
             PluginCallResult.Success(result, elapsedMs)
         } catch (e: TimeoutCancellationException) {
+            // An enclosing caller's deadline is cancellation, not a provider failure.
+            currentCoroutineContext().ensureActive()
             val elapsedMs = System.currentTimeMillis() - startMs
             if (penalizeOnTimeout && resolvedProvider != null) {
                 AppLogger.w(loggerTag, "Timed out: Operation timed out after ${elapsedMs}ms (limit was ${timeoutMs}ms)")

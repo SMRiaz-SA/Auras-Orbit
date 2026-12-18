@@ -1,6 +1,6 @@
 # Release publishing guide
 
-Version 1.0.0.30 is the current source release. Build and verify the release locally before publishing its assets.
+The published baseline is 1.0.0.30. Build and verify the version declared in the source locally before publishing its assets.
 
 ## Prepare
 
@@ -11,12 +11,12 @@ Version 1.0.0.30 is the current source release. Build and verify the release loc
 
 ## Publish the locally verified assets
 
-Create a draft for the existing tag using `gh release create v1.0.0.30 --draft --verify-tag`. Upload the reviewed files with `gh release upload v1.0.0.30 <files>`. The local deliverables output directory is `desktop-app/build/outputs`. The expected files are
+After separate authorization, create a draft for the existing version tag with `gh release create <version-tag> --draft --verify-tag`. Upload the reviewed files with `gh release upload <version-tag> <files>`. The local deliverables output directory is `desktop-app/build/outputs`. For version `<version>`, the expected files are
 
 - `Auras-Orbit-Setup.exe`
-- `Auras-Orbit-Portable-1.0.0.30.zip`
-- `Auras-Orbit-Source-1.0.0.30.zip`
-- `1.0.0.30.apk`
+- `Auras-Orbit-Portable-<version>.zip`
+- `Auras-Orbit-Source-<version>.zip`
+- `<version>.apk`
 - `Auras-Orbit.apk`
 
 Include the reviewed checksum manifest when available. Verify the draft tag target, asset names, sizes and SHA-256 hashes against the local files. Publish the draft after the authorized review. Verify the published release and updater asset names through GitHub.

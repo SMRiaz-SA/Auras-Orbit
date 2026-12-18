@@ -1,11 +1,16 @@
 package com.lagradost.runtime.loader
 
 import com.lagradost.common.logging.AppLogger
+import com.lagradost.common.net.readBoundedBytes
+import com.lagradost.runtime.security.PluginArchiveLimits
 import org.objectweb.asm.*
 import org.objectweb.asm.commons.AdviceAdapter
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.file.FileSystemException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -13,25 +18,68 @@ import java.util.zip.ZipOutputStream
 object PluginBytecodeTransformer {
 
     fun transform(jarFile: File, classLoader: ClassLoader? = null) {
-        val tempFile = File(jarFile.absolutePath + ".tmp")
-        val effectiveLoader = classLoader ?: PluginBytecodeTransformer::class.java.classLoader
+        val target = jarFile.toPath().toAbsolutePath()
+        val tempFile = Files.createTempFile(target.parent, ".orbit-transform-", ".tmp").toFile()
+        try {
+            transformArchive(jarFile, tempFile, classLoader)
+            PluginArchiveLimits.verify(tempFile)
+            // Windows can briefly retain a sharing lock after archive inspection.
+            // Retry only the atomic operation, keeping the original intact on failure.
+            var attempt = 0
+            while (true) {
+                try {
+                    Files.move(tempFile.toPath(), target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                    break
+                } catch (failure: FileSystemException) {
+                    if (!System.getProperty("os.name").startsWith("Windows", ignoreCase = true) || ++attempt >= 5) throw failure
+                    Thread.sleep(50L * attempt)
+                }
+            }
+        } finally {
+            Files.deleteIfExists(tempFile.toPath())
+        }
+    }
 
+    private fun transformArchive(jarFile: File, tempFile: File, classLoader: ClassLoader?) {
+        var totalBytes = 0L
+        var writtenBytes = 0L
+        var count = 0
+        val names = HashSet<String>()
+        fun admitOutput(size: Int) {
+            require(
+                size.toLong() <= 64L * 1024 * 1024 &&
+                    size.toLong() <= 256L * 1024 * 1024 - writtenBytes,
+            ) {
+                "Transformed plugin archive exceeds expanded size limits"
+            }
+            writtenBytes += size
+        }
         ZipInputStream(FileInputStream(jarFile)).use { zis ->
             ZipOutputStream(FileOutputStream(tempFile)).use { zos ->
                 var entry = zis.nextEntry
                 while (entry != null) {
+                    require(++count <= 20_000 && names.add(entry.name)) {
+                        "Too many or duplicate plugin archive entries"
+                    }
+                    require(
+                        entry.name.length in 1..4096 &&
+                            !entry.name.startsWith("/") && !entry.name.startsWith("\\") &&
+                            !Regex("^[A-Za-z]:").containsMatchIn(entry.name) &&
+                            entry.name.split('/', '\\').none { it == ".." },
+                    ) {
+                        "Invalid plugin archive entry path"
+                    }
                     val newEntry = ZipEntry(entry.name)
                     zos.putNextEntry(newEntry)
 
-                    val bytes = zis.readBytes()
+                    val bytes = zis.readBoundedBytes(minOf(64L * 1024 * 1024, 256L * 1024 * 1024 - totalBytes).toInt())
+                    totalBytes += bytes.size
                     if (entry.name.endsWith(".class")) {
                         try {
                             val reader = ClassReader(bytes)
-                            val writer = SafeComputeClassWriter(
-                                reader = null,
-                                flags = ClassWriter.COMPUTE_FRAMES or ClassWriter.COMPUTE_MAXS,
-                                classLoader = effectiveLoader,
-                            )
+                            // Existing control flow is preserved. AdviceAdapter remaps locals in
+                            // expanded frames when guards require temporary argument slots.
+                            val writer = ClassWriter(reader, ClassWriter.COMPUTE_MAXS)
 
                             val visitor = object : ClassVisitor(Opcodes.ASM9, writer) {
                                 private var currentSuperName: String? = null
@@ -57,6 +105,16 @@ object PluginBytecodeTransformer {
                                 ): MethodVisitor {
                                     val mv = super.visitMethod(access, fixMethodName(name), descriptor, signature, exceptions)
                                     return object : AdviceAdapter(Opcodes.ASM9, mv, access, name, descriptor) {
+                                        private val temporaryLocals = mutableSetOf<Int>()
+
+                                        override fun updateNewLocals(newLocals: Array<Any>) {
+                                            // Guard temporaries are dead at every original frame.
+                                            // In particular, exception handlers can be reached before
+                                            // the guarded call initializes those slots.
+                                            temporaryLocals.forEach { slot ->
+                                                if (slot < newLocals.size) newLocals[slot] = Opcodes.TOP
+                                            }
+                                        }
                                         private fun isUIClass(owner: String): Boolean {
                                             return owner.startsWith("android/widget/") ||
                                                 owner.startsWith("android/view/") ||
@@ -112,6 +170,7 @@ object PluginBytecodeTransformer {
                                                 val locals = IntArray(argumentTypes.size)
                                                 for (i in argumentTypes.indices.reversed()) {
                                                     locals[i] = newLocal(argumentTypes[i])
+                                                    temporaryLocals.add(locals[i])
                                                     storeLocal(locals[i], argumentTypes[i])
                                                 }
                                                 if (fileReceiver) {
@@ -395,14 +454,16 @@ object PluginBytecodeTransformer {
                                 }
                             }
 
-                            reader.accept(visitor, ClassReader.SKIP_FRAMES)
-                            zos.write(writer.toByteArray())
+                            reader.accept(visitor, ClassReader.EXPAND_FRAMES)
+                            val transformed = writer.toByteArray()
+                            admitOutput(transformed.size)
+                            zos.write(transformed)
                         } catch (t: Throwable) {
-                            tempFile.delete()
                             AppLogger.e("Plugin Security: Failed to verify and transform bytecode for ${entry.name}: ${t.message}", t)
                             throw SecurityException("Plugin Security: Failed to parse and verify bytecode for ${entry.name}. Unverified or obfuscated bytecode cannot be loaded.", t)
                         }
                     } else {
+                        admitOutput(bytes.size)
                         zos.write(bytes)
                     }
 
@@ -411,8 +472,6 @@ object PluginBytecodeTransformer {
                 }
             }
         }
-        jarFile.delete()
-        tempFile.renameTo(jarFile)
     }
 
     private fun fixMethodName(name: String): String {

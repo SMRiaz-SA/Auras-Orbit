@@ -13,7 +13,6 @@ import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
 import java.io.InputStream
-import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
@@ -27,6 +26,7 @@ class PluginWorkerSession private constructor(
     private val maxStderrBytes: Int,
     private val admission: PluginWorkerCapacity.Permit,
     private val evictIfIdle: (((() -> Unit)) -> Boolean)?,
+    private val access: PluginWorkerSessionAccess?,
 ) : Closeable {
     companion object {
         private val residentSessions = java.util.concurrent.ConcurrentHashMap.newKeySet<PluginWorkerSession>()
@@ -41,33 +41,54 @@ class PluginWorkerSession private constructor(
             maxStderrBytes: Int = 256 * 1024,
             workerKey: String = "default",
             evictIfIdle: (((() -> Unit)) -> Boolean)? = null,
-        ): PluginWorkerSession = withContext(Dispatchers.IO) {
-            require(command.isNotEmpty() && command.all(String::isNotBlank)) { "Worker command must not be empty" }
-            require(maxResponseBytes in 1..MAX_CAPTURE_BYTES) { "Invalid response limit" }
-            require(maxStderrBytes in 1..MAX_CAPTURE_BYTES) { "Invalid stderr capture limit" }
-            require(workingDirectory == null || workingDirectory.isDirectory) { "Worker directory must exist" }
-
-            val admission = PluginWorkerCapacity.acquire(
-                workerKey,
-                if (evictIfIdle == null) {
-                    null
-                } else {
-                    {
-                        residentSessions.sortedBy { it.lastUsedNanos }.firstOrNull { session ->
-                            session.evictIfIdle?.invoke { session.close() } == true
-                        }
-                    }
-                },
-            )
+            access: PluginWorkerSessionAccess? = null,
+        ): PluginWorkerSession {
+            // withContext may discard the completed result on caller cancellation.
+            // Keep ownership until the session has actually crossed that boundary.
+            val launched = java.util.concurrent.atomic.AtomicReference<PluginWorkerSession?>()
             try {
-                val builder = ProcessBuilder(command)
-                if (workingDirectory != null) builder.directory(workingDirectory)
-                builder.environment().putAll(environment)
-                PluginWorkerSession(builder.start(), maxResponseBytes, maxStderrBytes, admission, evictIfIdle).also {
-                    residentSessions.add(it)
+                return withContext(Dispatchers.IO) {
+                    require(command.isNotEmpty() && command.all(String::isNotBlank)) { "Worker command must not be empty" }
+                    require(maxResponseBytes in 1..MAX_CAPTURE_BYTES) { "Invalid response limit" }
+                    require(maxStderrBytes in 1..MAX_CAPTURE_BYTES) { "Invalid stderr capture limit" }
+                    require(workingDirectory == null || workingDirectory.isDirectory) { "Worker directory must exist" }
+
+                    val admission = PluginWorkerCapacity.acquire(
+                        workerKey,
+                        if (evictIfIdle == null) {
+                            null
+                        } else {
+                            {
+                                residentSessions.sortedBy { it.lastUsedNanos }.firstOrNull { session ->
+                                    session.evictIfIdle?.invoke { session.close() } == true
+                                }
+                            }
+                        },
+                    )
+                    var process: Process? = null
+                    try {
+                        val builder = ProcessBuilder(command)
+                        if (workingDirectory != null) builder.directory(workingDirectory)
+                        builder.environment().putAll(environment)
+                        val started = builder.start()
+                        process = started
+                        PluginWorkerSession(started, maxResponseBytes, maxStderrBytes, admission, evictIfIdle, access).also {
+                            launched.set(it)
+                            residentSessions.add(it)
+                        }
+                    } catch (failure: Throwable) {
+                        val session = launched.getAndSet(null)
+                        if (session != null) {
+                            session.close()
+                        } else {
+                            process?.let(PluginWorkerProcess::destroyTree)
+                            admission.close()
+                        }
+                        throw failure
+                    }
                 }
             } catch (failure: Throwable) {
-                admission.close()
+                launched.getAndSet(null)?.close()
                 throw failure
             }
         }
@@ -92,9 +113,6 @@ class PluginWorkerSession private constructor(
 
     val isAlive: Boolean get() = !closed.get() && process.isAlive
 
-    private val stderrText: String
-        get() = synchronized(stderrCapture) { stderrCapture.toString(StandardCharsets.UTF_8).trim() }
-
     /**
      * Sends one size-prefixed request and waits for one size-prefixed response. Each request has
      * its own hard deadline; expiry or cancellation kills this session so its owner can replace it.
@@ -105,14 +123,15 @@ class PluginWorkerSession private constructor(
         onIntermediateFrame: ((ByteArray) -> Boolean)? = null,
         onWorkerRequest: ((ByteArray) -> ByteArray?)? = null,
     ): ByteArray = requestMutex.withLock {
-        require(request.size <= MAX_REQUEST_BYTES) { "Worker request exceeds $MAX_REQUEST_BYTES bytes" }
+        val prepared = access?.prepareRequest(request) ?: request
+        require(prepared.size <= MAX_REQUEST_BYTES) { "Worker request exceeds $MAX_REQUEST_BYTES bytes" }
         require(timeoutMs in 1..PluginWorkerProcess.MAX_TIMEOUT_MS) { "Worker timeout is outside the allowed range" }
         check(isAlive) { "Plugin worker session is not alive" }
 
         val writer = CompletableFuture.runAsync({
             synchronized(outputLock) {
-                output.writeInt(request.size)
-                output.write(request)
+                output.writeInt(prepared.size)
+                output.write(prepared)
                 output.flush()
             }
         }, PluginWorkerProcess.blockingIoExecutor)
@@ -145,7 +164,7 @@ class PluginWorkerSession private constructor(
             close()
             if (stderrExceeded.get()) throw PluginWorkerOutputLimitException("stderr", processId, maxStderrBytes)
             if (failure is EOFException) {
-                throw PluginWorkerExitedException(processId, stderrText, failure)
+                throw PluginWorkerExitedException(processId, "", failure)
             }
             throw unwrap(failure)
         } finally {
@@ -160,6 +179,7 @@ class PluginWorkerSession private constructor(
 
     private fun dispose(graceful: Boolean) {
         if (!closed.compareAndSet(false, true)) return
+        access?.close()
         residentSessions.remove(this)
         if (graceful) {
             runCatching { output.close() }

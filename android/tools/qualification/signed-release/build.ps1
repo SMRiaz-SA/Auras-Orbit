@@ -31,10 +31,12 @@ foreach ($dir in @('performance','ui')) {
     New-Item -ItemType Directory (Join-Path $test $dir) -Force | Out-Null
     Copy-Item -Path (Join-Path $PSScriptRoot "src/$dir/*.java") -Destination (Join-Path $test $dir)
 }
+$releaseLine = Get-Content -LiteralPath (Join-Path $Checkout 'gradle.properties') | Where-Object { $_ -match '^ORBIT_RELEASE_VERSION_NAME=\d+\.\d+\.\d+\.\d+$' }
+if (@($releaseLine).Count -ne 1) { throw 'Exactly one numeric release version is required' }
+$releaseVersion = $releaseLine.Split('=')[1]
 Push-Location $Checkout
 try {
-    & .\gradlew.bat :app:assembleReleaseAndroidTest --offline --no-daemon --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8' '-PORBIT_RELEASE_VERSION_NAME=1.0.0.30'
+    & .\gradlew.bat :app:assembleReleaseAndroidTest --offline --no-daemon --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8' ("-PORBIT_RELEASE_VERSION_NAME=" + $releaseVersion)
     if ($LASTEXITCODE -ne 0) { throw 'Gradle build failed' }
 } finally { Pop-Location }
 Write-Output (Join-Path $Checkout 'app/build/outputs/apk/androidTest/release/app-release-androidTest.apk')
-

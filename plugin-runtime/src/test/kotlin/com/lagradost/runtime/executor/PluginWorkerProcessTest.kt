@@ -22,6 +22,65 @@ private fun fixtureCommand(mode: String, vararg extraArgs: String): List<String>
 
 class PluginWorkerProcessTest {
     @Test
+    fun sessionAccessIsRevokedAndRecreatedOnRestart() = runBlocking {
+        val created = AtomicInteger()
+        val revoked = AtomicInteger()
+        val worker = RestartablePluginWorker(
+            command = { fixtureCommand("framed-echo") },
+            workerKey = "session-access-fixture",
+            sessionAccessFactory = {
+                created.incrementAndGet()
+                object : PluginWorkerSessionAccess {
+                    private val closed = java.util.concurrent.atomic.AtomicBoolean()
+                    override fun prepareRequest(request: ByteArray): ByteArray = request
+                    override fun close() {
+                        if (closed.compareAndSet(false, true)) revoked.incrementAndGet()
+                    }
+                }
+            },
+        )
+        try {
+            worker.request(byteArrayOf(1), 5_000)
+            worker.restart()
+            assertEquals(1, revoked.get())
+            worker.request(byteArrayOf(2), 5_000)
+            assertEquals(2, created.get())
+        } finally {
+            worker.close()
+        }
+        assertEquals(2, revoked.get())
+    }
+
+    @org.junit.jupiter.api.Test
+    fun sameKeyIdleWorkerCanBeReclaimedWhenLaneIsFull() = kotlinx.coroutines.runBlocking {
+        val key = "capacity-reclaim-regression"
+        val permits = List(3) { PluginWorkerCapacity.acquire(key) }
+        try {
+            val replacement = kotlinx.coroutines.withTimeout(2000) {
+                PluginWorkerCapacity.acquire(key) { permits.first().close() }
+            }
+            replacement.close()
+        } finally {
+            permits.forEach { it.close() }
+        }
+    }
+
+    @Test
+    fun closedWorkerCannotRestartOrAcquireNewProcess() = runBlocking {
+        val starts = AtomicInteger()
+        val worker = RestartablePluginWorker(command = {
+            starts.incrementAndGet()
+            fixtureCommand("framed-echo")
+        }, workerKey = "closed-worker-fixture")
+        worker.close()
+        assertFailsWith<IllegalStateException> {
+            worker.request(byteArrayOf(1), 2_000)
+        }
+        assertEquals(0, starts.get())
+        assertEquals(null, worker.processId)
+    }
+
+    @Test
     fun eightInstalledWorkersShareFourResidentSlotsAndRestartAfterEviction() = runBlocking {
         val workers = (1..8).map { index ->
             RestartablePluginWorker(command = { fixtureCommand("framed-echo") }, workerKey = "resident-$index")

@@ -20,6 +20,18 @@ public final class ProviderMediaTypeMapper {
         return supplied;
     }
 
+    /** Only reject explicitly non-media documents; absent, generic, or text manifests
+     * still reach the normal Media3 parser. Never infer playback authority from MIME. */
+    public static boolean isExplicitNonMediaResponse(String contentType) {
+        if (contentType == null) return false;
+        int separator = contentType.indexOf(';');
+        String type = (separator < 0 ? contentType : contentType.substring(0, separator))
+                .trim().toLowerCase(Locale.ROOT);
+        return "text/html".equals(type) || "application/xhtml+xml".equals(type)
+                || "application/json".equals(type) || type.startsWith("application/")
+                && type.endsWith("+json");
+    }
+
     private static String safeMimeType(String value) {
         if (value == null) return "";
         String result = value.trim().toLowerCase(Locale.ROOT);

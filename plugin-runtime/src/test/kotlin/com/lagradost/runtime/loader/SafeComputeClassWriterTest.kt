@@ -13,6 +13,98 @@ import java.util.zip.ZipOutputStream
 
 class SafeComputeClassWriterTest {
 
+    @Test
+    fun guardedFileArgumentsKeepBranchAndHandlerFrames() {
+        val writer = ClassWriter(ClassWriter.COMPUTE_FRAMES)
+        writer.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "test/GuardedPlugin", null, "java/lang/Object", null)
+        val method = writer.visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "compare", "(ZLjava/io/File;Ljava/io/File;)I", null, null)
+        val start = org.objectweb.asm.Label()
+        val end = org.objectweb.asm.Label()
+        val handler = org.objectweb.asm.Label()
+        val other = org.objectweb.asm.Label()
+        method.visitCode()
+        method.visitTryCatchBlock(start, end, handler, "java/lang/RuntimeException")
+        method.visitLabel(start)
+        method.visitVarInsn(Opcodes.ILOAD, 0)
+        method.visitJumpInsn(Opcodes.IFEQ, other)
+        method.visitVarInsn(Opcodes.ALOAD, 1)
+        method.visitVarInsn(Opcodes.ALOAD, 2)
+        method.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/io/File", "compareTo", "(Ljava/io/File;)I", false)
+        method.visitLabel(end)
+        method.visitInsn(Opcodes.IRETURN)
+        method.visitLabel(other)
+        method.visitInsn(Opcodes.ICONST_0)
+        method.visitInsn(Opcodes.IRETURN)
+        method.visitLabel(handler)
+        method.visitInsn(Opcodes.POP)
+        method.visitInsn(Opcodes.ICONST_M1)
+        method.visitInsn(Opcodes.IRETURN)
+        method.visitMaxs(0, 0)
+        method.visitEnd()
+        writer.visitEnd()
+        val archive = File.createTempFile("guarded-plugin", ".jar")
+        try {
+            ZipOutputStream(FileOutputStream(archive)).use {
+                it.putNextEntry(ZipEntry("test/GuardedPlugin.class"))
+                it.write(writer.toByteArray())
+                it.closeEntry()
+            }
+            PluginBytecodeTransformer.transform(archive)
+            val bytes = java.util.zip.ZipFile(archive).use {
+                it.getInputStream(it.getEntry("test/GuardedPlugin.class")).use { stream -> stream.readBytes() }
+            }
+            val loader = object : ClassLoader(javaClass.classLoader) {
+                fun define() = defineClass("test.GuardedPlugin", bytes, 0, bytes.size)
+            }
+            val compare = loader.define().getMethod("compare", Boolean::class.javaPrimitiveType, File::class.java, File::class.java)
+            assertEquals(0, compare.invoke(null, true, File("a"), File("a")))
+            assertEquals(0, compare.invoke(null, false, File("a"), File("b")))
+        } finally {
+            archive.delete()
+        }
+    }
+
+    @Test
+    fun largeBranchingClassKeepsVerifiableFrames() {
+        val writer = ClassWriter(ClassWriter.COMPUTE_FRAMES)
+        writer.visit(Opcodes.V1_8, Opcodes.ACC_PUBLIC, "test/LargePlugin", null, "java/lang/Object", null)
+        repeat(1000) { index ->
+            val method = writer.visitMethod(Opcodes.ACC_PUBLIC or Opcodes.ACC_STATIC, "branch$index", "(Z)I", null, null)
+            val other = org.objectweb.asm.Label()
+            method.visitCode()
+            method.visitVarInsn(Opcodes.ILOAD, 0)
+            method.visitJumpInsn(Opcodes.IFEQ, other)
+            method.visitInsn(Opcodes.ICONST_1)
+            method.visitInsn(Opcodes.IRETURN)
+            method.visitLabel(other)
+            method.visitInsn(Opcodes.ICONST_0)
+            method.visitInsn(Opcodes.IRETURN)
+            method.visitMaxs(0, 0)
+            method.visitEnd()
+        }
+        writer.visitEnd()
+        val archive = File.createTempFile("large-plugin", ".jar")
+        try {
+            ZipOutputStream(FileOutputStream(archive)).use {
+                it.putNextEntry(ZipEntry("test/LargePlugin.class"))
+                it.write(writer.toByteArray())
+                it.closeEntry()
+            }
+            PluginBytecodeTransformer.transform(archive)
+            val bytes = java.util.zip.ZipFile(archive).use {
+                it.getInputStream(it.getEntry("test/LargePlugin.class")).use { stream -> stream.readBytes() }
+            }
+            val loader = object : ClassLoader(javaClass.classLoader) {
+                fun define() = defineClass("test.LargePlugin", bytes, 0, bytes.size)
+            }
+            val type = loader.define()
+            assertEquals(1, type.getMethod("branch999", Boolean::class.javaPrimitiveType).invoke(null, true))
+            assertEquals(0, type.getMethod("branch999", Boolean::class.javaPrimitiveType).invoke(null, false))
+        } finally {
+            archive.delete()
+        }
+    }
+
     private class TestSafeComputeClassWriter : SafeComputeClassWriter() {
         fun resolveCommonSuperClass(type1: String, type2: String): String {
             return getCommonSuperClass(type1, type2)

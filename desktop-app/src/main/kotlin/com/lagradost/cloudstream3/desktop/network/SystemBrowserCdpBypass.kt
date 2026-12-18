@@ -4,6 +4,7 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.common.logging.AppLogger
+import com.lagradost.common.net.readBoundedBytes
 import kotlinx.coroutines.*
 import okhttp3.*
 import java.io.File
@@ -19,6 +20,9 @@ object SystemBrowserCdpBypass {
     private val mapper = jacksonObjectMapper()
     private val client = OkHttpClient.Builder()
         .readTimeout(10, TimeUnit.SECONDS)
+        .proxy(java.net.Proxy.NO_PROXY)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
     private val cdpScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -129,6 +133,21 @@ object SystemBrowserCdpBypass {
         val url: String,
         @com.fasterxml.jackson.annotation.JsonProperty("webSocketDebuggerUrl") val webSocketDebuggerUrl: String? = null,
     )
+
+    /** Only accept page endpoints from the specific loopback debugging listener we launched. */
+    internal fun verifiedPageSocket(url: String?, port: Int): String? {
+        if (url.isNullOrBlank()) return null
+        val uri = try {
+            URI(url)
+        } catch (_: Exception) {
+            return null
+        }
+        return url.takeIf {
+            uri.scheme.equals("ws", ignoreCase = true) && uri.host == "127.0.0.1" &&
+                uri.port == port && uri.rawUserInfo == null && uri.rawQuery == null &&
+                uri.rawFragment == null && uri.rawPath?.startsWith("/devtools/page/") == true
+        }
+    }
 
     data class ClearanceResult(
         val cookies: List<Cookie>,
@@ -481,8 +500,10 @@ object SystemBrowserCdpBypass {
                 val req = Request.Builder().url("http://127.0.0.1:$port/json").build()
                 client.newCall(req).execute().use { response ->
                     if (response.isSuccessful) {
-                        val targets = mapper.readValue<List<CdpTarget>>(response.body.string())
-                        targets.firstOrNull { it.type == "page" }?.webSocketDebuggerUrl?.let { return it }
+                        val targets = mapper.readValue<List<CdpTarget>>(response.body.byteStream().readBoundedBytes(2 * 1024 * 1024))
+                        targets.asSequence().filter { it.type == "page" }
+                            .mapNotNull { verifiedPageSocket(it.webSocketDebuggerUrl, port) }
+                            .firstOrNull()?.let { return it }
                     }
                 }
             } catch (_: Exception) {
@@ -570,13 +591,11 @@ object SystemBrowserCdpBypass {
                 val req = Request.Builder().url("http://127.0.0.1:$port/json").build()
                 client.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        val bodyStr = resp.body.string()
+                        val bodyStr = resp.body.byteStream().readBoundedBytes(2 * 1024 * 1024)
                         val targets = mapper.readValue<List<CdpTarget>>(bodyStr)
-                        val pageTarget = targets.find { it.type == "page" }
-                        if (pageTarget?.webSocketDebuggerUrl != null) {
-                            wsUrl = pageTarget.webSocketDebuggerUrl
-                            break
-                        }
+                        wsUrl = targets.asSequence().filter { it.type == "page" }
+                            .mapNotNull { verifiedPageSocket(it.webSocketDebuggerUrl, port) }.firstOrNull()
+                        if (wsUrl != null) break
                     }
                 }
             } catch (e: Exception) {
@@ -902,11 +921,9 @@ object SystemBrowserCdpBypass {
                 val req = Request.Builder().url("http://127.0.0.1:$port/json").build()
                 client.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        val targets = mapper.readValue<List<CdpTarget>>(resp.body.string())
-                        val pageTarget = targets.find { it.type == "page" && it.webSocketDebuggerUrl != null }
-                        if (pageTarget != null) {
-                            wsUrl = pageTarget.webSocketDebuggerUrl
-                        }
+                        val targets = mapper.readValue<List<CdpTarget>>(resp.body.byteStream().readBoundedBytes(2 * 1024 * 1024))
+                        wsUrl = targets.asSequence().filter { it.type == "page" }
+                            .mapNotNull { verifiedPageSocket(it.webSocketDebuggerUrl, port) }.firstOrNull()
                     }
                 }
                 if (wsUrl != null) break

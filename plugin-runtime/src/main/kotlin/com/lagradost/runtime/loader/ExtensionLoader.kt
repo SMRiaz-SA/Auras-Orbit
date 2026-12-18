@@ -8,19 +8,20 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.plugins.BasePlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.common.logging.AppLogger
+import com.lagradost.common.net.readBoundedBytes
 import java.io.File
 import java.net.URLClassLoader
 import java.util.zip.ZipFile
 
 object ExtensionLoader {
 
-    private const val TRANSFORM_POLICY_ID = "transform-policy-v5"
+    private const val TRANSFORM_POLICY_ID = "transform-policy-v6"
 
     private val mapper = ObjectMapper().registerModule(kotlinModule())
         .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
 
     // Keep track of loaded plugins by absolute path
-    val plugins: MutableMap<String, BasePlugin> = mutableMapOf()
+    val plugins: MutableMap<String, BasePlugin> = java.util.concurrent.ConcurrentHashMap()
     private val internalNamesByPluginPath = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /** Host lifecycle hook for resources owned by a plugin, such as process workers. */
@@ -104,7 +105,11 @@ object ExtensionLoader {
     internal fun isTransformedCacheValid(sourcePluginJar: File, transformedJar: File): Boolean {
         val identityFile = File(transformedJar.path + ".identity")
         return transformedJar.isFile && identityFile.isFile &&
-            runCatching { identityFile.readText() == transformedCacheIdentity(sourcePluginJar, transformedJar) }.getOrDefault(false)
+            identityFile.length() in 1L..256L &&
+            runCatching {
+                identityFile.inputStream().use { it.readBoundedBytes(256) }.toString(Charsets.UTF_8) ==
+                    transformedCacheIdentity(sourcePluginJar, transformedJar)
+            }.getOrDefault(false)
     }
 
     /** Applies the current bytecode policy to a downloaded precompiled JVM sidecar and binds it to both artifacts. */
@@ -121,7 +126,7 @@ object ExtensionLoader {
      * Returns false for native JVM archives or archives without DEX. Failure
      * throws before the caller replaces the currently installed source.
      */
-    fun prepareDexJvmJarIfNeeded(sourcePluginJar: File, stagedJvmJar: File): Boolean {
+    fun prepareDexJvmJarIfNeeded(sourcePluginJar: File, stagedJvmJar: File, cacheDirectory: File? = null): Boolean {
         com.lagradost.runtime.security.PluginArchiveLimits.verify(sourcePluginJar)
         val pluginClass = ZipFile(sourcePluginJar).use { zip ->
             if (zip.entries().asSequence().any { it.name.endsWith(".class") }) return false
@@ -130,7 +135,14 @@ object ExtensionLoader {
                 zip.getInputStream(entry).use { mapper.readValue(it, Map::class.java)["pluginClassName"] as? String }
             }
         }
-        DexConversionWorker.convert(sourcePluginJar, stagedJvmJar)
+        com.lagradost.runtime.security.PluginIsolationPolicy.requireCompatibilityAllowed("Unrestricted DEX conversion")
+        if (cacheDirectory == null) {
+            DexConversionWorker.convert(sourcePluginJar, stagedJvmJar)
+        } else {
+            DexConversionCache.prepare(sourcePluginJar, stagedJvmJar, cacheDirectory, TRANSFORM_POLICY_ID) { output ->
+                pluginClass == null || checkJarHasClass(output, pluginClass)
+            }
+        }
         require(pluginClass == null || checkJarHasClass(stagedJvmJar, pluginClass)) {
             "Converted plugin entry point is missing"
         }
@@ -141,13 +153,16 @@ object ExtensionLoader {
     private fun transformedCacheIdentity(sourcePluginJar: File, transformedJar: File): String =
         "$TRANSFORM_POLICY_ID:${sha256(sourcePluginJar)}:${sha256(transformedJar)}"
 
-    private fun sha256(file: File): String {
+    internal fun sha256(file: File): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
             val buffer = ByteArray(8192)
+            var total = 0L
             while (true) {
                 val read = input.read(buffer)
                 if (read < 0) break
+                require(read > 0 && read <= 256L * 1024 * 1024 - total) { "Plugin digest input exceeds limit or stalled" }
+                total += read
                 digest.update(buffer, 0, read)
             }
         }
@@ -160,6 +175,13 @@ object ExtensionLoader {
         fallbackPluginClassName: String? = null,
         @Suppress("UNUSED_PARAMETER") forceBypassSecurity: Boolean = false,
     ): BasePlugin {
+        val factory = isolatedPluginFactory
+        val interceptor = nativePluginInterceptor
+        if (com.lagradost.runtime.security.PluginIsolationPolicy.requiresExternalWorker) {
+            check(factory != null && interceptor == null) {
+                "Required AppContainer host cannot load plugin code in-process"
+            }
+        }
         if (!jarFile.exists()) {
             throw IllegalArgumentException("Jar file does not exist: ${jarFile.absolutePath}")
         }
@@ -203,7 +225,10 @@ object ExtensionLoader {
             val hasJvmClasses = zip.entries().asSequence().any { it.name.endsWith(".class") }
 
             val hasDexFiles = zip.entries().asSequence().any { DexToJvmTranslator.isDexEntry(it.name) }
-            if (hasJvmClasses) {
+            if (factory != null) {
+                // The worker receives the original archive. Conversion and bytecode
+                // inspection belong inside its isolation boundary.
+            } else if (hasJvmClasses) {
                 val secureJar = if (jarFile.name.endsWith("-secure.jar")) {
                     jarFile
                 } else {
@@ -259,23 +284,20 @@ object ExtensionLoader {
         AppLogger.i("[PluginLoader] Initializing class $pluginClassName from ${jarToLoad.name}")
 
         AppLogger.i("Validating plugin archive ${jarToLoad.name}...")
-        com.lagradost.runtime.security.PluginSecurityVerifier.verifyJar(jarToLoad, finalInternalName)
-
-        // Host-side advisory scan before the plugin is registered or executed.
-        // The worker repeats neither this scan nor its log. Optional dependencies
-        // are not a reason to reject a package that otherwise passes validation.
-        if (isolatedPluginFactory != null) {
-            try {
-                val report = PluginCompatibilityPreflight.inspect(jarToLoad)
-                AppLogger.i("PluginCompatibility", report.diagnostic())
-            } catch (failure: Exception) {
-                if (failure is kotlinx.coroutines.CancellationException) throw failure
-                AppLogger.w("PluginCompatibility", "Advisory scan unavailable: " + PluginFailureDiagnostics.classify(failure).name)
-            }
+        if (factory == null) {
+            com.lagradost.runtime.security.PluginSecurityVerifier.verifyJar(jarToLoad, finalInternalName)
         }
 
-        val nativeIntercept = nativePluginInterceptor?.invoke(pluginClassName)
-        val isolatedIntercept = if (nativeIntercept == null) isolatedPluginFactory?.invoke(jarFile, pluginClassName) else null
+        val nativeIntercept = interceptor?.invoke(pluginClassName)
+        val isolatedIntercept = if (nativeIntercept == null && factory != null) {
+            val handle = factory.invoke(jarFile, pluginClassName)
+            check(handle is IsolatedPluginHandle) {
+                "Plugin worker handle unavailable; refusing in-process fallback"
+            }
+            handle
+        } else {
+            null
+        }
         var providersBeforePluginLoad: List<com.lagradost.cloudstream3.MainAPI> = emptyList()
         var extractorsBeforePluginLoad: List<com.lagradost.cloudstream3.utils.ExtractorApi> = emptyList()
         val pluginInstance: BasePlugin = if (nativeIntercept != null) {
@@ -296,10 +318,13 @@ object ExtensionLoader {
             classLoaders[classLoader] = finalInternalName
             classLoaderToJar[classLoader] = jarFile
             val pluginClass = try {
-                classLoader.loadClass(pluginClassName)
+                classLoader.loadArchiveEntry(pluginClassName).also {
+                    require(it.classLoader === classLoader && BasePlugin::class.java.isAssignableFrom(it)) {
+                        "Plugin entry point must be a BasePlugin class owned by its admitted archive"
+                    }
+                }
             } catch (failure: Throwable) {
-                classLoaders.remove(classLoader)
-                classLoaderToJar.remove(classLoader)
+                discardFailedLoader(classLoader, failure)
                 throw failure
             }
 
@@ -316,8 +341,7 @@ object ExtensionLoader {
             val instance = try {
                 pluginClass.getDeclaredConstructor().newInstance() as BasePlugin
             } catch (failure: Throwable) {
-                classLoaders.remove(classLoader)
-                classLoaderToJar.remove(classLoader)
+                discardFailedLoader(classLoader, failure)
                 throw failure
             }
             classLoaders[classLoader] = finalInternalName
@@ -533,18 +557,31 @@ object ExtensionLoader {
         @Suppress("UNUSED_PARAMETER") forceBypassSecurity: Boolean = false,
     ): BasePlugin {
         val pluginInstance = loadJar(jarFile, fallbackPluginClassName)
-        initializePlugin(pluginInstance)
-        onPluginLoaded?.invoke(jarFile)
-        return pluginInstance
+        return finishInitialization(jarFile, pluginInstance) { initializePlugin(pluginInstance) }
     }
 
     /** Explicit host-owned worker context, without changing the ordinary loader path. */
     @Synchronized
     fun loadAndInitWithContext(jarFile: File, context: android.content.Context): BasePlugin {
         val pluginInstance = loadJar(jarFile, null)
-        initializePluginWithContext(pluginInstance, context)
-        onPluginLoaded?.invoke(jarFile)
-        return pluginInstance
+        return finishInitialization(jarFile, pluginInstance) { initializePluginWithContext(pluginInstance, context) }
+    }
+
+    private fun finishInitialization(jarFile: File, pluginInstance: BasePlugin, initialize: () -> Unit): BasePlugin {
+        try {
+            initialize()
+            onPluginLoaded?.invoke(jarFile)
+            return pluginInstance
+        } catch (failure: Throwable) {
+            if (plugins[jarFile.absolutePath] === pluginInstance) {
+                try {
+                    unloadPlugin(jarFile.absolutePath)
+                } catch (cleanupFailure: Throwable) {
+                    if (cleanupFailure !== failure) failure.addSuppressed(cleanupFailure)
+                }
+            }
+            throw failure
+        }
     }
 
     fun initializePlugin(pluginInstance: BasePlugin) {
@@ -563,6 +600,39 @@ object ExtensionLoader {
             val names = classLoaderToClassNames[loader] ?: emptySet()
             synchronizePluginNetworkClients(loader, names)
         }
+    }
+
+    private fun discardFailedLoader(loader: URLClassLoader, failure: Throwable) {
+        // Remove only registrations whose actual implementation is defined by this loader.
+        // A compatibility plugin can still mutate arbitrary host state; this is not isolation.
+        fun attempt(cleanup: () -> Unit) {
+            try {
+                cleanup()
+            } catch (cleanupFailure: Throwable) {
+                if (cleanupFailure !== failure) failure.addSuppressed(cleanupFailure)
+            }
+        }
+        attempt {
+            synchronized(com.lagradost.cloudstream3.APIHolder.allProviders) {
+                val owned = com.lagradost.cloudstream3.APIHolder.allProviders.filter { it.javaClass.classLoader === loader }
+                owned.forEach { com.lagradost.cloudstream3.APIHolder.removePluginMapping(it) }
+                com.lagradost.cloudstream3.APIHolder.allProviders.removeIf { it.javaClass.classLoader === loader }
+            }
+        }
+        attempt {
+            com.lagradost.cloudstream3.APIHolder.apis.filter { it.javaClass.classLoader === loader }
+                .forEach { com.lagradost.cloudstream3.APIHolder.removePluginMapping(it) }
+        }
+        attempt {
+            synchronized(com.lagradost.cloudstream3.utils.extractorApis) {
+                com.lagradost.cloudstream3.utils.extractorApis.removeIf { it.javaClass.classLoader === loader }
+            }
+        }
+        attempt { com.lagradost.cloudstream3.actions.VideoClickActionHolder.allVideoClickActions.removeIf { it.javaClass.classLoader === loader } }
+        classLoaders.remove(loader)
+        classLoaderToJar.remove(loader)
+        classLoaderToClassNames.remove(loader)
+        attempt { loader.close() }
     }
 
     @Synchronized
@@ -586,10 +656,13 @@ object ExtensionLoader {
 
         val pathsToRemove = setOfNotNull(normPath, absolutePath, canonicalPath, plugin?.filename)
 
-        // Close the ClassLoader to release file locks on Windows
-        val classLoader = plugin?.javaClass?.classLoader
-            ?: classLoaderToJar.entries.firstOrNull { pathsToRemove.contains(it.value.absolutePath) }?.key
-        if (classLoader != null) {
+        // Close only loaders recorded against this archive. A host-side proxy or
+        // native interceptor is defined by the shared application loader, not a plugin loader.
+        val ownedLoaders = classLoaderToJar.entries.filter { (_, file) ->
+            pathsToRemove.contains(file.absolutePath) ||
+                runCatching { pathsToRemove.contains(file.canonicalPath) }.getOrDefault(false)
+        }.map { it.key }
+        for (classLoader in ownedLoaders) {
             classLoaders.remove(classLoader) // Fix Metaspace Leak!
             classLoaderToJar.remove(classLoader)
             classLoaderToClassNames.remove(classLoader)
@@ -746,7 +819,7 @@ object ExtensionLoader {
                     AppLogger.i("Found XML path: $path")
 
                     try {
-                        val bytes = zip.getInputStream(entry).use { it.readBytes() }
+                        val bytes = zip.getInputStream(entry).use { it.readBoundedBytes(2 * 1024 * 1024) }
                         var xmlString = String(bytes, Charsets.UTF_8)
 
                         // Check if it's likely a binary XML (binary XML typically doesn't start with human-readable '<')
@@ -863,7 +936,7 @@ object ExtensionLoader {
                                         order,
                                         element.tagName,
                                     )
-                                    AppLogger.i("Registered XML plugin setting: $finalPrefName -> $key ($type = $defValue)")
+                                    AppLogger.i("Registered XML plugin setting: $finalPrefName -> $key ($type)")
                                 }
                             }
                         }

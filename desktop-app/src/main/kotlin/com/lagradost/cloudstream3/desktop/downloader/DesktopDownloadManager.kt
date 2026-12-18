@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -45,15 +47,85 @@ object DesktopDownloadManager {
             return dir
         }
 
-    val stagingBaseDir: File
-        get() = File(downloadsDir, ".temp").apply { mkdirs() }
+    /** Derive staging from the persisted destination, not the current folder preference. */
+    internal fun stagingDirectoryFor(task: DownloadTask): File? {
+        if (!runCatching { UUID.fromString(task.id).toString() == task.id }.getOrDefault(false)) return null
+        val destination = File(task.filePath)
+        if (!destination.isAbsolute || destination.canonicalFile != destination.absoluteFile) return null
+        val category = if (task.isMovie) {
+            destination.parentFile?.parentFile
+        } else {
+            destination.parentFile?.parentFile?.parentFile
+        }
+        if (category == null || category.name != (if (task.isMovie) "Movies" else "Shows")) return null
+        val root = category.parentFile?.absoluteFile ?: return null
+        if (root.canonicalFile != root) return null
+        val base = File(root, ".temp")
+        val staging = File(base, task.id)
+        // Decline redirected staging directories, including links into a different root.
+        if (base.canonicalFile != base || staging.canonicalFile != staging) return null
+        return staging
+    }
 
-    fun getTaskStagingDir(taskId: String): File {
-        return File(stagingBaseDir, taskId)
+    /** Never follow links or recursively sweep directories with unknown ownership. */
+    private fun cleanTaskStaging(task: DownloadTask): Long {
+        val folder = stagingDirectoryFor(task) ?: return 0L
+        val root = folder.toPath().toAbsolutePath().normalize()
+        if (!Files.isDirectory(root, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
+            root.toRealPath() != root
+        ) {
+            return 0L
+        }
+        var reclaimed = 0L
+        Files.walkFileTree(
+            root,
+            object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+                override fun preVisitDirectory(
+                    dir: java.nio.file.Path,
+                    attrs: java.nio.file.attribute.BasicFileAttributes,
+                ): java.nio.file.FileVisitResult {
+                    return if (dir.toRealPath() == dir && dir.startsWith(root)) {
+                        java.nio.file.FileVisitResult.CONTINUE
+                    } else {
+                        java.nio.file.FileVisitResult.SKIP_SUBTREE
+                    }
+                }
+                override fun visitFile(
+                    file: java.nio.file.Path,
+                    attrs: java.nio.file.attribute.BasicFileAttributes,
+                ): java.nio.file.FileVisitResult {
+                    if (attrs.isRegularFile && file.startsWith(root) && file.toRealPath() == file) {
+                        if (Files.deleteIfExists(file)) reclaimed += attrs.size()
+                    }
+                    return java.nio.file.FileVisitResult.CONTINUE
+                }
+                override fun postVisitDirectory(
+                    dir: java.nio.file.Path,
+                    exc: java.io.IOException?,
+                ): java.nio.file.FileVisitResult {
+                    if (exc != null) throw exc
+                    if (dir.startsWith(root) && dir.toRealPath() == dir) {
+                        try {
+                            Files.deleteIfExists(dir)
+                        } catch (_: java.nio.file.DirectoryNotEmptyException) { }
+                    }
+                    return java.nio.file.FileVisitResult.CONTINUE
+                }
+            },
+        )
+        return reclaimed
     }
 
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val cancelledTasks = ConcurrentHashMap.newKeySet<String>()
+
+    // Reservations are protected by the same monitor as queue admission and dispatch.
+    private val pendingAdmissions = LinkedHashMap<String, DownloadTask>()
+    private val replacementAdmissions = HashMap<String, String>()
+    private val deletingTasks = HashSet<String>()
+    private fun isReserved(taskId: String): Boolean = taskId in deletingTasks || taskId in replacementAdmissions.values
+    private var initialized = false
+    private var bulkCancellation = false
 
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
     val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
@@ -65,7 +137,7 @@ object DesktopDownloadManager {
         loadTasksFromDatabase()
     }
 
-    fun loadTasksFromDatabase() {
+    private fun loadTasksFromDatabase() {
         scope.launch {
             try {
                 val dbTasks = DatabaseFactory.database.cloudstreamDBQueries.selectAllDownloads().executeAsList()
@@ -125,7 +197,10 @@ object DesktopDownloadManager {
                         existsOnDisk = existsOnDisk,
                     )
                 }
-                _tasks.value = list
+                synchronized(this@DesktopDownloadManager) {
+                    _tasks.value = list
+                    initialized = true
+                }
 
                 // Startup orphan cleanup
                 cleanOrphanedTempFiles()
@@ -142,6 +217,7 @@ object DesktopDownloadManager {
 
     @Synchronized
     fun dispatchNextTasks() {
+        if (!initialized || bulkCancellation) return
         val max = getMaxConcurrent()
         // A paused/cancelled job still owns its network and file handles until its
         // finally block runs. Keep that slot occupied until the job actually exits.
@@ -149,12 +225,13 @@ object DesktopDownloadManager {
         val slotsAvailable = (max - activeCount).coerceAtLeast(0)
         if (slotsAvailable <= 0) return
 
-        val queued = _tasks.value.filter { it.status == DownloadStatus.QUEUED }.take(slotsAvailable)
+        val queued = _tasks.value.filter { it.status == DownloadStatus.QUEUED && !activeJobs.containsKey(it.id) && !isReserved(it.id) }.take(slotsAvailable)
         for (task in queued) {
             startDownloadInternal(task.id)
         }
     }
 
+    @Synchronized
     fun enqueue(
         canonicalKey: String,
         showName: String,
@@ -167,38 +244,56 @@ object DesktopDownloadManager {
         link: ExtractorLink,
         apiName: String = "",
     ): String {
-        // Check for existing identical download
-        val existingTask = _tasks.value.find {
-            (it.canonicalKey == canonicalKey || it.showName.equals(showName, ignoreCase = true)) &&
+        if (!initialized) {
+            com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showInfo("Downloads are not ready yet. Please retry.")
+            return ""
+        }
+        val isAdaptive = link.isM3u8 || link.isDash || link.type == ExtractorLinkType.M3U8 || link.type == ExtractorLinkType.DASH ||
+            link.url.contains(".m3u8", ignoreCase = true) || link.url.contains(".mpd", ignoreCase = true)
+        if (isAdaptive) {
+            com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showInfo("Adaptive streams (HLS/DASH) are for live streaming only.")
+            return ""
+        }
+        // Pending database inserts already own a reservation for this provider/work/episode.
+        val existingTask = (pendingAdmissions.values + _tasks.value).find {
+            (
+                (canonicalKey.isNotBlank() && it.canonicalKey == canonicalKey && it.apiName == apiName) ||
+                    (showUrl.isNotBlank() && it.showUrl == showUrl && it.apiName == apiName)
+                ) &&
                 it.season == season && it.episode == episode
         }
         if (existingTask != null) {
+            if (isReserved(existingTask.id)) return existingTask.id
             val dest = File(existingTask.filePath)
             if (existingTask.status == DownloadStatus.COMPLETED && dest.exists() && dest.length() > 0) {
                 com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showInfo("'$showName' is already downloaded.")
                 return existingTask.id
-            } else if (existingTask.status == DownloadStatus.DOWNLOADING || existingTask.status == DownloadStatus.QUEUED) {
+            } else if (existingTask.status == DownloadStatus.DOWNLOADING || existingTask.status == DownloadStatus.QUEUED ||
+                existingTask.status == DownloadStatus.PAUSED || activeJobs.containsKey(existingTask.id)
+            ) {
                 com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showInfo("'$showName' is already in download queue.")
                 return existingTask.id
-            } else {
-                // Stale or failed record - purge old DB entry
-                scope.launch {
-                    try {
-                        DatabaseFactory.database.cloudstreamDBQueries.deleteDownloadTask(existingTask.id)
-                    } catch (_: Exception) {}
-                }
-                _tasks.update { current -> current.filterNot { it.id == existingTask.id } }
             }
+            // Keep a failed/stale record until its replacement is durably admitted.
+            // A failed folder check or insert must not discard the original task.
         }
 
         val id = UUID.randomUUID().toString()
         val isMovie = season == null && episode == null
-        val cleanShow = sanitizeFileName(showName)
+        val cleanShow = sanitizeFileName(showName).take(100).trimEnd('.', ' ').ifBlank { "Untitled" }
+        val downloadRoot = downloadsDir.canonicalFile
         val subDir = if (isMovie) {
-            File(downloadsDir, "Movies/$cleanShow")
+            File(downloadRoot, "Movies/$cleanShow")
         } else {
             val seasonFolder = if (season != null && season > 0) "Season %02d".format(season) else "Season 01"
-            File(downloadsDir, "Shows/$cleanShow/$seasonFolder")
+            File(downloadRoot, "Shows/$cleanShow/$seasonFolder")
+        }
+
+        if (subDir.canonicalFile != subDir.absoluteFile ||
+            !subDir.toPath().startsWith(downloadRoot.toPath())
+        ) {
+            com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showError("The download folder is redirected or unavailable.")
+            return ""
         }
 
         val sanitizedEp = com.lagradost.cloudstream3.desktop.ui.badges.CardTitleSanitizer.sanitizeEpisodeTitle(episodeTitle)
@@ -215,15 +310,9 @@ object DesktopDownloadManager {
             }
         }
 
-        val isAdaptive = link.isM3u8 || link.isDash || link.type == ExtractorLinkType.M3U8 || link.type == ExtractorLinkType.DASH ||
-            link.url.contains(".m3u8", ignoreCase = true) || link.url.contains(".mpd", ignoreCase = true)
-        if (isAdaptive) {
-            com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showInfo("Adaptive streams (HLS/DASH) are for live streaming only.")
-            return ""
-        }
-
         val ext = "mkv"
-        val destinationFile = File(subDir, "$baseName.$ext")
+        // New tasks own distinct paths even for homonymous titles, concurrent admissions and other Orbit instances.
+        val destinationFile = File(subDir, "${baseName.take(120).trimEnd('.', ' ')}-$id.$ext")
 
         val task = DownloadTask(
             id = id,
@@ -242,44 +331,107 @@ object DesktopDownloadManager {
             status = DownloadStatus.QUEUED,
             quality = link.quality,
             apiName = apiName,
-            headers = link.headers,
+            headers = link.headers.toMap(),
             dateAdded = System.currentTimeMillis(),
         )
 
+        pendingAdmissions[id] = task
+        if (existingTask != null) replacementAdmissions[id] = existingTask.id
         scope.launch {
             try {
-                subDir.mkdirs()
-                val headersJson = mapper.writeValueAsString(link.headers)
-                DatabaseFactory.database.cloudstreamDBQueries.insertDownloadTask(
-                    id = task.id,
-                    canonicalKey = task.canonicalKey,
-                    showName = task.showName,
-                    showUrl = task.showUrl,
-                    episodeTitle = task.episodeTitle,
-                    posterUrl = task.posterUrl,
-                    backdropUrl = task.backdropUrl,
-                    season = task.season?.toLong(),
-                    episode = task.episode?.toLong(),
-                    filePath = task.filePath,
-                    streamUrl = task.streamUrl,
-                    totalBytes = 0L,
-                    downloadedBytes = 0L,
-                    status = DownloadStatus.QUEUED.name,
-                    quality = task.quality.toLong(),
-                    apiName = task.apiName,
-                    headersJson = headersJson,
-                    dateAdded = task.dateAdded,
-                    dateCompleted = null,
-                )
-                _tasks.update { it + task }
-                com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showSuccess("Added '${task.displayTitle}' (${link.quality}p) to download queue")
-                dispatchNextTasks()
+                val headersJson = mapper.writeValueAsString(task.headers)
+                synchronized(this@DesktopDownloadManager) {
+                    val admitted = pendingAdmissions[id] ?: return@launch
+                    if (subDir.canonicalFile != subDir.absoluteFile ||
+                        (!subDir.isDirectory && !subDir.mkdirs()) ||
+                        subDir.canonicalFile != subDir.absoluteFile
+                    ) {
+                        throw java.io.IOException("Download folder is unavailable")
+                    }
+                    val queries = DatabaseFactory.database.cloudstreamDBQueries
+                    queries.transaction {
+                        queries.insertDownloadTask(
+                            id = task.id,
+                            canonicalKey = task.canonicalKey,
+                            showName = task.showName,
+                            showUrl = task.showUrl,
+                            episodeTitle = task.episodeTitle,
+                            posterUrl = task.posterUrl,
+                            backdropUrl = task.backdropUrl,
+                            season = task.season?.toLong(),
+                            episode = task.episode?.toLong(),
+                            filePath = task.filePath,
+                            streamUrl = task.streamUrl,
+                            totalBytes = 0L,
+                            downloadedBytes = 0L,
+                            status = admitted.status.name,
+                            quality = task.quality.toLong(),
+                            apiName = task.apiName,
+                            headersJson = headersJson,
+                            dateAdded = task.dateAdded,
+                            dateCompleted = null,
+                        )
+                        replacementAdmissions[id]?.let { queries.deleteDownloadTask(it) }
+                    }
+                    val replaced = replacementAdmissions.remove(id)
+                    _tasks.update { current -> current.filterNot { it.id == replaced } + admitted }
+                    pendingAdmissions.remove(id)
+                    dispatchNextTasks()
+                }
+                com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showSuccess("Added '${task.displayTitle}' (${task.quality}p) to download queue")
             } catch (e: Exception) {
-                AppLogger.e("Failed to enqueue download task: ${e.message}", e)
+                AppLogger.w("Failed to enqueue download task (${e.javaClass.simpleName})")
+                com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showError("Could not save the download to the queue.")
+            } finally {
+                synchronized(this@DesktopDownloadManager) {
+                    pendingAdmissions.remove(id)
+                    replacementAdmissions.remove(id)
+                    dispatchNextTasks()
+                }
             }
         }
 
         return id
+    }
+
+    /** A completed transfer never overwrites an existing destination, even after a folder change. */
+    internal fun publishCompletedFile(
+        part: File,
+        destination: File,
+        commit: (() -> Boolean) -> Boolean = { publish -> publish() },
+    ): Boolean {
+        if (!part.isFile || part.length() <= 0L || destination.exists()) return false
+        var candidate: java.nio.file.Path? = null
+        return try {
+            val target = destination.toPath().toAbsolutePath()
+            if (Files.getFileStore(part.toPath()) == Files.getFileStore(target.parent)) {
+                return commit {
+                    Files.move(part.toPath(), target)
+                    true
+                }
+            }
+            // Staging and destination may be on different volumes. Prepare a complete
+            // sibling before publishing, and keep the original part until publication.
+            val sibling = Files.createTempFile(target.parent, ".orbit-download-", ".part")
+            candidate = sibling
+            Files.copy(part.toPath(), sibling, StandardCopyOption.REPLACE_EXISTING)
+            if (Files.size(sibling) != part.length()) return false
+            if (!commit {
+                    Files.move(sibling, target)
+                    true
+                }
+            ) {
+                return false
+            }
+            // After publication, cleanup failure must not report a failed transfer.
+            runCatching { Files.deleteIfExists(part.toPath()) }
+            true
+        } catch (e: Exception) {
+            AppLogger.e("Failed to publish completed download", e)
+            false
+        } finally {
+            candidate?.let { runCatching { Files.deleteIfExists(it) } }
+        }
     }
 
     fun startDownload(taskId: String) {
@@ -289,13 +441,23 @@ object DesktopDownloadManager {
     @Synchronized
     private fun startDownloadInternal(taskId: String) {
         val currentTask = _tasks.value.find { it.id == taskId } ?: return
-        if (activeJobs.containsKey(taskId)) return
+        if (activeJobs.containsKey(taskId) || isReserved(taskId) || currentTask.status != DownloadStatus.QUEUED) return
 
         cancelledTasks.remove(taskId)
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val destination = File(currentTask.filePath)
-            val stagingDir = getTaskStagingDir(taskId).apply { mkdirs() }
+            if (destination.canonicalFile != destination.absoluteFile) {
+                throw java.io.IOException("Download destination is redirected")
+            }
+            val stagingDir = stagingDirectoryFor(currentTask)
+                ?: throw java.io.IOException("Download staging location is unavailable")
+            if (!stagingDir.isDirectory && !stagingDir.mkdirs()) {
+                throw java.io.IOException("Download staging could not be created")
+            }
+            if (stagingDirectoryFor(currentTask) != stagingDir) {
+                throw java.io.IOException("Download staging location changed")
+            }
             val tempPart = File(stagingDir, "stream.part")
             val streamUrl = currentTask.streamUrl
             val isTorrent = DesktopTorrentEngine.isTorrentLink(
@@ -347,62 +509,51 @@ object DesktopDownloadManager {
                 if (success && !cancelledTasks.contains(taskId)) {
                     if (tempPart.exists() && tempPart.length() > 0L) {
                         destination.parentFile?.mkdirs()
-                        if (destination.exists()) {
-                            destination.delete()
-                        }
-
-                        val moved = if (tempPart.renameTo(destination)) {
-                            true
-                        } else {
-                            try {
-                                tempPart.inputStream().use { input ->
-                                    destination.outputStream().use { output ->
-                                        input.copyTo(output)
-                                    }
+                        val moved = publishCompletedFile(tempPart, destination) { publish ->
+                            // Only the short final move and state transition share the pause/cancel
+                            // monitor; a potentially slow cross-volume copy occurs outside it.
+                            synchronized(this@DesktopDownloadManager) {
+                                val current = _tasks.value.firstOrNull { it.id == taskId }
+                                if (cancelledTasks.contains(taskId) || current == null ||
+                                    current.status != DownloadStatus.DOWNLOADING ||
+                                    current.filePath != currentTask.filePath ||
+                                    destination.canonicalFile != destination.absoluteFile
+                                ) {
+                                    false
+                                } else if (!publish()) {
+                                    false
+                                } else {
+                                    updateTaskCompleted(taskId, destination.length())
+                                    true
                                 }
-                                tempPart.delete()
-                                true
-                            } catch (e: Exception) {
-                                AppLogger.e("Failed to copy completed download to destination: ${e.message}", e)
-                                false
                             }
                         }
 
-                        if (moved && destination.exists() && destination.length() > 0L) {
-                            stagingDir.deleteRecursively()
+                        if (moved) {
+                            runCatching { cleanTaskStaging(currentTask) }
                             val finalSize = destination.length()
-                            updateTaskCompleted(taskId, finalSize)
                             com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showSuccess("Finished download: ${currentTask.displayTitle}")
                             AppLogger.i("DesktopDownloadManager task completed: ${currentTask.displayTitle} ($finalSize bytes)")
-                        } else {
-                            updateTaskStatus(taskId, DownloadStatus.FAILED, "Failed to save file to destination folder")
+                        } else if (failActiveDownload(taskId, "Failed to save file to destination folder")) {
                             com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showError("Failed to save '${currentTask.displayTitle}' to disk.")
                         }
                     } else {
-                        updateTaskStatus(taskId, DownloadStatus.FAILED, "Empty downloaded file")
-                        com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showError("Download failed: empty stream for '${currentTask.displayTitle}'")
+                        if (failActiveDownload(taskId, "Empty downloaded file")) {
+                            com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showError("Download failed: empty stream for '${currentTask.displayTitle}'")
+                        }
                     }
                 } else if (cancelledTasks.contains(taskId)) {
-                    updateTaskStatus(taskId, DownloadStatus.PAUSED)
+                    // pause/cancel/resume owns the status transition; do not overwrite it here.
                 } else {
-                    updateTaskStatus(taskId, DownloadStatus.FAILED, "Download failed")
-                    com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showError("Download failed for '${currentTask.displayTitle}'")
+                    if (failActiveDownload(taskId, "Download failed")) {
+                        com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showError("Download failed for '${currentTask.displayTitle}'")
+                    }
                 }
             } catch (e: CancellationException) {
                 AppLogger.d("Download task $taskId cancelled/paused: ${e.message}")
             } catch (e: Exception) {
-                AppLogger.e("Download error on task $taskId: ${e.message}", e)
-                if (!cancelledTasks.contains(taskId)) {
-                    updateTaskStatus(taskId, DownloadStatus.FAILED, e.message)
-                }
-            } finally {
-                synchronized(this@DesktopDownloadManager) {
-                    cancelledTasks.remove(taskId)
-                    lastDbProgressUpdate.remove(taskId)
-                    activeJobs.remove(taskId)
-                    recalculateTotalSpeed()
-                    dispatchNextTasks()
-                }
+                AppLogger.w("Download error on task $taskId: ${e.javaClass.simpleName}")
+                failActiveDownload(taskId, "Download failed")
             }
         }
 
@@ -411,70 +562,92 @@ object DesktopDownloadManager {
             return
         }
         updateTaskStatus(taskId, DownloadStatus.DOWNLOADING)
+        // Completion runs even if cancellation occurs before the coroutine body starts.
+        job.invokeOnCompletion { failure ->
+            synchronized(this@DesktopDownloadManager) {
+                if (activeJobs.remove(taskId, job)) {
+                    if (failure != null && failure !is CancellationException) {
+                        failActiveDownload(taskId, "Download failed")
+                    }
+                    cancelledTasks.remove(taskId)
+                    lastDbProgressUpdate.remove(taskId)
+                    recalculateTotalSpeed()
+                    dispatchNextTasks()
+                }
+            }
+        }
         job.start()
     }
 
     @Synchronized
+    private fun failActiveDownload(taskId: String, message: String): Boolean {
+        if (cancelledTasks.contains(taskId) || _tasks.value.none {
+                it.id == taskId && it.status == DownloadStatus.DOWNLOADING
+            }
+        ) {
+            return false
+        }
+        updateTaskStatus(taskId, DownloadStatus.FAILED, message)
+        return true
+    }
+
+    @Synchronized
     fun pause(taskId: String) {
+        if (isReserved(taskId)) return
+        pendingAdmissions[taskId]?.let {
+            pendingAdmissions[taskId] = it.copy(status = DownloadStatus.PAUSED)
+            return
+        }
+        if (_tasks.value.none { it.id == taskId && (it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED) }) return
         val activeJob = activeJobs[taskId]
         if (activeJob == null) {
             cancelledTasks.remove(taskId)
         } else {
             cancelledTasks.add(taskId)
-            activeJob.cancel()
         }
-        val task = _tasks.value.find { it.id == taskId }
-        val downloaded = task?.downloadedBytes ?: 0L
-        val total = task?.totalBytes ?: 0L
+        // The completion callback can run synchronously during cancel.
         updateTaskStatus(taskId, DownloadStatus.PAUSED)
-        scope.launch(Dispatchers.IO) {
-            try {
-                DatabaseFactory.database.cloudstreamDBQueries.updateDownloadProgress(
-                    downloadedBytes = downloaded,
-                    totalBytes = total,
-                    status = DownloadStatus.PAUSED.name,
-                    id = taskId,
-                )
-            } catch (e: Exception) {
-                AppLogger.e("Failed to persist download progress on pause: ${e.message}")
-            }
-        }
+        activeJob?.cancel()
         recalculateTotalSpeed()
         dispatchNextTasks()
     }
 
     @Synchronized
     fun resume(taskId: String) {
-        cancelledTasks.remove(taskId)
+        if (isReserved(taskId)) return
+        pendingAdmissions[taskId]?.let {
+            pendingAdmissions[taskId] = it.copy(status = DownloadStatus.QUEUED)
+            return
+        }
+        if (_tasks.value.none { it.id == taskId && it.status in setOf(DownloadStatus.QUEUED, DownloadStatus.PAUSED, DownloadStatus.FAILED) }) return
+        if (!activeJobs.containsKey(taskId)) cancelledTasks.remove(taskId)
         updateTaskStatus(taskId, DownloadStatus.QUEUED)
         dispatchNextTasks()
     }
 
+    @Synchronized
     fun cancel(taskId: String) {
-        cancelAndCleanup(taskId)
+        if (!isReserved(taskId)) cancelAndCleanup(taskId)
     }
 
     @Synchronized
     private fun cancelAndCleanup(taskId: String): Job {
+        if (pendingAdmissions.remove(taskId) != null) return Job().apply { complete() }
+        val task = _tasks.value.find { it.id == taskId } ?: return Job().apply { complete() }
         val activeJob = activeJobs[taskId]
-        if (activeJob == null) {
-            cancelledTasks.remove(taskId)
-        } else {
-            cancelledTasks.add(taskId)
-            activeJob.cancel()
+        if (task.status != DownloadStatus.COMPLETED) {
+            if (activeJob == null) {
+                cancelledTasks.remove(taskId)
+            } else {
+                cancelledTasks.add(taskId)
+            }
+            updateTaskStatus(taskId, DownloadStatus.CANCELLED)
+            activeJob?.cancel()
         }
-        updateTaskStatus(taskId, DownloadStatus.CANCELLED)
-        val task = _tasks.value.find { it.id == taskId }
         val cleanupJob = scope.launch(Dispatchers.IO) {
             activeJob?.join()
             try {
-                getTaskStagingDir(taskId).deleteRecursively()
-                if (task != null) {
-                    val dest = File(task.filePath)
-                    if (dest.exists() && dest.length() == 0L) dest.delete()
-                    File("${task.filePath}.part").delete()
-                    File("${task.filePath}.part.segments").deleteRecursively()
-                }
+                cleanTaskStaging(task)
             } catch (e: Exception) {
                 AppLogger.w("DesktopDownloadManager: Error cleaning files on cancel: ${e.message}")
             }
@@ -485,97 +658,80 @@ object DesktopDownloadManager {
     }
 
     suspend fun delete(taskId: String, deleteFile: Boolean = true): Boolean = withContext(Dispatchers.IO) {
-        cancelAndCleanup(taskId).join()
-        val task = _tasks.value.find { it.id == taskId }
-        var fileDeleted = true
-        if (task != null && deleteFile) {
-            val file = File(task.filePath)
-            val legacyTemp = File("${task.filePath}.part")
-            val legacySegments = File("${task.filePath}.part.segments")
-            try {
-                if (file.exists()) {
-                    val ok = file.delete()
-                    if (!ok && file.exists()) {
-                        fileDeleted = false
-                        AppLogger.w("DesktopDownloadManager: Could not delete ${file.absolutePath}, file may be locked by a video player.")
-                    } else {
-                        cleanEmptyParentDirectories(file.parentFile)
+        val cleanup = synchronized(this@DesktopDownloadManager) {
+            if (isReserved(taskId)) return@withContext false
+            deletingTasks.add(taskId)
+            cancelAndCleanup(taskId)
+        }
+        try {
+            cleanup.join()
+            val task = _tasks.value.find { it.id == taskId }
+            var fileDeleted = true
+            if (task != null && deleteFile && task.status == DownloadStatus.COMPLETED) {
+                val file = File(task.filePath)
+                try {
+                    if (!file.isAbsolute || file.canonicalFile != file.absoluteFile) return@withContext false
+                    if (file.exists()) {
+                        val ok = file.delete()
+                        if (!ok && file.exists()) {
+                            fileDeleted = false
+                            AppLogger.w("DesktopDownloadManager: Could not delete ${file.absolutePath}, file may be locked by a video player.")
+                        }
                     }
+                } catch (e: Exception) {
+                    fileDeleted = false
+                    AppLogger.w("DesktopDownloadManager: Error deleting file: ${e.message}")
                 }
-                if (legacyTemp.exists()) legacyTemp.delete()
-                if (legacySegments.exists()) legacySegments.deleteRecursively()
+            }
+            if (!fileDeleted) return@withContext false
+            // Do not discard the task record when the requested file could not be removed.
+            cancelledTasks.remove(taskId)
+            lastDbProgressUpdate.remove(taskId)
+            try {
+                synchronized(this@DesktopDownloadManager) {
+                    DatabaseFactory.database.cloudstreamDBQueries.deleteDownloadTask(taskId)
+                    _tasks.update { current -> current.filterNot { it.id == taskId } }
+                }
             } catch (e: Exception) {
-                fileDeleted = false
-                AppLogger.w("DesktopDownloadManager: Error deleting file: ${e.message}")
+                AppLogger.w("Failed to delete download task from DB (${e.javaClass.simpleName})")
+                return@withContext false
+            }
+            true
+        } finally {
+            synchronized(this@DesktopDownloadManager) {
+                deletingTasks.remove(taskId)
+                dispatchNextTasks()
             }
         }
-        try {
-            getTaskStagingDir(taskId).deleteRecursively()
-        } catch (_: Exception) {}
-
-        cancelledTasks.remove(taskId)
-        lastDbProgressUpdate.remove(taskId)
-        try {
-            DatabaseFactory.database.cloudstreamDBQueries.deleteDownloadTask(taskId)
-            _tasks.update { current -> current.filterNot { it.id == taskId } }
-            dispatchNextTasks()
-        } catch (e: Exception) {
-            AppLogger.e("Failed to delete download task from DB: ${e.message}")
-        }
-        fileDeleted
-    }
-
-    private fun cleanEmptyParentDirectories(dir: File?) {
-        try {
-            var current = dir
-            val baseDownloads = downloadsDir.canonicalFile
-            while (current != null && current.canonicalFile != baseDownloads && current.canonicalFile.parentFile != null) {
-                val isRootCategory = current.name.equals("Shows", ignoreCase = true) || current.name.equals("Movies", ignoreCase = true)
-                if (isRootCategory) break
-                val contents = current.listFiles()
-                if (contents.isNullOrEmpty()) {
-                    val deleted = current.delete()
-                    if (!deleted) break
-                    current = current.parentFile
-                } else {
-                    break
-                }
-            }
-        } catch (_: Exception) {}
     }
 
     @Synchronized
     fun pauseAll() {
-        val targets = _tasks.value.filter { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED }
-        for (t in targets) {
-            val activeJob = activeJobs[t.id]
-            if (activeJob == null) {
+        pendingAdmissions.replaceAll { _, task -> task.copy(status = DownloadStatus.PAUSED) }
+        val targets = _tasks.value.filter { !isReserved(it.id) && (it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED) }
+        val jobs = targets.mapNotNull { t ->
+            val job = activeJobs[t.id]
+            if (job == null) {
                 cancelledTasks.remove(t.id)
             } else {
                 cancelledTasks.add(t.id)
-                activeJob.cancel()
             }
             updateTaskStatus(t.id, DownloadStatus.PAUSED)
+            job
         }
-        scope.launch(Dispatchers.IO) {
-            for (t in targets) {
-                try {
-                    DatabaseFactory.database.cloudstreamDBQueries.updateDownloadProgress(
-                        downloadedBytes = t.downloadedBytes,
-                        totalBytes = t.totalBytes,
-                        status = DownloadStatus.PAUSED.name,
-                        id = t.id,
-                    )
-                } catch (_: Exception) {}
-            }
-        }
+        // Mark the entire batch before a completion can dispatch another queued job.
+        jobs.forEach { it.cancel() }
+        // updateTaskStatus already persists the latest synchronized state. Never write
+        // an older PAUSED snapshot after a user has resumed or deleted the task.
         recalculateTotalSpeed()
     }
 
+    @Synchronized
     fun resumeAll() {
-        val paused = _tasks.value.filter { it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED }
+        pendingAdmissions.replaceAll { _, task -> task.copy(status = DownloadStatus.QUEUED) }
+        val paused = _tasks.value.filter { !isReserved(it.id) && (it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED) }
         for (t in paused) {
-            cancelledTasks.remove(t.id)
+            if (!activeJobs.containsKey(t.id)) cancelledTasks.remove(t.id)
             updateTaskStatus(t.id, DownloadStatus.QUEUED)
         }
         dispatchNextTasks()
@@ -584,55 +740,28 @@ object DesktopDownloadManager {
     @Synchronized
     fun cancelAll() {
         val activeOrQueued = _tasks.value.filter { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED }
-        for (t in activeOrQueued) {
-            cancel(t.id)
+        pendingAdmissions.clear()
+        bulkCancellation = true
+        try {
+            for (t in activeOrQueued) cancel(t.id)
+        } finally {
+            bulkCancellation = false
+            recalculateTotalSpeed()
+            dispatchNextTasks()
         }
     }
 
+    @Synchronized
     fun cleanOrphanedTempFiles(): Long {
         var reclaimedBytes = 0L
         try {
-            val liveTaskIds = _tasks.value.filter {
-                it.status in listOf(DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED, DownloadStatus.PAUSED, DownloadStatus.FAILED)
-            }.map { it.id }.toSet()
-
-            // 1. Scan .temp directory
-            val tempDir = stagingBaseDir
-            if (tempDir.exists() && tempDir.isDirectory) {
-                tempDir.listFiles()?.forEach { file ->
-                    if (!liveTaskIds.contains(file.name)) {
-                        reclaimedBytes += file.walkTopDown().sumOf { it.length() }
-                        file.deleteRecursively()
-                    }
-                }
-            }
-
-            // 2. Scan legacy dangling .part files and .segments in main downloads directory
-            downloadsDir.walkTopDown().forEach { file ->
-                if (file.isFile && file.name.endsWith(".part", ignoreCase = true)) {
-                    reclaimedBytes += file.length()
-                    file.delete()
-                } else if (file.isDirectory && file.name.endsWith(".segments", ignoreCase = true)) {
-                    reclaimedBytes += file.walkTopDown().sumOf { it.length() }
-                    file.deleteRecursively()
-                }
-            }
-
-            // 3. Scan and prune empty show/movie folders
-            listOf(File(downloadsDir, "Shows"), File(downloadsDir, "Movies")).forEach { root ->
-                if (root.exists() && root.isDirectory) {
-                    root.listFiles()?.forEach { showDir ->
-                        if (showDir.isDirectory) {
-                            showDir.listFiles()?.forEach { seasonDir ->
-                                if (seasonDir.isDirectory && seasonDir.listFiles().isNullOrEmpty()) {
-                                    seasonDir.delete()
-                                }
-                            }
-                            if (showDir.listFiles().isNullOrEmpty()) {
-                                showDir.delete()
-                            }
-                        }
-                    }
+            // Only a persisted terminal task establishes ownership of its staging directory.
+            // Untracked or legacy partials are preserved for manual recovery.
+            for (task in _tasks.value) {
+                if (task.id !in activeJobs.keys && !isReserved(task.id) &&
+                    task.status in setOf(DownloadStatus.COMPLETED, DownloadStatus.CANCELLED)
+                ) {
+                    reclaimedBytes += runCatching { cleanTaskStaging(task) }.getOrDefault(0L)
                 }
             }
 
@@ -645,7 +774,9 @@ object DesktopDownloadManager {
 
     private val lastDbProgressUpdate = ConcurrentHashMap<String, Long>()
 
+    @Synchronized
     private fun updateProgress(taskId: String, downloaded: Long, total: Long, speed: Long) {
+        if (cancelledTasks.contains(taskId) || _tasks.value.none { it.id == taskId && it.status == DownloadStatus.DOWNLOADING }) return
         _tasks.update { current ->
             current.map { t ->
                 if (t.id == taskId) {
@@ -668,42 +799,30 @@ object DesktopDownloadManager {
         val lastUpdate = lastDbProgressUpdate[taskId] ?: 0L
         if (now - lastUpdate > 3000L) {
             lastDbProgressUpdate[taskId] = now
-            scope.launch(Dispatchers.IO) {
-                try {
-                    DatabaseFactory.database.cloudstreamDBQueries.updateDownloadProgress(
-                        downloadedBytes = downloaded,
-                        totalBytes = total,
-                        status = DownloadStatus.DOWNLOADING.name,
-                        id = taskId,
-                    )
-                } catch (_: Exception) {}
-            }
+            scope.launch(Dispatchers.IO) { persistLatestTask(taskId) }
         }
     }
 
+    @Synchronized
     private fun updateTaskStatus(taskId: String, status: DownloadStatus, error: String? = null) {
         _tasks.update { current ->
             current.map { t ->
                 if (t.id == taskId) {
-                    t.copy(status = status, speedBytesSec = 0L, errorMessage = error)
+                    t.copy(
+                        status = status,
+                        speedBytesSec = 0L,
+                        errorMessage = error,
+                        dateCompleted = if (status == DownloadStatus.COMPLETED) t.dateCompleted else null,
+                    )
                 } else {
                     t
                 }
             }
         }
-        scope.launch {
-            try {
-                DatabaseFactory.database.cloudstreamDBQueries.updateDownloadStatus(
-                    status = status.name,
-                    dateCompleted = if (status == DownloadStatus.COMPLETED) System.currentTimeMillis() else null,
-                    id = taskId,
-                )
-            } catch (e: Exception) {
-                AppLogger.e("Failed to update download status: ${e.message}")
-            }
-        }
+        scope.launch(Dispatchers.IO) { persistLatestTask(taskId) }
     }
 
+    @Synchronized
     private fun updateTaskCompleted(taskId: String, finalSize: Long) {
         _tasks.update { current ->
             current.map { t ->
@@ -721,17 +840,31 @@ object DesktopDownloadManager {
                 }
             }
         }
-        scope.launch {
-            try {
-                DatabaseFactory.database.cloudstreamDBQueries.updateDownloadProgress(
-                    downloadedBytes = finalSize,
-                    totalBytes = finalSize,
-                    status = DownloadStatus.COMPLETED.name,
+        scope.launch(Dispatchers.IO) { persistLatestTask(taskId) }
+    }
+
+    /** Async writes persist the latest snapshot under the same monitor as state mutations.
+     * A delayed progress write therefore cannot restore DOWNLOADING after completion or pause. */
+    @Synchronized
+    private fun persistLatestTask(taskId: String) {
+        val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
+        try {
+            val queries = DatabaseFactory.database.cloudstreamDBQueries
+            queries.transaction {
+                queries.updateDownloadProgress(
+                    downloadedBytes = task.downloadedBytes,
+                    totalBytes = task.totalBytes,
+                    status = task.status.name,
                     id = taskId,
                 )
-            } catch (e: Exception) {
-                AppLogger.e("Failed to mark download completed in DB: ${e.message}")
+                queries.updateDownloadStatus(
+                    status = task.status.name,
+                    dateCompleted = task.dateCompleted,
+                    id = taskId,
+                )
             }
+        } catch (e: Exception) {
+            AppLogger.e("Failed to persist download state", e)
         }
     }
 

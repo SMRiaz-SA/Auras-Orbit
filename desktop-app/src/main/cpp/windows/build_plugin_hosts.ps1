@@ -22,7 +22,7 @@ New-Item -ItemType Directory -Path $stage | Out-Null
 try {
     & $compiler -std=c++17 -O2 -static-libgcc -static-libstdc++ "-I$sdk/include" (Join-Path $source 'plugin_inline_browser_host.cpp') -o (Join-Path $stage 'OrbitInlineBrowserHost.exe') -lole32 -loleaut32 -lshlwapi -luuid -luser32
     if ($LASTEXITCODE -ne 0) { throw 'Plugin browser compilation failed.' }
-    & $compiler -std=c++17 -municode -O2 -static-libgcc -static-libstdc++ (Join-Path $source 'orbit_worker_host.cpp') -o (Join-Path $stage 'OrbitWorkerHost.exe')
+    & $compiler -std=c++17 -municode -O2 -static-libgcc -static-libstdc++ (Join-Path $source 'orbit_worker_host.cpp') -o (Join-Path $stage 'OrbitWorkerHost.exe') -ladvapi32
     if ($LASTEXITCODE -ne 0) { throw 'Worker host compilation failed.' }
     Copy-Item -LiteralPath $loader -Destination $stage
     foreach ($name in @('OrbitInlineBrowserHost.exe','OrbitWorkerHost.exe','WebView2Loader.dll')) {

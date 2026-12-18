@@ -1130,6 +1130,7 @@ public final class OrbitCs3HostServices {
 
     /** Called by the binary BasePlugin facade while its load callback is running. */
     public static void registerMainAPI(BasePlugin owner, MainAPI provider) {
+        if (IsolatedPluginRegistration.captureProvider(owner, provider)) return;
         LoadTransaction transaction = requireCurrent(owner);
         if (provider == null) throw new IllegalArgumentException("A MainAPI provider cannot be null.");
         transaction.services.stageProvider(transaction, provider);
@@ -1138,6 +1139,7 @@ public final class OrbitCs3HostServices {
 
     /** Called by the binary BasePlugin facade while its load callback is running. */
     public static void registerExtractorAPI(BasePlugin owner, ExtractorApi extractor) {
+        if (IsolatedPluginRegistration.rejectUnsupported(owner)) return;
         LoadTransaction transaction = requireCurrent(owner);
         if (extractor == null) throw new IllegalArgumentException("An ExtractorApi cannot be null.");
         transaction.services.stageExtractor(transaction, extractor);
@@ -1146,6 +1148,7 @@ public final class OrbitCs3HostServices {
 
     /** Called by the plugin facade while its transaction is open. */
     public static void registerVideoClickAction(Plugin owner, VideoClickAction action) {
+        if (IsolatedPluginRegistration.rejectUnsupported(owner)) return;
         LoadTransaction transaction = requireCurrent(owner);
         if (action == null) throw new IllegalArgumentException("A VideoClickAction cannot be null.");
         transaction.services.stageVideoClickAction(transaction, action);

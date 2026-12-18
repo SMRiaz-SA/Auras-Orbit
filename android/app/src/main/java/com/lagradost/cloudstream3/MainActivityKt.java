@@ -132,6 +132,37 @@ public final class MainActivityKt {
         insecureApp = Objects.requireNonNull(value, "insecureApp");
     }
 
+    /** Fresh transport for a host-owned public-HTTPS isolated capability. No ambient state. */
+    public static OkHttpClient newIsolatedCapabilityClient() {
+        return new OkHttpClient.Builder()
+                .dns(BOUNDED_PUBLIC_DNS)
+                .proxy(Proxy.NO_PROXY)
+                .cookieJar(CookieJar.NO_COOKIES)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .retryOnConnectionFailure(false)
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .writeTimeout(5, TimeUnit.SECONDS)
+                .callTimeout(10, TimeUnit.SECONDS)
+                .addInterceptor(new RequestBoundsInterceptor())
+                .build();
+    }
+
+    /** Installed only inside the isolated worker before any plugin class is initialized. */
+    public static void installIsolatedBrokerTransport(Interceptor capability) {
+        Requests requests = new Requests();
+        requests.setBaseClient(new OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
+                .cookieJar(CookieJar.NO_COOKIES)
+                .followRedirects(false).followSslRedirects(false)
+                .addInterceptor(Objects.requireNonNull(capability)).build());
+        requests.setDefaultHeaders(Collections.singletonMap("user-agent", MainAPIKt.USER_AGENT));
+        requests.setResponseParser(com.lagradost.cloudstream3.network.OrbitCs3ResponseParser.INSTANCE);
+        requests.setDefaultTimeOut(10L);
+        app = requests;
+        insecureApp = requests;
+    }
+
     private static Requests createDefaultRequests(boolean ignoreCertificateErrors) {
         OkHttpClient.Builder builder = new OkHttpClient.Builder()
                 .dns(BOUNDED_PUBLIC_DNS)

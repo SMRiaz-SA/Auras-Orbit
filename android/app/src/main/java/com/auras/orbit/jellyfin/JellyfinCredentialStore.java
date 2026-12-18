@@ -35,6 +35,7 @@ public final class JellyfinCredentialStore {
     private static final int GCM_TAG_BITS = 128;
     private static final int IV_BYTES = 12;
 
+    private static final Object STORE_LOCK = new Object();
     private final SharedPreferences preferences;
 
     public JellyfinCredentialStore(Context context) {
@@ -42,7 +43,11 @@ public final class JellyfinCredentialStore {
                 .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    public synchronized void save(Connection connection) throws IOException {
+    public void save(Connection connection) throws IOException {
+        synchronized (STORE_LOCK) { saveLocked(connection); }
+    }
+
+    private void saveLocked(Connection connection) throws IOException {
         if (connection == null || isBlank(connection.serverUrl) || isBlank(connection.userId)
                 || isBlank(connection.deviceId) || isBlank(connection.accessToken)) {
             throw new IOException("A complete authenticated Jellyfin connection is required.");
@@ -86,7 +91,11 @@ public final class JellyfinCredentialStore {
     }
 
     /** Returns null when disconnected. Decryption errors are surfaced without deleting the blob. */
-    public synchronized Connection load() throws IOException {
+    public Connection load() throws IOException {
+        synchronized (STORE_LOCK) { return loadLocked(); }
+    }
+
+    private Connection loadLocked() throws IOException {
         String encodedIv = preferences.getString(IV, null);
         String encodedCiphertext = preferences.getString(CIPHERTEXT, null);
         if (isBlank(encodedIv) && isBlank(encodedCiphertext)) return null;
@@ -130,7 +139,11 @@ public final class JellyfinCredentialStore {
      * Clears this device's encrypted connection and rotates away its Keystore key. This is local
      * sign-out; it does not revoke the corresponding token in Jellyfin server administration.
      */
-    public synchronized void disconnect() throws IOException {
+    public void disconnect() throws IOException {
+        synchronized (STORE_LOCK) { disconnectLocked(); }
+    }
+
+    private void disconnectLocked() throws IOException {
         if (!preferences.edit().remove(IV).remove(CIPHERTEXT).commit()) {
             throw new IOException("Could not clear the saved Jellyfin connection.");
         }

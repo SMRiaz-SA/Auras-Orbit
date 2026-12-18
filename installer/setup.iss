@@ -1,5 +1,8 @@
 [Setup]
 #include "..\desktop-app\build\generated\installer\version.iss"
+#ifndef AppImageDir
+  #define AppImageDir "..\desktop-app\build\compose\binaries\main\app\Auras-Orbit"
+#endif
 AppId={{C626E83F-8C3A-4D78-B5B3-FA19FE223E0C}}
 AppName=Auras Orbit
 AppVersion={#AppVersion}
@@ -33,7 +36,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 ; Copy all files and folders from the AppImage output
-Source: "..\desktop-app\build\compose\binaries\main\app\Auras-Orbit\*"; DestDir: "{app}"; Excludes: "AurasOrbitData\*,data\*,shared_prefs\*,profiles\*,Extensions\*,logs\*,downloads\*,settings.json,auth_tokens*,tracker_credentials*,*.db,*.db-shm,*.db-wal,*.sqlite,*.sqlite3"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#AppImageDir}\*"; DestDir: "{app}"; Excludes: "portable.txt,AurasOrbitData\*,data\*,shared_prefs\*,profiles\*,Extensions\*,logs\*,downloads\*,settings.json,auth_tokens*,tracker_credentials*,*.db,*.db-shm,*.db-wal,*.sqlite,*.sqlite3"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\Auras Orbit"; Filename: "{app}\Auras-Orbit.exe"

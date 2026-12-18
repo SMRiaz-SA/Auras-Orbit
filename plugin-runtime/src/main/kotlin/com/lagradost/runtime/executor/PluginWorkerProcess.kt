@@ -2,6 +2,7 @@ package com.lagradost.runtime.executor
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -92,16 +93,16 @@ object PluginWorkerProcess {
             }, blockingIoExecutor)
             requestWriter = writer
 
-            if (!worker.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+            if (!runInterruptible { worker.waitFor(timeoutMs, TimeUnit.MILLISECONDS) }) {
                 destroyTree(worker)
                 throw PluginWorkerTimeoutException(workerId, timeoutMs)
             }
 
-            val stdout = stdoutDrain.get(2, TimeUnit.SECONDS)
-            val stderr = stderrDrain.get(2, TimeUnit.SECONDS)
+            val stdout = runInterruptible { requireNotNull(stdoutDrain).get(2, TimeUnit.SECONDS) }
+            val stderr = runInterruptible { requireNotNull(stderrDrain).get(2, TimeUnit.SECONDS) }
             if (stdout.exceededLimit) throw PluginWorkerOutputLimitException("stdout", workerId, maxStdoutBytes)
             if (stderr.exceededLimit) throw PluginWorkerOutputLimitException("stderr", workerId, maxStderrBytes)
-            writer.get(2, TimeUnit.SECONDS)
+            runInterruptible { writer.get(2, TimeUnit.SECONDS) }
 
             PluginWorkerResult(
                 exitCode = worker.exitValue(),
@@ -191,7 +192,14 @@ internal object PluginWorkerCapacity {
         }
         var laneAcquired = false
         try {
-            lane.admission.acquire()
+            if (reclaimIdle == null) {
+                lane.admission.acquire()
+            } else {
+                while (!lane.admission.tryAcquire()) {
+                    reclaimIdle()
+                    kotlinx.coroutines.delay(25)
+                }
+            }
             laneAcquired = true
             if (reclaimIdle == null) {
                 total.acquire()

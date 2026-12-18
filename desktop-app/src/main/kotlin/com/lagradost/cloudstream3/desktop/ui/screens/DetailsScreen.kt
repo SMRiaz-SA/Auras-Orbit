@@ -526,7 +526,7 @@ fun DetailsContent(
                         },
                         onActorClick = { actor ->
                             val searchName = actor.voiceActor?.name?.takeIf { it.isNotBlank() } ?: actor.actor.name
-                            onNavigate(Config.Person(name = searchName, image = actor.actor.image, tmdbId = null))
+                            onNavigate(Config.Person(name = searchName, image = actor.actor.image, tmdbId = com.lagradost.cloudstream3.desktop.ui.screens.details.TmdbCastIdentity.personId(actor)))
                         },
                         onTrailerClick = { url ->
                             val trailer = uiState?.enrichedTrailers?.find { it.url == url }
@@ -584,7 +584,7 @@ fun DetailsContent(
                                         uiState = uiState,
                                         onActorClick = { actor ->
                                             val searchName = actor.voiceActor?.name?.takeIf { it.isNotBlank() } ?: actor.actor.name
-                                            onNavigate(Config.Person(name = searchName, image = actor.actor.image, tmdbId = null))
+                                            onNavigate(Config.Person(name = searchName, image = actor.actor.image, tmdbId = com.lagradost.cloudstream3.desktop.ui.screens.details.TmdbCastIdentity.personId(actor)))
                                         },
                                         onNavigate = onNavigate,
                                         horizontalPadding = hPadding,

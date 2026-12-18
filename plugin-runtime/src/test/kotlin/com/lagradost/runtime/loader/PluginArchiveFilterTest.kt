@@ -8,6 +8,36 @@ import kotlin.test.assertTrue
 
 class PluginArchiveFilterTest {
     @Test
+    fun archiveRejectsAmbiguousAndUnsafeWindowsPaths() {
+        val file = Files.createTempFile("orbit-archive-path-", ".jar").toFile()
+        try {
+            fun write(vararg names: String) {
+                java.util.zip.ZipOutputStream(file.outputStream()).use { zip ->
+                    for (name in names) {
+                        zip.putNextEntry(java.util.zip.ZipEntry(name))
+                        if (!name.endsWith("/")) zip.write(byteArrayOf(1))
+                        zip.closeEntry()
+                    }
+                }
+            }
+            write("META-INF/", "META-INF/MANIFEST.MF", "fixture/Provider.class")
+            com.lagradost.runtime.security.PluginArchiveLimits.verify(file)
+            for (name in listOf("a/../b", "a//b", "a/./b", "a/b. ", "C:/b", "a/b:stream")) {
+                write(name)
+                kotlin.test.assertFailsWith<IllegalArgumentException> {
+                    com.lagradost.runtime.security.PluginArchiveLimits.verify(file)
+                }
+            }
+            write("fixture/Provider.class", "FIXTURE/provider.class")
+            kotlin.test.assertFailsWith<IllegalArgumentException> {
+                com.lagradost.runtime.security.PluginArchiveLimits.verify(file)
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun sourceScansExcludeGeneratedSecureAndJvmSidecars() {
         val directory = Files.createTempDirectory("plugin-archive-filter-").toFile()
         try {

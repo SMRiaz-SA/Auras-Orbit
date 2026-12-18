@@ -1,6 +1,5 @@
 package com.lagradost.cloudstream3.desktop.player
 
-import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge
 import com.lagradost.cloudstream3.desktop.player.ytdl.DesktopYtDlpBinary
 import com.lagradost.cloudstream3.desktop.ui.screens.player.PlayerState
@@ -125,6 +124,7 @@ class DesktopMpvEngine(
             return handle
         } catch (e: Throwable) {
             AppLogger.e("DesktopMpvEngine", "Exception during MPV creation: ${e.message}", e)
+            destroy()
             onPlaybackError("MPV Engine error: ${e.message}")
             return null
         }
@@ -689,36 +689,6 @@ class DesktopMpvEngine(
         }
     }
 
-    fun loadFile(
-        url: String,
-        startPositionMs: Long = 0,
-        headers: Map<String, String>? = null,
-        subtitles: List<SubtitleFile> = emptyList(),
-    ) {
-        scope.launch(Dispatchers.IO) {
-            waitingForTimePosReset = true
-            hasEverPlayed = false
-
-            headers?.forEach { (key, value) ->
-                setPropertyString("http-header-fields", "$key: $value")
-            }
-
-            if (startPositionMs > 0) {
-                setPropertyString("start", "${startPositionMs / 1000.0}")
-            }
-
-            val command = "loadfile \"$url\" replace"
-            executeCommand(command)
-
-            subtitles.forEach { sub ->
-                if (sub.url.isNotBlank()) {
-                    val subCommand = "sub-add \"${sub.url}\" auto \"${sub.lang}\""
-                    executeCommand(subCommand)
-                }
-            }
-        }
-    }
-
     fun seekTo(positionMs: Long) {
         scope.launch(Dispatchers.IO) {
             val sec = (positionMs / 1000.0).toString()
@@ -793,7 +763,7 @@ class DesktopMpvEngine(
 
         // Clear C++ sync pointer first so it never polls a destroyed handle
         try {
-            NativePlayerBridge.stopMpvSync()
+            if (handle != null) NativePlayerBridge.stopMpvSyncForHandle(com.sun.jna.Pointer.nativeValue(handle))
         } catch (e: Throwable) {
             AppLogger.w("DesktopMpvEngine", "Error stopping WebView sync: ${e.message}")
         }

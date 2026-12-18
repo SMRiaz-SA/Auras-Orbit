@@ -12,6 +12,8 @@ public final class ProviderSubtitleCandidate {
     public final String language;
     public final String uri;
     public final String mimeType;
+    /** Empty for video-wide callbacks, otherwise the exact provider link ID. */
+    public final String ownerLinkId;
     public final Map<String, String> headers;
 
     public ProviderSubtitleCandidate(String id, String language, String uri, Map<String, String> headers) {
@@ -20,6 +22,13 @@ public final class ProviderSubtitleCandidate {
 
     public ProviderSubtitleCandidate(String id, String language, String uri,
             Map<String, String> headers, String mimeType) {
+        this(id, language, uri, headers, mimeType, "");
+    }
+
+    public ProviderSubtitleCandidate(String id, String language, String uri,
+            Map<String, String> headers, String mimeType, String ownerLinkId) {
+        this.ownerLinkId = ownerLinkId == null || ownerLinkId.isEmpty() ? ""
+                : required(ownerLinkId, "subtitle owner link", 4096);
         this.id = required(id, "subtitle id", 160);
         this.language = language == null ? "" : (language.length() > 32
                 ? language.substring(0, 32) : language).trim();

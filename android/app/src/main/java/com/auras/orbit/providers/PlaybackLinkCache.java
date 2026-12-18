@@ -61,7 +61,7 @@ public final class PlaybackLinkCache {
             weight += 512L + chars(link.id, link.name, link.source, link.uri, link.referer,
                     link.type, link.mimeType, link.extractorData, link.unavailableReason)
                     + headers(link.headers);
-            signed |= link.uri.contains("?") || !link.headers.isEmpty();
+            signed |= link.uri.contains("?") || !link.headers.isEmpty() || !link.referer.isEmpty();
             for (ProviderLinkCandidate.AudioTrackCandidate track : link.audioTracks) {
                 weight += 256L + chars(track.id, track.uri) + headers(track.headers);
                 signed |= track.uri.contains("?") || !track.headers.isEmpty();
@@ -70,20 +70,21 @@ public final class PlaybackLinkCache {
         }
         for (ProviderSubtitleCandidate sub : result.subtitles) {
             if (sub == null) return;
-            weight += 256L + chars(sub.id, sub.language, sub.uri, sub.mimeType) + headers(sub.headers);
+            weight += 256L + chars(sub.id, sub.language, sub.uri, sub.mimeType, sub.ownerLinkId) + headers(sub.headers);
             signed |= sub.uri.contains("?") || !sub.headers.isEmpty();
             if (weight > MAX_BYTES) return;
         }
         if (weight > MAX_BYTES) return;
         Key key = new Key(provider, profile, payload);
         Entry prior = entries.get(key);
-        if (prior != null && prior.complete && !complete) return;
+        boolean actuallyComplete = complete && result.resolved;
+        if (prior != null && prior.complete && !actuallyComplete) return;
         remove(key);
         // Token-bearing sources have a shorter conservative lifetime.
         long ttl = signed ? 60_000L : TTL_MS;
-        ProviderLinkResult frozen = new ProviderLinkResult(complete && result.resolved,
+        ProviderLinkResult frozen = new ProviderLinkResult(actuallyComplete,
                 result.links, result.subtitles, result.diagnostic, null, result.rejectedSubtitleCount);
-        entries.put(key, new Entry(frozen, complete && result.resolved, now + ttl, weight));
+        entries.put(key, new Entry(frozen, actuallyComplete, now + ttl, weight));
         bytes += weight;
         while (entries.size() > MAX_ENTRIES || bytes > MAX_BYTES) {
             remove(entries.keySet().iterator().next());

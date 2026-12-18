@@ -58,6 +58,78 @@ class ExtensionLoaderIdentityTest {
         }
     }
 
+    @Test
+    fun configuredWorkerFactoryCannotFallBackToHostExecution() {
+        val directory = Files.createTempDirectory("plugin-no-host-fallback-").toFile()
+        val archive = directory.resolve("fixture.jar")
+        val previousFactory = ExtensionLoader.isolatedPluginFactory
+        try {
+            writePluginArchive(archive)
+            ExtensionLoader.isolatedPluginFactory = { _, _ -> null }
+            val failure = assertFailsWith<IllegalStateException> {
+                ExtensionLoader.loadAndInit(archive)
+            }
+            assertTrue(failure.message.orEmpty().contains("refusing in-process fallback"))
+            assertFalse(directory.listFiles().orEmpty().any { it.name.endsWith("-secure.jar") })
+            assertFalse(directory.listFiles().orEmpty().any { it.name.endsWith("-jvm.jar") })
+            assertFalse(ExtensionLoader.isPluginLoaded(archive.absolutePath))
+        } finally {
+            ExtensionLoader.unloadPlugin(archive.absolutePath)
+            ExtensionLoader.isolatedPluginFactory = previousFactory
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun registrationCallbackFailureRemovesNewHandleAndPreservesOriginalFailure() {
+        val directory = Files.createTempDirectory("plugin-failed-registration-").toFile()
+        val archive = directory.resolve("fixture.jar")
+        val previousFactory = ExtensionLoader.isolatedPluginFactory
+        val previousOnLoaded = ExtensionLoader.onPluginLoaded
+        val previousOnUnloaded = ExtensionLoader.onPluginUnloaded
+        var unloads = 0
+        val expected = IllegalStateException("synthetic worker bootstrap failure")
+        try {
+            writePluginArchive(archive)
+            ExtensionLoader.isolatedPluginFactory = { _, _ -> IsolatedFixturePlugin() }
+            ExtensionLoader.onPluginLoaded = { throw expected }
+            ExtensionLoader.onPluginUnloaded = { unloads++ }
+            val actual = assertFailsWith<IllegalStateException> { ExtensionLoader.loadAndInit(archive) }
+            assertTrue(actual === expected)
+            assertEquals(1, unloads)
+            assertFalse(ExtensionLoader.isPluginLoaded(archive.absolutePath))
+            assertEquals(null, ExtensionLoader.getLoadedPluginPath("shared.plugin"))
+        } finally {
+            ExtensionLoader.onPluginUnloaded = previousOnUnloaded
+            ExtensionLoader.unloadPlugin(archive.absolutePath)
+            ExtensionLoader.isolatedPluginFactory = previousFactory
+            ExtensionLoader.onPluginLoaded = previousOnLoaded
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun manifestCannotUseHostClassAsPluginEntryPoint() {
+        val directory = Files.createTempDirectory("plugin-parent-entry-").toFile()
+        val archive = directory.resolve("fixture.jar")
+        val previousFactory = ExtensionLoader.isolatedPluginFactory
+        try {
+            ZipOutputStream(archive.outputStream()).use { output ->
+                output.putNextEntry(ZipEntry("manifest.json"))
+                output.write("""{"pluginClassName":"java.lang.String","internalName":"host.entry","name":"Fixture"}""".toByteArray())
+                output.closeEntry()
+            }
+            ExtensionLoader.isolatedPluginFactory = null
+            assertFailsWith<IllegalArgumentException> { ExtensionLoader.loadJar(archive) }
+            assertFalse(ExtensionLoader.isPluginLoaded(archive.absolutePath))
+            assertTrue(ExtensionLoader.classLoaderToJar.values.none { it.canonicalFile == archive.canonicalFile })
+        } finally {
+            ExtensionLoader.unloadPlugin(archive.absolutePath)
+            ExtensionLoader.isolatedPluginFactory = previousFactory
+            directory.deleteRecursively()
+        }
+    }
+
     private fun writePluginArchive(file: File) {
         ZipOutputStream(file.outputStream()).use { output ->
             output.putNextEntry(ZipEntry("manifest.json"))

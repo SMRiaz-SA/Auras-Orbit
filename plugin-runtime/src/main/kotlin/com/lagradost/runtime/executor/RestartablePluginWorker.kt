@@ -8,6 +8,10 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
+interface PluginWorkerSessionAccess : Closeable {
+    fun prepareRequest(request: ByteArray): ByteArray
+}
+
 /** Owns one persistent worker session and starts a replacement after a crash or hard deadline. */
 class RestartablePluginWorker(
     private val command: () -> List<String>,
@@ -16,16 +20,20 @@ class RestartablePluginWorker(
     private val maxResponseBytes: Int = 1024 * 1024,
     private val maxStderrBytes: Int = 256 * 1024,
     private val workerKey: String = "default",
+    private val sessionAccessFactory: () -> PluginWorkerSessionAccess? = { null },
 ) : Closeable {
     private val requestLock = Mutex()
     private val currentSession = AtomicReference<PluginWorkerSession?>()
     private val starts = AtomicLong()
     private val lastProcessId = AtomicLong(-1)
     private val leaseLock = Any()
+    private val lifecycleLock = Any()
+    private var closed = false
     private var leases = 0
 
     /** Keep a worker resident across a logical operation, including preparation RPCs. */
     suspend fun <T> withLease(operation: suspend () -> T): T {
+        synchronized(lifecycleLock) { check(!closed) { "Plugin worker has been closed" } }
         synchronized(leaseLock) { leases++ }
         try {
             return operation()
@@ -75,37 +83,61 @@ class RestartablePluginWorker(
         }
     }
 
+    private fun detachForClose(): PluginWorkerSession? = synchronized(lifecycleLock) {
+        closed = true
+        currentSession.getAndSet(null)
+    }
+
     override fun close() {
-        currentSession.getAndSet(null)?.close()
+        detachForClose()?.close()
     }
 
     fun closeGracefully() {
-        currentSession.getAndSet(null)?.closeGracefully()
+        detachForClose()?.closeGracefully()
     }
 
     private suspend fun launchReplacement(): PluginWorkerSession {
+        synchronized(lifecycleLock) { check(!closed) { "Plugin worker has been closed" } }
         currentSession.getAndSet(null)?.close()
-        val replacement = PluginWorkerSession.launch(
-            command = command(),
-            workingDirectory = workingDirectory,
-            environment = environment,
-            maxResponseBytes = maxResponseBytes,
-            maxStderrBytes = maxStderrBytes,
-            workerKey = workerKey,
-            evictIfIdle = { evict ->
-                synchronized(leaseLock) {
-                    if (leases != 0) {
-                        false
-                    } else {
-                        evict()
-                        true
+        val access = sessionAccessFactory()
+        val replacement = try {
+            PluginWorkerSession.launch(
+                command = command(),
+                workingDirectory = workingDirectory,
+                environment = environment,
+                maxResponseBytes = maxResponseBytes,
+                maxStderrBytes = maxStderrBytes,
+                workerKey = workerKey,
+                access = access,
+                evictIfIdle = { evict ->
+                    synchronized(leaseLock) {
+                        if (leases != 0) {
+                            false
+                        } else {
+                            evict()
+                            true
+                        }
                     }
-                }
-            },
-        )
-        currentSession.set(replacement)
-        lastProcessId.set(replacement.processId)
-        starts.incrementAndGet()
+                },
+            )
+        } catch (failure: Throwable) {
+            access?.close()
+            throw failure
+        }
+        val published = synchronized(lifecycleLock) {
+            if (closed) {
+                false
+            } else {
+                currentSession.set(replacement)
+                lastProcessId.set(replacement.processId)
+                starts.incrementAndGet()
+                true
+            }
+        }
+        if (!published) {
+            replacement.close()
+            throw IllegalStateException("Plugin worker closed during launch")
+        }
         return replacement
     }
 }

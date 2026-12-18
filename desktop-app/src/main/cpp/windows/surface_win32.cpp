@@ -1,4 +1,5 @@
 #include "../include/player_bridge_common.h"
+#include <chrono>
 
 // Win32 Global handles
 HWND g_hostHwnd      = nullptr;
@@ -8,16 +9,31 @@ UINT_PTR g_syncTimer = 0;
 
 // UI Task Queue
 std::mutex g_uiTaskMutex;
+static std::mutex g_uiLifecycleMutex;
 std::vector<std::function<void()>> g_uiTasks;
 
+// Serialize task admission with publication/retirement of the message HWND.
 void postUiTask(std::function<void()> task) {
-    {
-        std::lock_guard<std::mutex> lock(g_uiTaskMutex);
-        g_uiTasks.push_back(std::move(task));
+    std::lock_guard<std::mutex> lock(g_uiTaskMutex);
+    if (!g_messageHwnd) return;
+    g_uiTasks.push_back(std::move(task));
+    if (!PostMessageW(g_messageHwnd, WM_APP + 0x4E50, 0, 0)) {
+        g_uiTasks.pop_back();
     }
-    if (g_messageHwnd) {
-        PostMessageW(g_messageHwnd, WM_APP + 0x4E50, 0, 0);
-    }
+}
+
+void publishUiTaskWindow(HWND window) {
+    std::lock_guard<std::mutex> lock(g_uiTaskMutex);
+    g_uiTasks.clear();
+    g_messageHwnd = window;
+}
+
+HWND retireUiTaskWindow() {
+    std::lock_guard<std::mutex> lock(g_uiTaskMutex);
+    HWND window = g_messageHwnd;
+    g_messageHwnd = nullptr;
+    g_uiTasks.clear();
+    return window;
 }
 
 void processUiTasks() {
@@ -41,7 +57,9 @@ extern std::mutex               g_pendingUrlMutex;
 void runNativeUiThread(HWND hostHwnd, int width, int height);
 
 extern std::thread              g_uiThread;
-extern DWORD                    g_uiThreadId;
+extern std::atomic<DWORD>       g_uiThreadId;
+extern std::atomic<bool>        g_uiThreadExited;
+extern std::atomic<bool>        g_cancelUiStartup;
 extern std::mutex               g_initMutex;
 extern std::condition_variable  g_initCv;
 extern bool                     g_initComplete;
@@ -60,14 +78,18 @@ LRESULT CALLBACK TopLevelSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 0;
     }
     if (msg == 0x0231) { // WM_ENTERSIZEMOVE
-        if (g_webviewController && g_webviewReady) {
-            g_webviewController->put_IsVisible(FALSE);
-        }
+        postUiTask([]() {
+            if (g_webviewController && g_webviewReady) {
+                g_webviewController->put_IsVisible(FALSE);
+            }
+        });
     }
     if (msg == 0x0232) { // WM_EXITSIZEMOVE
-        if (g_webviewController && g_webviewReady && g_uiReady.load()) {
-            g_webviewController->put_IsVisible(TRUE);
-        }
+        postUiTask([]() {
+            if (g_webviewController && g_webviewReady && g_uiReady.load()) {
+                g_webviewController->put_IsVisible(TRUE);
+            }
+        });
     }
     if (g_originalTopLevelWndProc) {
         return CallWindowProc(g_originalTopLevelWndProc, hwnd, msg, wParam, lParam);
@@ -91,22 +113,26 @@ LRESULT CALLBACK HostSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         return 0;
     }
     if (msg == WM_SIZE) {
-        if (g_containerHwnd) {
-            int w = LOWORD(lParam);
-            int h = HIWORD(lParam);
+        int w = LOWORD(lParam);
+        int h = HIWORD(lParam);
+        postUiTask([hwnd, w, h]() {
+            if (g_hostHwnd != hwnd || !g_containerHwnd) return;
             SetWindowPos(g_containerHwnd, nullptr, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             if (g_webviewController) {
                 RECT bounds = {0, 0, w, h};
                 g_webviewController->put_Bounds(bounds);
             }
-        }
+        });
     }
     if (msg == WM_SETFOCUS) {
-        if (g_webviewController) {
-            g_webviewController->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-        }
+        postUiTask([hwnd]() {
+            if (g_hostHwnd == hwnd && g_webviewController) {
+                g_webviewController->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }
+        });
     }
-    return CallWindowProc(g_originalHostWndProc, hwnd, msg, wParam, lParam);
+    return g_originalHostWndProc ? CallWindowProc(g_originalHostWndProc, hwnd, msg, wParam, lParam)
+        : DefWindowProc(hwnd, msg, wParam, lParam);
 }
 
 // Fullscreen state management
@@ -124,6 +150,21 @@ extern "C" {
 JNIEXPORT jlong JNICALL Java_com_lagradost_cloudstream3_desktop_player_webview_NativePlayerBridge_initWebView(
     JNIEnv* env, jobject thiz, jlong hostHwndPtr, jint width, jint height)
 {
+    // AWT callers must not wait for a concurrent native teardown that may need AWT.
+    std::unique_lock<std::mutex> lifecycleLock(g_uiLifecycleMutex, std::try_to_lock);
+    if (!lifecycleLock.owns_lock() || !hostHwndPtr || !IsWindow((HWND)hostHwndPtr)) return 0;
+    if (g_uiThread.joinable()) {
+        // A timed-out initialization may have exited after its caller returned.
+        // Never wait on AWT for a still-running native UI thread.
+        if (!g_uiThreadExited.load()) return 0;
+        g_uiThread.join();
+        if (g_originalHostWndProc && IsWindow(g_hostHwnd) &&
+            GetWindowLongPtrW(g_hostHwnd, GWLP_WNDPROC) == (LONG_PTR)HostSubclassProc) {
+            SetWindowLongPtrW(g_hostHwnd, GWLP_WNDPROC, (LONG_PTR)g_originalHostWndProc);
+        }
+        g_originalHostWndProc = nullptr;
+        g_hostHwnd = nullptr;
+    }
     g_hostHwnd = (HWND)hostHwndPtr;
     LOG_TO_FILE("[NativeBridge] initWebView called, thread=" << GetCurrentThreadId());
 
@@ -141,10 +182,40 @@ JNIEXPORT jlong JNICALL Java_com_lagradost_cloudstream3_desktop_player_webview_N
     }
     g_uiReady = false;
 
-    g_uiThread = std::thread(runNativeUiThread, g_hostHwnd, width, height);
+    g_cancelUiStartup.store(false);
+    g_uiThreadExited.store(false);
+    try {
+        g_uiThread = std::thread(runNativeUiThread, g_hostHwnd, width, height);
+    } catch (...) {
+        g_uiThreadExited.store(true);
+        if (g_originalHostWndProc && IsWindow(g_hostHwnd)) {
+            SetWindowLongPtr(g_hostHwnd, GWLP_WNDPROC, (LONG_PTR)g_originalHostWndProc);
+        }
+        g_originalHostWndProc = nullptr;
+        g_hostHwnd = nullptr;
+        return 0;
+    }
 
     std::unique_lock<std::mutex> lock(g_initMutex);
-    g_initCv.wait(lock, []() { return g_initComplete; });
+    if (!g_initCv.wait_for(lock, std::chrono::seconds(10), []() { return g_initComplete; })) {
+        // The parent message queue may be needed by child creation. Return to
+        // AWT without joining; the worker observes cancellation and cleans up.
+        g_cancelUiStartup.store(true);
+        const DWORD threadId = g_uiThreadId.load();
+        if (threadId != 0) PostThreadMessageW(threadId, WM_QUIT, 0, 0);
+        return 0;
+    }
+    if (!g_containerHwnd) {
+        lock.unlock();
+        if (g_uiThread.joinable()) g_uiThread.join();
+        if (g_originalHostWndProc && IsWindow(g_hostHwnd)) {
+            SetWindowLongPtr(g_hostHwnd, GWLP_WNDPROC, (LONG_PTR)g_originalHostWndProc);
+        }
+        g_originalHostWndProc = nullptr;
+        g_hostHwnd = nullptr;
+        g_uiThreadId = 0;
+        return 0;
+    }
 
     LOG_TO_FILE("[NativeBridge] Returning combined HWND=" << g_containerHwnd);
     return reinterpret_cast<jlong>(g_containerHwnd);
@@ -153,25 +224,33 @@ JNIEXPORT jlong JNICALL Java_com_lagradost_cloudstream3_desktop_player_webview_N
 JNIEXPORT void JNICALL Java_com_lagradost_cloudstream3_desktop_player_webview_NativePlayerBridge_destroyWebView(
     JNIEnv* env, jobject thiz)
 {
-    if (g_hostHwnd && g_originalHostWndProc) {
+    if (g_uiThreadId.load() == GetCurrentThreadId()) {
+        jclass failure = env->FindClass("java/lang/IllegalStateException");
+        if (failure) env->ThrowNew(failure, "Native UI thread cannot join itself");
+        return;
+    }
+    std::lock_guard<std::mutex> lifecycleLock(g_uiLifecycleMutex);
+    g_cancelUiStartup.store(true);
+    if (g_hostHwnd && IsWindow(g_hostHwnd) && g_originalHostWndProc &&
+        GetWindowLongPtrW(g_hostHwnd, GWLP_WNDPROC) == (LONG_PTR)HostSubclassProc) {
         SetWindowLongPtr(g_hostHwnd, GWLP_WNDPROC, (LONG_PTR)g_originalHostWndProc);
     }
     g_originalHostWndProc = nullptr;
-    g_hostHwnd            = nullptr;
 
-    if (g_listener) {
-        env->DeleteGlobalRef(g_listener);
-        g_listener       = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_listenerMutex);
+        if (g_listener) env->DeleteGlobalRef(g_listener);
+        g_listener = nullptr;
         g_listenerMethod = nullptr;
     }
 
-    if (g_uiThreadId != 0) {
-        PostThreadMessageW(g_uiThreadId, WM_QUIT, 0, 0);
-    }
+    const DWORD threadId = g_uiThreadId.load();
+    if (threadId != 0) PostThreadMessageW(threadId, WM_QUIT, 0, 0);
     if (g_uiThread.joinable()) {
         g_uiThread.join();
     }
     g_uiThreadId = 0;
+    g_hostHwnd = nullptr;
     g_uiReady = false;
 }
 

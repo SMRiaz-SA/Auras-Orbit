@@ -18,13 +18,13 @@ object TmdbRateLimiter {
     private val mutex = Mutex()
 
     // Rate limit set to 35 to play safe. TMDB docs say 40 but we don't trust them.
-    private val minInterval = 1000L / 35L
+    private val minIntervalNanos = 1_000_000_000L / 35L
 
     suspend fun acquire() = mutex.withLock {
-        val now = System.currentTimeMillis()
-        val wait = minInterval - (now - lastRequestTime)
-        if (wait > 0) kotlinx.coroutines.delay(wait)
-        lastRequestTime = System.currentTimeMillis()
+        val now = System.nanoTime()
+        val remaining = if (lastRequestTime == 0L) 0L else minIntervalNanos - (now - lastRequestTime)
+        if (remaining > 0) kotlinx.coroutines.delay((remaining + 999_999L) / 1_000_000L)
+        lastRequestTime = System.nanoTime()
     }
 }
 
@@ -75,19 +75,27 @@ object TmdbEnrichmentService {
         createdBy: com.fasterxml.jackson.databind.JsonNode? = null,
         limit: Int = 150,
     ): List<com.lagradost.cloudstream3.ActorData> {
-        val parsedCast = mutableListOf<com.lagradost.cloudstream3.ActorData>()
-        val parsedCrew = mutableListOf<com.lagradost.cloudstream3.ActorData>()
+        val parsedCast = mutableListOf<ActorData>()
+        val parsedCrew = mutableListOf<ActorData>()
+        val personCrewRoles = mutableMapOf<Int, String>()
+        val crewKeys = mutableSetOf<Pair<Int, String>>()
+        val castIds = mutableSetOf<Int>()
 
-        // 1. Map crew roles by person name (so actors who are also producers/directors get dual attribution)
-        val personCrewRoles = mutableMapOf<String, String>()
+        fun personId(node: com.fasterxml.jackson.databind.JsonNode): Int? =
+            node.get("id")?.takeIf { it.isIntegralNumber && it.canConvertToInt() }
+                ?.asInt()?.takeIf { it > 0 }
+
+        fun actorRow(name: String, image: String?, role: String?, id: Int?) =
+            TmdbCastIdentity.remember(ActorData(Actor(name, image), roleString = role, role = null), id)
+
         if (crewList != null && crewList.isArray) {
-            crewList.forEach { crew ->
+            crewList.take(1000).forEach { crew ->
+                val id = personId(crew)
                 val job = crew.get("job")?.asText()
                 val dept = crew.get("department")?.asText()
                 val name = crew.get("name")?.asText()
                 val profilePath = crew.get("profile_path")?.asText()
                 if (!name.isNullOrBlank() && name != "null") {
-                    val profileUrl = tmdbImageUrl(profilePath, "original")
                     val role = when {
                         job?.equals("Director", ignoreCase = true) == true -> "Director"
                         job?.equals("Screenplay", ignoreCase = true) == true ||
@@ -98,56 +106,44 @@ object TmdbEnrichmentService {
                         else -> null
                     }
                     if (role != null) {
-                        val existingRole = personCrewRoles[name.lowercase()]
-                        if (existingRole == null || (role == "Director" && existingRole != "Director")) {
-                            personCrewRoles[name.lowercase()] = role
+                        if (id != null) {
+                            val existingRole = personCrewRoles[id]
+                            if (existingRole == null || role == "Director") personCrewRoles[id] = role
                         }
-                        if (parsedCrew.none { it.actor.name.equals(name, ignoreCase = true) && it.roleString.equals(role, ignoreCase = true) }) {
-                            parsedCrew.add(com.lagradost.cloudstream3.ActorData(com.lagradost.cloudstream3.Actor(name, profileUrl), roleString = role, role = null))
+                        if (id == null || crewKeys.add(id to role)) {
+                            parsedCrew.add(actorRow(name, tmdbImageUrl(profilePath, "original"), role, id))
                         }
                     }
                 }
             }
         }
-
-        // 2. Creators from TV details
         if (createdBy != null && createdBy.isArray) {
-            createdBy.forEach { creator ->
+            createdBy.take(150).forEach { creator ->
+                val id = personId(creator)
                 val name = creator.get("name")?.asText()
                 val profilePath = creator.get("profile_path")?.asText()
                 if (!name.isNullOrBlank() && name != "null") {
-                    val profileUrl = tmdbImageUrl(profilePath, "original")
-                    personCrewRoles[name.lowercase()] = "Creator"
-                    if (parsedCrew.none { it.actor.name.equals(name, ignoreCase = true) && it.roleString == "Creator" }) {
-                        parsedCrew.add(com.lagradost.cloudstream3.ActorData(com.lagradost.cloudstream3.Actor(name, profileUrl), roleString = "Creator", role = null))
+                    if (id != null) personCrewRoles[id] = "Creator"
+                    if (id == null || crewKeys.add(id to "Creator")) {
+                        parsedCrew.add(actorRow(name, tmdbImageUrl(profilePath, "original"), "Creator", id))
                     }
                 }
             }
         }
-
-        // 3. Cast in strict billing order - never overwrite an actor with Producer!
         if (castList != null && castList.isArray) {
-            castList.take(limit).forEach { cast ->
+            castList.take(limit.coerceIn(0, 150)).forEach { cast ->
+                val id = personId(cast)
                 val name = cast.get("name")?.asText()
                 val profilePath = cast.get("profile_path")?.asText()
                 val character = cast.get("character")?.asText()?.takeIf { it.isNotBlank() && it != "null" }
-                if (!name.isNullOrBlank() && name != "null") {
-                    if (parsedCast.none { it.actor.name.equals(name, ignoreCase = true) }) {
-                        val profileUrl = tmdbImageUrl(profilePath, "original")
-                        val crewRole = personCrewRoles[name.lowercase()]
-                        val combinedRole = when {
-                            !character.isNullOrBlank() && !crewRole.isNullOrBlank() -> "$character • $crewRole"
-                            !character.isNullOrBlank() -> character
-                            !crewRole.isNullOrBlank() -> crewRole
-                            else -> null
-                        }
-                        parsedCast.add(com.lagradost.cloudstream3.ActorData(com.lagradost.cloudstream3.Actor(name, profileUrl), roleString = combinedRole, role = null))
-                    }
+                if (!name.isNullOrBlank() && name != "null" && (id == null || castIds.add(id))) {
+                    val crewRole = id?.let { personCrewRoles[it] }
+                    val combinedRole = listOfNotNull(character, crewRole).joinToString(" · ").ifBlank { null }
+                    parsedCast.add(actorRow(name, tmdbImageUrl(profilePath, "original"), combinedRole, id))
                 }
             }
         }
-
-        return (parsedCast + parsedCrew).distinctBy { it.actor.name + (it.roleString ?: "") }
+        return parsedCast + parsedCrew
     }
 
     suspend fun fetchSeasonCredits(
@@ -260,8 +256,6 @@ object TmdbEnrichmentService {
                     val isMovie = resolvedIsMovie
                     val matchId = resolvedMatchId
                     val typeStr = if (isMovie) "movie" else "tv"
-                    loaded.syncData["tmdb"] = matchId.toString()
-
                     try {
                         TmdbRateLimiter.acquire()
 
@@ -283,15 +277,22 @@ object TmdbEnrichmentService {
 
                         val tmdbData = com.lagradost.cloudstream3.app.get(tmdbUrl).parsedSafe<com.fasterxml.jackson.databind.JsonNode>()
                         if (tmdbData != null) {
+                            val responseId = tmdbData.get("id")?.takeIf { it.isIntegralNumber && it.canConvertToInt() }?.asInt()
+                            if (responseId != matchId) return@withContext
                             val tmdbTitle = tmdbData.get("name")?.asText() ?: tmdbData.get("title")?.asText()
                             val tmdbYear = (tmdbData.get("first_air_date")?.asText() ?: tmdbData.get("release_date")?.asText())?.take(4)?.toIntOrNull()
-                            if (!tmdbTitle.isNullOrBlank() && tmdbTitle != "null" && !com.lagradost.cloudstream3.desktop.utils.StringUtils.isTitleMatch(cleanName, tmdbTitle, tempYear, tmdbYear, isTv)) {
+                            if (tmdbTitle.isNullOrBlank() || tmdbTitle == "null" ||
+                                (isMovie && tempYear != null && tmdbYear != null && tempYear != tmdbYear) ||
+                                !com.lagradost.cloudstream3.desktop.utils.StringUtils.isTitleMatch(cleanName, tmdbTitle, tempYear, tmdbYear, isTv)
+                            ) {
                                 com.lagradost.common.logging.AppLogger.w("Enrichment", "✗ TMDB payload rejected: '$tmdbTitle' ($tmdbYear) does not match canonical '$cleanName' ($tempYear). Aborting enrichment to protect UI.")
                                 return@withContext
                             }
 
+                            // Publish the display-only identifier only after validating the actual response.
                             if (!tmdbTitle.isNullOrBlank() && tmdbTitle != "null") {
                                 withContext(Dispatchers.Main.immediate) {
+                                    loaded.syncData["tmdb"] = matchId.toString()
                                     loaded.name = tmdbTitle
                                 }
                             }
@@ -569,7 +570,18 @@ object TmdbEnrichmentService {
                                         // then append any unique non-duplicate provider-scraped actors.
                                         val merged = actors.toMutableList()
                                         tempActors.orEmpty().forEach { providerActor ->
-                                            if (merged.none { it.actor.name.equals(providerActor.actor.name, ignoreCase = true) }) {
+                                            val providerId = TmdbCastIdentity.personId(providerActor)
+                                            if (merged.none { existing ->
+                                                    val existingId = TmdbCastIdentity.personId(existing)
+                                                    existing === providerActor ||
+                                                        (providerId != null && providerId == existingId) ||
+                                                        (
+                                                            providerId == null && existing.actor.name.equals(providerActor.actor.name, ignoreCase = true) &&
+                                                                !existing.actor.image.isNullOrBlank() &&
+                                                                existing.actor.image == providerActor.actor.image
+                                                            )
+                                                }
+                                            ) {
                                                 merged.add(providerActor)
                                             }
                                         }
@@ -855,9 +867,8 @@ object TmdbEnrichmentService {
                 com.lagradost.common.logging.AppLogger.e("Error enriching TMDB data", t)
             }
         }
-        if (!url.startsWith("dummy_")) {
-            DetailsCache.put(url, loaded)
-        }
+        // The owner-scoped raw repository already holds its response. An enricher
+        // cannot create a new execution-owner cache entry from a metadata URL.
         onEnrichmentComplete()
     }
 

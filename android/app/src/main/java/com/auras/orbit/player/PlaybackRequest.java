@@ -2,7 +2,6 @@ package com.auras.orbit.player;
 
 import android.content.Context;
 import android.content.Intent;
-import android.net.Uri;
 
 import androidx.media3.common.util.UnstableApi;
 
@@ -13,6 +12,9 @@ import com.auras.orbit.providers.ProviderLinkLabelFormatter;
 import com.auras.orbit.providers.ProviderMediaTypeMapper;
 import com.auras.orbit.providers.ProviderSubtitleCandidate;
 import com.auras.orbit.providers.ProviderOperationCoordinator;
+import com.auras.orbit.providers.ProviderOutcome;
+import com.auras.orbit.providers.ResolvedProviderTarget;
+import com.auras.orbit.providers.UnifiedPlaybackDiscovery;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -228,10 +230,175 @@ public final class PlaybackRequest {
                 sources.get(0).id, Collections.emptyList(), queue, initialPositionMs);
     }
 
+    /** Build a bounded owner-separated snapshot. No global subtitle or credential merge. */
+    public static List<Source> ownedSources(List<ProviderOutcome<UnifiedPlaybackDiscovery.OwnedResult>> outcomes) {
+        return collectOwnedSources(outcomes,PlaybackRequest::ownedSources,MAX_IN_PROCESS_SOURCE_METADATA_CHARS);
+    }
+
+    /** UI-only memoization. Never activate hooks or reuse these objects for the final handoff. */
+    public static final class OwnedSourceProjection {
+        private IdentityHashMap<UnifiedPlaybackDiscovery.OwnedResult,List<Source>> previous=new IdentityHashMap<>();
+        public void clear(){previous.clear();}
+        public List<Source> project(List<ProviderOutcome<UnifiedPlaybackDiscovery.OwnedResult>> outcomes){
+            IdentityHashMap<UnifiedPlaybackDiscovery.OwnedResult,List<Source>> next=new IdentityHashMap<>();
+            List<Source> result=collectOwnedSources(outcomes,owned->{
+                List<Source> sources=previous.get(owned);
+                if(sources==null)sources=ownedSources(owned);
+                next.put(owned,sources);
+                return sources;
+            },MAX_IN_PROCESS_SOURCE_METADATA_CHARS);
+            // The cache must not retain unadmitted groups when the combined budget is exhausted.
+            long count=0;
+            for(List<Source> group:next.values())count+=group.size();
+            previous=count==result.size()?next:new IdentityHashMap<>();
+            return result;
+        }
+    }
+
+    private static boolean currentOwned(ProviderOutcome<UnifiedPlaybackDiscovery.OwnedResult> outcome){
+        return outcome!=null&&outcome.status!=ProviderOutcome.Status.CANCELLED&&outcome.value!=null
+                &&outcome.value.target.isCurrent()
+                &&outcome.provider.id.equals(outcome.value.target.provider.descriptor().id);
+    }
+
+    private static List<Source> collectOwnedSources(List<ProviderOutcome<UnifiedPlaybackDiscovery.OwnedResult>> outcomes,
+            java.util.function.Function<UnifiedPlaybackDiscovery.OwnedResult,List<Source>> convert,long limit){
+        ArrayList<Source> combined=new ArrayList<>();
+        if(outcomes==null)return combined;
+        long[] total={0L};
+        IdentityHashMap<Source,Boolean> countedSources=new IdentityHashMap<>();
+        IdentityHashMap<Subtitle,Boolean> countedSubtitles=new IdentityHashMap<>();
+        IdentityHashMap<AudioTrack,Boolean> countedAudio=new IdentityHashMap<>();
+        HashSet<String> ids=new HashSet<>();
+        for(ProviderOutcome<UnifiedPlaybackDiscovery.OwnedResult> outcome:outcomes){
+            if(!currentOwned(outcome))continue;
+            for(Source source:convert.apply(outcome.value)){
+                if(!ids.add(source.id))continue;
+                try{
+                    addSourceMetadataBudget(source,total,countedSources,countedSubtitles,countedAudio);
+                    if(total[0]>limit)throw new IllegalArgumentException("Combined source budget");
+                }catch(IllegalArgumentException exceeded){
+                    return fairOwnedSources(outcomes,limit);
+                }
+                combined.add(source);
+            }
+        }
+        return Collections.unmodifiableList(combined);
+    }
+
+    /** Rare overflow path: reserve an admissible source per owner, then fill in stable owner order. */
+    private static List<Source> fairOwnedSources(
+            List<ProviderOutcome<UnifiedPlaybackDiscovery.OwnedResult>> outcomes,long limit){
+        Map<String,List<Source>> groups=new LinkedHashMap<>();
+        SourceAdmissionBudget budget=new SourceAdmissionBudget(limit);
+        for(ProviderOutcome<UnifiedPlaybackDiscovery.OwnedResult> outcome:outcomes){
+            if(!currentOwned(outcome))continue;
+            List<Source> group=groups.computeIfAbsent(outcome.provider.id,key->new ArrayList<>());
+            if(!group.isEmpty())continue;
+            for(Source source:ownedSources(outcome.value)){
+                if(budget.add(source)){group.add(source);break;}
+            }
+        }
+        for(ProviderOutcome<UnifiedPlaybackDiscovery.OwnedResult> outcome:outcomes){
+            if(!currentOwned(outcome))continue;
+            List<Source> group=groups.computeIfAbsent(outcome.provider.id,key->new ArrayList<>());
+            for(Source source:ownedSources(outcome.value)){
+                if(budget.ids.contains(source.id))continue;
+                if(!budget.add(source))break;
+                group.add(source);
+            }
+        }
+        ArrayList<Source> result=new ArrayList<>();
+        for(List<Source> group:groups.values())
+            for(Source source:group)if(source.playbackOwner.isCurrent())result.add(source);
+        return Collections.unmodifiableList(result);
+    }
+
+    private static final class SourceAdmissionBudget {
+        final long limit;
+        long total;
+        final Set<String> ids=new HashSet<>();
+        final IdentityHashMap<Subtitle,Boolean> subtitles=new IdentityHashMap<>();
+        final IdentityHashMap<AudioTrack,Boolean> audio=new IdentityHashMap<>();
+        SourceAdmissionBudget(long limit){this.limit=limit;}
+        boolean add(Source source){
+            if(ids.contains(source.id))return false;
+            long[] trial={total};
+            IdentityHashMap<Subtitle,Boolean> seenSubs=new IdentityHashMap<>();
+            IdentityHashMap<AudioTrack,Boolean> seenAudio=new IdentityHashMap<>();
+            for(Subtitle sub:source.subtitles)if(subtitles.containsKey(sub))seenSubs.put(sub,Boolean.TRUE);
+            for(AudioTrack track:source.audioTracks)if(audio.containsKey(track))seenAudio.put(track,Boolean.TRUE);
+            try{
+                addSourceMetadataBudget(source,trial,new IdentityHashMap<>(),seenSubs,seenAudio);
+            }catch(IllegalArgumentException tooLarge){return false;}
+            if(trial[0]>limit)return false;
+            total=trial[0];
+            subtitles.putAll(seenSubs);audio.putAll(seenAudio);ids.add(source.id);
+            return true;
+        }
+    }
+
+    /** Convert only this owner's result; never use another provider's subtitles or context. */
+    private static List<Source> ownedSources(UnifiedPlaybackDiscovery.OwnedResult owned) {
+        if (!owned.target.isCurrent()) return Collections.emptyList();
+        List<Subtitle> subs = normalizeProviderSubtitles(owned.result.subtitles);
+        ArrayList<Source> incoming = providerSources(owned.result, owned.target.provider.descriptor().name, subs);
+        ArrayList<Source> result = new ArrayList<>();
+        String ownerPrefix="owned-"+UUID.nameUUIDFromBytes(owned.target.provider.descriptor().id
+                .getBytes(StandardCharsets.UTF_8))+"-";
+        for (Source candidate : incoming) {
+            String id=ownerPrefix+candidate.id;
+            Source source = new Source(id, candidate.label, candidate.uri, candidate.mimeType,
+                    candidate.headers, candidate.subtitles, candidate.audioTracks, candidate.cs3PlaybackHooks);
+            source.copyProviderLinkMetadata(candidate);
+            source.isolatedPlayback = candidate.isolatedPlayback;
+            source.unsupportedSubtitleCount = candidate.unsupportedSubtitleCount;
+            source.playbackOwner = owned.target;
+            source.fromPlaybackCache = owned.fromCache;
+            result.add(source);
+        }
+        return result;
+    }
+
+    /** Refresh only the expired registration's sources. Other providers keep their own context. */
+    public PlaybackRequest refreshOwnedSources(ResolvedProviderTarget owner, ProviderLinkResult result,
+            long position) {
+        if (owner == null || !profileId.equals(owner.profileId) || !owner.isCurrent())
+            throw new IllegalArgumentException("Expired playback owner");
+        List<Source> fresh = ownedSources(new UnifiedPlaybackDiscovery.OwnedResult(owner, result));
+        if (fresh.isEmpty()) throw new IllegalArgumentException("No refreshed sources");
+        ArrayList<Source> combined = new ArrayList<>(fresh);
+        for (Source previous : sources) {
+            if (previous.playbackOwner != null && previous.playbackOwner.provider != owner.provider
+                    && previous.playbackOwner.isCurrent()) combined.add(previous);
+        }
+        PlaybackRequest refreshed = new PlaybackRequest(profileId, observerKey, media, episode, combined,
+                fresh.get(0).id, skipSegments, queue, position, ephemeral, episodeCatalogue);
+        refreshed.validateInProcessSourceMetadataBudget();
+        return refreshed;
+    }
+
+    /** Create the next request from the frozen owner-bound sources without changing history identity. */
+    public PlaybackRequest startOwnedEpisode(QueueItem item, List<Source> resolved, boolean catalogue) {
+        if (item == null || resolved == null || resolved.isEmpty()
+                || (catalogue ? !containsEpisodeCatalogueItem(item)
+                        : queue.isEmpty() || !queue.get(0).id.equals(item.id))) {
+            throw new IllegalArgumentException("Invalid resolved episode");
+        }
+        PlaybackRequest next = new PlaybackRequest(profileId, observerKey, item.media, item.episode, resolved,
+                resolved.get(0).id, item.skipSegments, queueAfterEpisode(item.episode.id), 0L,
+                ephemeral, episodeCatalogue);
+        next.validateInProcessSourceMetadataBudget();
+        return next;
+    }
+
     /** Merges one full provider callback snapshot while preserving published Source identities. */
     public synchronized void mergeProviderLinkResult(ProviderLinkResult result, String providerName,
             ProviderOperationCoordinator coordinator) {
         if (result == null) throw new IllegalArgumentException("Provider links are required.");
+        for (Source source : sources) {
+            if (source.playbackOwner != null) throw new IllegalStateException("Use owner-bound discovery snapshots");
+        }
         List<Subtitle> providerSubtitles = normalizeProviderSubtitles(result.subtitles);
         List<Source> previousSources = sources;
         LinkedHashMap<String, Source> previousById = new LinkedHashMap<>();
@@ -279,17 +446,36 @@ public final class PlaybackRequest {
             String providerName, List<Subtitle> providerSubtitles) {
         ArrayList<Source> sources = new ArrayList<>();
         HashSet<List<Object>> admitted = new HashSet<>();
+        Set<String> scopedOwners=new HashSet<>();
+        for(ProviderSubtitleCandidate subtitle:result.subtitles)
+            if(subtitle!=null&&!subtitle.ownerLinkId.isEmpty())scopedOwners.add(subtitle.ownerLinkId);
+        Map<String,List<Subtitle>> scopedTracks=new LinkedHashMap<>();
         for (Integer callbackIndex : result.orderedLinkIndexesByQuality()) {
             ProviderLinkCandidate candidate = result.links.get(callbackIndex);
+            List<Subtitle> scopedSubtitles = providerSubtitles;
+            if (scopedOwners.contains(candidate.id)) {
+                scopedSubtitles=scopedTracks.get(candidate.id);
+                if(scopedSubtitles==null){
+                    ArrayList<ProviderSubtitleCandidate> selected = new ArrayList<>();
+                    for (ProviderSubtitleCandidate subtitle : result.subtitles)
+                        if (subtitle != null && (subtitle.ownerLinkId.isEmpty()
+                                || candidate.id.equals(subtitle.ownerLinkId))) selected.add(subtitle);
+                    scopedSubtitles = normalizeProviderSubtitlesForSource(selected);
+                    scopedTracks.put(candidate.id,scopedSubtitles);
+                }
+            }
             Source source = providerSource(candidate, callbackIndex,
-                    providerSubtitles, providerName);
+                    scopedSubtitles, providerName);
             if (source == null) continue;
             ArrayList<Object> audio = new ArrayList<>();
             for (AudioTrack track : source.audioTracks) {
                 audio.add(java.util.Arrays.asList(track.uri, track.headers));
             }
+            ArrayList<Object> subtitleContext = new ArrayList<>();
+            for (Subtitle subtitle : source.subtitles)
+                subtitleContext.add(java.util.Arrays.asList(subtitle.uri, subtitle.mimeType, subtitle.headers, subtitle.language));
             List<Object> identity = java.util.Arrays.asList(source.uri, source.mimeType,
-                    source.headers, audio, candidate.extractorData, candidate.unavailableReason);
+                    source.headers, audio, subtitleContext, candidate.extractorData, candidate.unavailableReason);
             // Interceptor/verifier callbacks may have different per-link execution semantics.
             if (source.cs3PlaybackHooks != null || admitted.add(identity)) sources.add(source);
         }
@@ -377,7 +563,7 @@ public final class PlaybackRequest {
     private static Source providerSource(ProviderLinkCandidate candidate, int index,
             List<Subtitle> providerSubtitles, String providerName) {
         URI uri = providerHttpUri(candidate.uri);
-        if (uri == null) return null;
+        if (uri == null || !candidate.unavailableReason.isEmpty()) return null;
         String type = candidate.type == null ? "" : candidate.type.trim().toUpperCase(Locale.ROOT);
         if ("EXTERNAL".equals(type) || "UNSUPPORTED".equals(type)
                 || "TORRENT".equals(type) || "MAGNET".equals(type)) return null;
@@ -385,6 +571,7 @@ public final class PlaybackRequest {
         String format = ProviderLinkLabelFormatter.displayFormat(candidate);
 
         Map<String, String> sourceHeaders = providerHeaders(candidate.headers, candidate.referer);
+        if ("http".equalsIgnoreCase(uri.getScheme()) && (!sourceHeaders.isEmpty() || uri.getRawQuery() != null)) return null;
         List<Subtitle> subtitles = providerSubtitles(providerSubtitles);
         List<AudioTrack> audioTracks = providerAudioTracks(candidate.audioTracks);
         ProviderLinkLabelFormatter.DisplayParts parts =
@@ -393,6 +580,7 @@ public final class PlaybackRequest {
             Source source = new Source("provider-source-" + index, parts.mainLabel,
                     uri.toASCIIString(), mimeType,
                     sourceHeaders, subtitles, audioTracks, candidate.cs3PlaybackHooks);
+            source.isolatedPlayback = candidate.isolatedPlayback;
             source.setProviderLinkMetadata(candidate.name, candidate.source, candidate.quality,
                     format, providerName);
             return source;
@@ -403,6 +591,15 @@ public final class PlaybackRequest {
 
     /** Normalizes safe provider subtitle callbacks for either CS3 playback entry point. */
     public static List<Subtitle> normalizeProviderSubtitles(
+            List<ProviderSubtitleCandidate> candidates) {
+        if (candidates == null) return Collections.emptyList();
+        ArrayList<ProviderSubtitleCandidate> general = new ArrayList<>();
+        for (ProviderSubtitleCandidate candidate : candidates)
+            if (candidate != null && candidate.ownerLinkId.isEmpty()) general.add(candidate);
+        return normalizeProviderSubtitlesForSource(general);
+    }
+
+    private static List<Subtitle> normalizeProviderSubtitlesForSource(
             List<ProviderSubtitleCandidate> candidates) {
         if (candidates == null || candidates.isEmpty()) return Collections.emptyList();
         ArrayList<Subtitle> subtitles = new ArrayList<>();
@@ -746,7 +943,8 @@ public final class PlaybackRequest {
         if (item == null || item.episode.id.isEmpty()) return false;
         for (EpisodeCatalogueItem entry : episodeCatalogue) {
             if (entry.episode.id.equals(item.episode.id)
-                    && entry.providerData.equals(item.providerData)) return true;
+                    && entry.providerData.equals(item.providerData)
+                    && entry.alternativeOnly == item.alternativeOnly) return true;
         }
         return false;
     }
@@ -770,7 +968,7 @@ public final class PlaybackRequest {
                 if (!candidate.isPlayable()) continue;
                 QueueItem queued = new QueueItem("episode-" + UUID.randomUUID(),
                         media.providerId, candidate.providerData, media, candidate.episode,
-                        Collections.emptyList());
+                        Collections.emptyList(), candidate.alternativeOnly);
                 int bytes = queued.serializedSizeBytes(media);
                 if (bytes > MAX_QUEUE_SERIALIZED_BYTES - serializedBytes) continue;
                 remaining.add(queued);
@@ -895,6 +1093,9 @@ public final class PlaybackRequest {
                     source.headers, source.subtitles, source.audioTracks, source.cs3PlaybackHooks);
             retained.unsupportedSubtitleCount = source.unsupportedSubtitleCount;
             retained.copyProviderLinkMetadata(source);
+            retained.playbackOwner = source.playbackOwner;
+            retained.isolatedPlayback = source.isolatedPlayback;
+            retained.fromPlaybackCache = source.fromPlaybackCache;
             copy.add(retained);
         }
         return Collections.unmodifiableList(copy);
@@ -1042,7 +1243,7 @@ public final class PlaybackRequest {
         return false;
     }
 
-    private static Uri safeUri(String value) {
+    private static URI safeUri(String value) {
         String source = required(value, "uri", MAX_PROVIDER_URI_CHARS);
         if (source.contains("\\") || containsWhitespace(source)) {
             throw new IllegalArgumentException("Invalid media URI.");
@@ -1065,7 +1266,7 @@ public final class PlaybackRequest {
                 throw new IllegalArgumentException("Unsupported media URI scheme.");
             }
             if ("content".equals(lower) && parsed.getAuthority() == null) throw new IllegalArgumentException("Invalid media URI.");
-            return Uri.parse(parsed.toASCIIString());
+            return URI.create(parsed.toASCIIString());
         } catch (URISyntaxException e) {
             throw new IllegalArgumentException("Invalid media URI.");
         }
@@ -1579,16 +1780,24 @@ public final class PlaybackRequest {
         /** Opaque provider payload used only to resolve this episode after explicit selection. */
         public final String providerData;
 
+        /** Alternative-only descriptor: no manufactured provider payload. */
+        public final boolean alternativeOnly;
         public EpisodeCatalogueItem(EpisodeMetadata episode, String providerData) {
+            this(episode, providerData, false);
+        }
+        public EpisodeCatalogueItem(EpisodeMetadata episode, String providerData, boolean alternativeOnly) {
             if (episode == null || episode.id.isEmpty()) {
                 throw new IllegalArgumentException("A catalogue episode needs a stable identity.");
             }
             this.episode = episode;
-            this.providerData = optional(providerData, "catalogue provider data",
-                    MAX_QUEUE_PROVIDER_DATA_CHARS);
+            String opaque = providerData == null ? "" : providerData;
+            if (opaque.length() > MAX_QUEUE_PROVIDER_DATA_CHARS)
+                throw new IllegalArgumentException("Catalogue provider data is too large.");
+            this.providerData = opaque;
+            this.alternativeOnly = alternativeOnly && opaque.trim().isEmpty();
         }
 
-        public boolean isPlayable() { return !providerData.trim().isEmpty(); }
+        public boolean isPlayable() { return alternativeOnly || !providerData.trim().isEmpty(); }
 
         int serializedSizeBytes() {
             try {
@@ -1602,12 +1811,13 @@ public final class PlaybackRequest {
             JSONObject o = new JSONObject();
             o.put("episode", episode.toJson());
             o.put("providerData", providerData);
+            if (alternativeOnly) o.put("alternativeOnly", true);
             return o;
         }
 
         static EpisodeCatalogueItem fromJson(JSONObject o) throws JSONException {
             return new EpisodeCatalogueItem(EpisodeMetadata.fromJson(o.optJSONObject("episode")),
-                    o.optString("providerData", ""));
+                    o.optString("providerData", ""), o.optBoolean("alternativeOnly", false));
         }
     }
 
@@ -1711,6 +1921,11 @@ public final class PlaybackRequest {
         public volatile List<AudioTrack> audioTracks;
         /** Ephemeral provider hook seed; it is intentionally excluded from the request JSON. */
         public Cs3PlaybackHooks cs3PlaybackHooks;
+        /** In-process only. A serialized token cannot restore this authority. */
+        public com.auras.orbit.extensions.IsolatedPlaybackCapability isolatedPlayback;
+        /** Exact in-process registration and payload; never serialized. */
+        public ResolvedProviderTarget playbackOwner;
+        public boolean fromPlaybackCache;
         public Source(String id, String label, String uri, String mimeType,
                 Map<String, String> headers, List<Subtitle> subtitles) {
             this(id, label, uri, mimeType, headers, subtitles, Collections.emptyList(), null);
@@ -1877,6 +2092,7 @@ public final class PlaybackRequest {
         /** Provider and opaque episode payload used only while resolving a lazy descriptor. */
         public final String providerId;
         public final String providerData;
+        public final boolean alternativeOnly;
         public final MediaMetadata media;
         public final EpisodeMetadata episode;
         public final List<Source> sources;
@@ -1884,17 +2100,21 @@ public final class PlaybackRequest {
         public final List<SkipSegment> skipSegments;
         public QueueItem(String id, MediaMetadata media, EpisodeMetadata episode, List<Source> sources,
                 String defaultSourceId, List<SkipSegment> skipSegments) {
-            this(id, media, episode, sources, defaultSourceId, skipSegments, "", "");
+            this(id, media, episode, sources, defaultSourceId, skipSegments, "", "", false);
         }
         /** Creates an unresolved provider episode; stream links are fetched only when needed. */
         public QueueItem(String id, String providerId, String providerData, MediaMetadata media,
                 EpisodeMetadata episode, List<SkipSegment> skipSegments) {
+            this(id, providerId, providerData, media, episode, skipSegments, false);
+        }
+        public QueueItem(String id, String providerId, String providerData, MediaMetadata media,
+                EpisodeMetadata episode, List<SkipSegment> skipSegments, boolean alternativeOnly) {
             this(id, media, episode, Collections.emptyList(), "", skipSegments,
-                    providerId, providerData);
+                    providerId, providerData, alternativeOnly);
         }
         private QueueItem(String id, MediaMetadata media, EpisodeMetadata episode,
                 List<Source> sources, String defaultSourceId, List<SkipSegment> skipSegments,
-                String providerId, String providerData) {
+                String providerId, String providerData, boolean alternativeOnly) {
             this.id = identity(id, "queue item id", 160);
             if (media == null) throw new IllegalArgumentException("Media metadata is required.");
             this.media = media; this.episode = episode == null ? EpisodeMetadata.EMPTY : episode;
@@ -1905,8 +2125,9 @@ public final class PlaybackRequest {
                 throw new IllegalArgumentException("Queued provider episode data is too large.");
             }
             this.providerData = opaqueData;
+            this.alternativeOnly = alternativeOnly && opaqueData.trim().isEmpty() && !this.episode.id.isEmpty();
             if (this.sources.isEmpty()) {
-                if (this.providerId.isEmpty() || this.providerData.trim().isEmpty()) {
+                if (this.providerId.isEmpty() || (this.providerData.trim().isEmpty() && !this.alternativeOnly)) {
                     throw new IllegalArgumentException("A lazy episode needs provider and episode data.");
                 }
                 this.defaultSourceId = "";
@@ -1937,7 +2158,9 @@ public final class PlaybackRequest {
             else o.put("media", media.toJson());
             o.put("episode", episode.toJson()); o.put("sources", sourcesToJson(sources));
             o.put("defaultSourceId", defaultSourceId); o.put("providerId", providerId);
-            o.put("providerData", providerData); JSONArray skips = new JSONArray();
+            o.put("providerData", providerData);
+            if (alternativeOnly) o.put("alternativeOnly", true);
+            JSONArray skips = new JSONArray();
             for (SkipSegment segment : skipSegments) skips.put(segment.toJson()); o.put("skipSegments", skips); return o;
         }
         static QueueItem fromJson(JSONObject o, MediaMetadata sharedMedia) throws JSONException {
@@ -1954,7 +2177,8 @@ public final class PlaybackRequest {
             EpisodeMetadata episode = EpisodeMetadata.fromJson(o.optJSONObject("episode"));
             if (sources.isEmpty()) {
                 return new QueueItem(o.getString("id"), o.optString("providerId", ""),
-                        o.optString("providerData", ""), itemMedia, episode, skips);
+                        o.optString("providerData", ""), itemMedia, episode, skips,
+                        o.optBoolean("alternativeOnly", false));
             }
             return new QueueItem(o.getString("id"), itemMedia, episode, sources,
                     o.getString("defaultSourceId"), skips);

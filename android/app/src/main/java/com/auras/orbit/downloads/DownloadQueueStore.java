@@ -152,6 +152,14 @@ final class DownloadQueueStore extends SQLiteOpenHelper {
         db.insertOrThrow(TABLE, null, values);
     }
 
+    /** A rejected selection must not revoke a grant needed by a durable queue row. */
+    synchronized boolean referencesFolder(String folderUri) {
+        try (Cursor cursor = getReadableDatabase().query(TABLE, new String[]{"id"},
+                "folder_uri=?", new String[]{folderUri}, null, null, null, "1")) {
+            return cursor.moveToFirst();
+        }
+    }
+
     synchronized DownloadRecord get(String id) {
         try (Cursor cursor = getReadableDatabase().query(TABLE, null, "id=?", new String[]{id},
                 null, null, null, "1")) {

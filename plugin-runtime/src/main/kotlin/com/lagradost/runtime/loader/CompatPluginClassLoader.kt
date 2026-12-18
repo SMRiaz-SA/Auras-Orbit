@@ -1,10 +1,12 @@
 package com.lagradost.runtime.loader
 
+import com.lagradost.common.net.readBoundedBytes
 import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassVisitor
 import org.objectweb.asm.ClassWriter
 import org.objectweb.asm.MethodVisitor
 import org.objectweb.asm.Opcodes
+import org.objectweb.asm.Type
 import java.net.URL
 import java.net.URLClassLoader
 import java.util.concurrent.ConcurrentHashMap
@@ -32,6 +34,35 @@ class CompatPluginClassLoader(urls: Array<URL>, parent: ClassLoader) : URLClassL
         }
     }
 
+    @Volatile private var ownedEntry: String? = null
+
+    /** Resolve the declared entry from this archive, including its nested classes.
+     * Shared host APIs continue to use normal parent delegation.
+     */
+    fun loadArchiveEntry(name: String): Class<*> {
+        synchronized(getClassLoadingLock(name)) {
+            require(findResource(name.replace('.', '/') + ".class") != null) {
+                "Plugin entry point must be present in its admitted archive"
+            }
+            ownedEntry = name
+            return findClass(name).also {
+                require(it.classLoader === this) { "Plugin entry is not archive-owned" }
+            }
+        }
+    }
+
+    override fun loadClass(name: String, resolve: Boolean): Class<*> {
+        val entry = ownedEntry
+        if (entry != null && name.startsWith(entry + '$')) {
+            synchronized(getClassLoadingLock(name)) {
+                val type = findLoadedClass(name) ?: findClass(name)
+                require(type.classLoader === this) { "Plugin nested class is not archive-owned" }
+                if (resolve) resolveClass(type)
+                return type
+            }
+        }
+        return super.loadClass(name, resolve)
+    }
     override fun findClass(name: String): Class<*> {
         synchronized(getClassLoadingLock(name)) {
             val loaded = findLoadedClass(name)
@@ -42,32 +73,23 @@ class CompatPluginClassLoader(urls: Array<URL>, parent: ClassLoader) : URLClassL
                 val url = findResource(path) ?: throw ClassNotFoundException(name)
                 val conn = url.openConnection()
                 conn.useCaches = false
-                val bytes = conn.getInputStream().use { it.readBytes() }
+                val bytes = conn.getInputStream().use { it.readBoundedBytes(64 * 1024 * 1024) }
                 val patched = applyCompatPatches(bytes)
                 defineClass(name, patched, 0, patched.size)
             } catch (e: LinkageError) {
-                findLoadedClass(name) ?: try {
-                    Class.forName(name, false, this)
-                } catch (_: Throwable) {
-                    throw e
-                }
+                // Retrying resolution through this same loader can recursively re-enter
+                // findClass for malformed bytecode. Only an already-defined class is reusable.
+                findLoadedClass(name) ?: throw e
             }
         }
     }
 
     private fun applyCompatPatches(bytes: ByteArray): ByteArray {
-        return try {
-            val reader = ClassReader(bytes)
-            val writer = SafeComputeClassWriter(
-                reader = null,
-                flags = ClassWriter.COMPUTE_FRAMES or ClassWriter.COMPUTE_MAXS,
-                classLoader = parent,
-            )
-            reader.accept(CompatPatchVisitor(writer, parent), ClassReader.SKIP_FRAMES)
-            writer.toByteArray()
-        } catch (_: Exception) {
-            bytes
-        }
+        // Compatibility substitutions retain the original stack signatures and control flow.
+        val reader = ClassReader(bytes)
+        val writer = ClassWriter(reader, 0)
+        reader.accept(CompatPatchVisitor(writer, parent), 0)
+        return writer.toByteArray()
     }
 
     private class CompatPatchVisitor(cv: ClassVisitor, private val runtimeLoader: ClassLoader) :
@@ -133,7 +155,7 @@ class CompatPluginClassLoader(urls: Array<URL>, parent: ClassLoader) : URLClassL
             // If the method doesn't exist in the current runtime, we find the right
             // current name via reflection and rewrite the call automatically.
             if (owner.startsWith("kotlinx/coroutines/") && looksMangled(name)) {
-                val resolvedName = CoroutinesMethodResolver.resolve(owner, name, runtimeLoader)
+                val resolvedName = CoroutinesMethodResolver.resolve(owner, name, descriptor, runtimeLoader)
                 if (resolvedName != name) {
                     super.visitMethodInsn(opcode, owner, resolvedName, descriptor, isInterface)
                     return
@@ -159,16 +181,18 @@ class CompatPluginClassLoader(urls: Array<URL>, parent: ClassLoader) : URLClassL
     private object CoroutinesMethodResolver {
         private val cache = ConcurrentHashMap<String, String>()
 
-        fun resolve(owner: String, mangledName: String, loader: ClassLoader): String {
-            val key = "$owner.$mangledName"
-            return cache.getOrPut(key) { findCurrentName(owner, mangledName, loader) }
+        fun resolve(owner: String, mangledName: String, descriptor: String, loader: ClassLoader): String {
+            val key = "$owner.$mangledName$descriptor"
+            // Bound retained compatibility entries from third-party bytecode.
+            if (cache.size >= 4096) cache.clear()
+            return cache.getOrPut(key) { findCurrentName(owner, mangledName, descriptor, loader) }
         }
 
-        private fun findCurrentName(owner: String, mangledName: String, loader: ClassLoader): String {
+        private fun findCurrentName(owner: String, mangledName: String, descriptor: String, loader: ClassLoader): String {
             return try {
                 val className = owner.replace('/', '.')
                 val clazz = Class.forName(className, false, loader)
-                val methods = clazz.declaredMethods
+                val methods = clazz.declaredMethods.filter { Type.getMethodDescriptor(it) == descriptor }
 
                 // Method still exists with exact name → nothing to rewrite
                 if (methods.any { it.name == mangledName }) return mangledName
@@ -178,7 +202,7 @@ class CompatPluginClassLoader(urls: Array<URL>, parent: ClassLoader) : URLClassL
 
                 // Find any method in the runtime class that matches the base name
                 // (either exact match or with a different mangling suffix)
-                val candidate = methods.firstOrNull { m ->
+                val candidate = methods.singleOrNull { m ->
                     m.name == baseName || m.name.startsWith("${baseName}_")
                 }
 

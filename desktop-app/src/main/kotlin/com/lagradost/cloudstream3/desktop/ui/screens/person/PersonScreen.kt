@@ -37,6 +37,7 @@ import com.lagradost.cloudstream3.desktop.ui.screens.person.model.FilmographyCat
 import com.lagradost.cloudstream3.desktop.ui.screens.person.model.PersonDetail
 import com.lagradost.cloudstream3.desktop.ui.screens.person.model.PersonMediaCredit
 import com.lagradost.cloudstream3.desktop.ui.screens.person.model.TmdbPersonCandidate
+import kotlinx.coroutines.flow.collect
 
 @Composable
 fun PersonScreen(
@@ -52,6 +53,23 @@ fun PersonScreen(
 
     LaunchedEffect(name, tmdbId) {
         viewModel.loadPerson(name, tmdbId)
+    }
+    LaunchedEffect(viewModel) {
+        viewModel.effectFlow.collect { effect ->
+            when (effect) {
+                is PersonUiEffect.NavigateToDetails -> onNavigate(
+                    Config.Details(
+                        providerName = effect.providerName,
+                        url = effect.url,
+                        preloadedName = effect.title,
+                        preloadedPoster = effect.poster,
+                    ),
+                )
+            }
+        }
+    }
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.onEvent(PersonUiEvent.CloseProviderPicker) }
     }
 
     Box(
@@ -208,19 +226,21 @@ fun PersonScreen(
             PersonProviderMatchDialog(
                 credit = uiState.selectedCreditForMatch!!,
                 matches = uiState.providerMatches,
-                isSearching = uiState.isSearchingProviders,
+                isSearching = uiState.isSearchingProviders || uiState.isVerifyingProvider,
+                isVerifying = uiState.isVerifyingProvider,
                 onDismissRequest = { viewModel.onEvent(PersonUiEvent.CloseProviderPicker) },
-                onOpenDetails = { providerName, url, title, poster ->
-                    viewModel.onEvent(PersonUiEvent.CloseProviderPicker)
-                    onNavigate(
-                        Config.Details(
-                            providerName = providerName,
-                            url = url,
-                            preloadedName = title,
-                            preloadedPoster = poster,
-                        ),
-                    )
+                onOpenDetails = { providerName, url, _, _ ->
+                    viewModel.onEvent(PersonUiEvent.VerifyProvider(providerName, url))
                 },
+            )
+        }
+        if (uiState.unverifiedSelection != null) {
+            AlertDialog(
+                onDismissRequest = { viewModel.onEvent(PersonUiEvent.DismissUnverifiedProvider) },
+                title = { Text("Title identity not verified") },
+                text = { Text("The selected listing has no independently verified matching external ID. Open it anyway?") },
+                confirmButton = { TextButton(onClick = { viewModel.onEvent(PersonUiEvent.ConfirmUnverifiedProvider) }) { Text("Open listing") } },
+                dismissButton = { TextButton(onClick = { viewModel.onEvent(PersonUiEvent.DismissUnverifiedProvider) }) { Text("Cancel") } },
             )
         }
     }

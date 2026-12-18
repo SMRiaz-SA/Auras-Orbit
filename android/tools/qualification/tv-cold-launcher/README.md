@@ -41,3 +41,19 @@ Always run cleanup after seed, even if qualification fails. Keep the same packag
 and user until cleanup succeeds. Cleanup restores the previous profile and removes
 the owned add-on and fixture progress. If cleanup fails, retain the journal and
 retry cleanup on the same disposable install. Stop the host server after cleanup.
+
+## Automated route checks
+
+With the matching queueRender app and test APK installed on a disposable TV
+emulator, start the fixture server and redirect its stderr to a file. Use that
+file as ServerLog. Get the runner name from `adb shell pm list instrumentation`.
+Run the following from the Android directory in PowerShell, substituting the
+emulator name, serial, runner and paths.
+
+    .\tools\qualification\tv-cold-launcher\verify-routes.ps1 -Serial emulator-5554 -ExpectedAvd DisposableTv -Runner PACKAGE/RUNNER -ServerLog C:\temp\fixture.log -EvidenceDirectory C:\temp\tv-routes
+
+The script seeds a fresh disposable profile for each route, launches the
+published URI after a force-stop, and checks for the matching stream and media
+requests. It cleans up each seeded profile and removes the adb reverse mapping.
+Use `-CaptureScreens` to save player and Back screenshots for inspection.
+Actual launcher UI visibility and selection still require manual qualification.

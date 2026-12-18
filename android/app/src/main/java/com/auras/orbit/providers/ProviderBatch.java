@@ -33,6 +33,19 @@ public final class ProviderBatch<T> implements AutoCloseable {
         T run(MediaProvider provider, ProgressListener<T> listener) throws Exception;
     }
     interface ProgressListener<T> { void onProgress(T value); }
+    interface Preparation<T> { ProgressCall<T> prepare(MediaProvider provider) throws Exception; }
+    private ExecutorService preparationWorkers;
+    private java.util.function.Predicate<MediaProvider> requiresPreparation;
+    private Preparation<T> preparation;
+
+    /** Preparation has its own bounded capacity; no extraction worker waits on identity lookup. */
+    ProviderBatch<T> withPreparation(ExecutorService executor,
+            java.util.function.Predicate<MediaProvider> required, Preparation<T> action) {
+        preparationWorkers=java.util.Objects.requireNonNull(executor);
+        requiresPreparation=java.util.Objects.requireNonNull(required);
+        preparation=java.util.Objects.requireNonNull(action);
+        return this;
+    }
     interface CloseCallback { void onClosed(ProviderBatch<?> batch); }
 
     private static final class Entry<T> {
@@ -46,6 +59,7 @@ public final class ProviderBatch<T> implements AutoCloseable {
         String message = "";
         FutureTask<T> task;
         ScheduledFuture<?> timeout;
+        int timeoutPhase;
         Entry(MediaProvider provider, ProviderDescriptor descriptor, int order) {
             this.provider = provider;
             this.descriptor = descriptor;
@@ -63,12 +77,72 @@ public final class ProviderBatch<T> implements AutoCloseable {
     private final Listener<T> listener;
     private final CloseCallback closeCallback;
     private boolean closed;
+    private long discoveryQueueMs;
+    private long discoverySessionMs;
+    private boolean discoverySessionExpired;
+    private ScheduledFuture<?> discoverySessionTimeout;
+    private Runnable discoveryExpiry;
     private int metaPriority = 0;
 
     ProviderBatch<T> withMetaPriority(int priority) {
         metaPriority = priority;
         return this;
     }
+    /** Opt-in deadlines for unified discovery only; legacy batches retain original behavior. */
+    ProviderBatch<T> withDiscoveryDeadlines(long queueMs, long sessionMs) {
+        if (queueMs <= 0L || sessionMs <= 0L) throw new IllegalArgumentException("Positive deadlines required");
+        discoveryQueueMs = queueMs;
+        discoverySessionMs = sessionMs;
+        return this;
+    }
+
+    ProviderBatch<T> withDiscoveryExpiry(Runnable cleanup) {
+        discoveryExpiry = java.util.Objects.requireNonNull(cleanup);
+        return this;
+    }
+
+    private void expireDiscoverySession() {
+        List<FutureTask<T>> tasks = new ArrayList<>();
+        synchronized (this) {
+            if (closed || discoverySessionExpired) return;
+            discoverySessionExpired = true;
+            discoverySessionTimeout = null;
+            for (Entry<T> entry : entries) {
+                if (entry.status != ProviderOutcome.Status.LOADING) continue;
+                entry.status = ProviderOutcome.Status.TIMEOUT;
+                entry.message = "Discovery session deadline expired";
+                if (entry.timeout != null) entry.timeout.cancel(false);
+                entry.timeout = null;
+                if (entry.task != null) tasks.add(entry.task);
+                entry.task = null;
+            }
+        }
+        for (FutureTask<T> task : tasks) {
+            task.cancel(true);
+            discardQueuedTask(task);
+        }
+        if (discoveryExpiry != null) discoveryExpiry.run();
+        emit();
+    }
+
+    private synchronized void startDiscoveryExecution(Entry<T> entry, int attempt) {
+        if(discoveryQueueMs==0L)return;
+        changeDiscoveryDeadline(entry,attempt,ProviderOperationCoordinator.boundedLinkResolutionTimeoutMs(entry.provider),
+                "Provider execution timed out");
+    }
+
+    private synchronized void changeDiscoveryDeadline(Entry<T> entry,int attempt,long duration,String message){
+        if (discoveryQueueMs == 0L) return;
+        if (closed || discoverySessionExpired || entry.attempt != attempt
+                || entry.status != ProviderOutcome.Status.LOADING || entry.task == null)
+            throw new CancellationException("Discovery admission expired");
+        if (entry.timeout != null) entry.timeout.cancel(false);
+        final FutureTask<T> task = entry.task;
+        final int phase = ++entry.timeoutPhase;
+        entry.timeout = timer.schedule(() -> onTimeout(entry, attempt, task, phase,message),
+                duration, TimeUnit.MILLISECONDS);
+    }
+
     /** A user reaching the boundary must not wait behind speculative admission. */
     public synchronized void promoteMetaForeground() {
         metaPriority = 0;
@@ -122,8 +196,20 @@ public final class ProviderBatch<T> implements AutoCloseable {
 
     /** Called exactly once after the coordinator has registered lifecycle ownership. */
     void begin() {
-        if (entries.isEmpty()) emit();
-        else for (Entry<T> entry : entries) start(entry);
+        if (entries.isEmpty()) { emit(); return; }
+        if (discoverySessionMs > 0L) {
+            try {
+                synchronized (this) {
+                    if (closed) return;
+                    discoverySessionTimeout = timer.schedule(this::expireDiscoverySession,
+                            discoverySessionMs, TimeUnit.MILLISECONDS);
+                }
+            } catch (RuntimeException unavailable) {
+                expireDiscoverySession();
+                return;
+            }
+        }
+        for (Entry<T> entry : entries) start(entry, false);
     }
 
     public synchronized List<ProviderOutcome<T>> snapshot() {
@@ -156,15 +242,14 @@ public final class ProviderBatch<T> implements AutoCloseable {
     public boolean retry(String providerId) {
         Entry<T> entry;
         synchronized (this) {
-            if (closed) return false;
+            if (closed || discoverySessionExpired) return false;
             entry = byId.get(providerId);
             if (entry == null || (entry.status != ProviderOutcome.Status.FAILURE
                     && entry.status != ProviderOutcome.Status.TIMEOUT
                     && entry.status != ProviderOutcome.Status.CANCELLED) || entry.retryPending) return false;
             entry.retryPending = true;
         }
-        start(entry);
-        return true;
+        return start(entry, true);
     }
 
     public boolean cancel(String providerId) {
@@ -201,12 +286,23 @@ public final class ProviderBatch<T> implements AutoCloseable {
         for (String id : ids) cancel(id);
     }
 
-    private void start(Entry<T> entry) {
+    private boolean start(Entry<T> entry, boolean retry) {
         final int attempt;
         final FutureTask<T> task;
+        final java.util.concurrent.atomic.AtomicReference<FutureTask<Void>> prepTask =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicReference<ProgressCall<T>> prepared =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        final boolean needsPreparation=preparation!=null&&requiresPreparation.test(entry.provider);
         boolean timerFailure = false;
         synchronized (this) {
-            if (closed) return;
+            if (closed || discoverySessionExpired) { entry.retryPending = false; return false; }
+            if (retry) {
+                if (!entry.retryPending || entry.status == ProviderOutcome.Status.LOADING) return false;
+            } else if (entry.attempt != 0 || entry.status != ProviderOutcome.Status.LOADING) {
+                // A listener can cancel a not-yet-started entry during begin(). Never resurrect it.
+                return false;
+            }
             entry.retryPending = false;
             if (entry.timeout != null) entry.timeout.cancel(false);
             entry.attempt++;
@@ -216,22 +312,42 @@ public final class ProviderBatch<T> implements AutoCloseable {
             entry.message = "";
             final long queuedAt = System.nanoTime();
             task = new MetaProviderQueue.Task<T>(metaPriority, () -> {
+                startDiscoveryExecution(entry, attempt);
                 if (com.auras.orbit.BuildConfig.META_LOOKAHEAD.equals("predictive")) {
                     try {
                         android.util.Log.d("MetaProviderTiming", "queueMs="
                                 + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - queuedAt));
                     } catch (RuntimeException ignored) { /* JVM fixture has no Android logger. */ }
                 }
-                return progressCall == null ? call.run(entry.provider)
-                        : progressCall.run(entry.provider,
-                                value -> publishProgress(entry, attempt, value));
+                long started=System.nanoTime();
+                if(discoveryQueueMs>0) DiscoveryTiming.record(entry.order,attempt,"execution-start",started-queuedAt);
+                ProgressCall<T> action=needsPreparation?prepared.get():progressCall;
+                try{
+                    return action == null ? call.run(entry.provider)
+                            : action.run(entry.provider,value -> publishProgress(entry, attempt, value));
+                }finally{
+                    if(discoveryQueueMs>0)DiscoveryTiming.record(entry.order,attempt,"execution",System.nanoTime()-started);
+                }
             }) {
                 @Override protected void done() { onDone(entry, attempt, this); }
+                @Override public boolean cancel(boolean interrupt){
+                    boolean cancelled=super.cancel(interrupt);
+                    FutureTask<Void> prep=prepTask.get();
+                    if(cancelled&&prep!=null){
+                        prep.cancel(interrupt);
+                        if(preparationWorkers instanceof ThreadPoolExecutor)
+                            ((ThreadPoolExecutor)preparationWorkers).remove(prep);
+                    }
+                    return cancelled;
+                }
             };
             entry.task = task;
             try {
-                entry.timeout = timer.schedule(() -> onTimeout(entry, attempt, task), timeoutMs,
-                        TimeUnit.MILLISECONDS);
+                final int phase = ++entry.timeoutPhase;
+                long initialTimeout = discoveryQueueMs > 0L ? discoveryQueueMs : timeoutMs;
+                entry.timeout = timer.schedule(() -> onTimeout(entry, attempt, task, phase,
+                        discoveryQueueMs > 0L ? "Provider queue deadline expired"
+                                : "Timed out after " + timeoutMs + " ms"), initialTimeout, TimeUnit.MILLISECONDS);
             } catch (RuntimeException error) {
                 entry.status = ProviderOutcome.Status.FAILURE;
                 entry.task = null;
@@ -242,30 +358,82 @@ public final class ProviderBatch<T> implements AutoCloseable {
         }
         if (timerFailure) {
             emit();
-            return;
+            return true;
         }
         emit();
+        if(!needsPreparation){enqueueExecution(entry,attempt,task);return true;}
+        FutureTask<Void> prep=new FutureTask<>(()->{
+            long started=System.nanoTime();
+            try{
+                if(task.isCancelled())return null;
+                if(Thread.currentThread().isInterrupted())throw new InterruptedException();
+                changeDiscoveryDeadline(entry,attempt,
+                        ProviderOperationCoordinator.boundedLinkResolutionTimeoutMs(entry.provider),
+                        "Provider reference preparation timed out");
+                prepared.set(java.util.Objects.requireNonNull(preparation.prepare(entry.provider)));
+                if(!task.isCancelled()){
+                    if(Thread.currentThread().isInterrupted())throw new InterruptedException();
+                    changeDiscoveryDeadline(entry,attempt,discoveryQueueMs,"Provider extraction queue deadline expired");
+                    enqueueExecution(entry,attempt,task);
+                }
+            }catch(InterruptedException interrupted){
+                Thread.currentThread().interrupt();
+                failIfCurrent(entry,attempt,task,ProviderOutcome.Status.CANCELLED,"Cancelled");
+                task.cancel(false);
+            }catch(CancellationException cancelled){
+                failIfCurrent(entry,attempt,task,ProviderOutcome.Status.CANCELLED,"Cancelled");
+                task.cancel(false);
+            }catch(Exception failed){
+                failIfCurrent(entry,attempt,task,ProviderOutcome.Status.FAILURE,safeDiagnostic(failed));
+                task.cancel(false);
+            }catch(Error failed){
+                failIfCurrent(entry,attempt,task,ProviderOutcome.Status.FAILURE,safeDiagnostic(failed));
+                task.cancel(false);
+                throw failed;
+            }finally{
+                DiscoveryTiming.record(entry.order,attempt,"reference-preparation",System.nanoTime()-started);
+            }
+            return null;
+        });
+        prepTask.set(prep);
+        if(task.isCancelled()){prep.cancel(false);return true;}
+        try{
+            preparationWorkers.execute(prep);
+            if(task.isCancelled()){
+                prep.cancel(true);
+                if(preparationWorkers instanceof ThreadPoolExecutor)
+                    ((ThreadPoolExecutor)preparationWorkers).remove(prep);
+            }
+        }catch(RejectedExecutionException rejected){
+            failIfCurrent(entry,attempt,task,ProviderOutcome.Status.FAILURE,"Provider is busy; retry shortly");
+            task.cancel(false);
+        }
+        return true;
+    }
+
+    private void enqueueExecution(Entry<T> entry,int attempt,FutureTask<T> task){
+        if(task.isCancelled())return;
         try {
             workers.execute(task);
-            // A short timeout can race with execute(): remove a task that was cancelled
-            // before it reached the queue, as well as one cancelled while enqueued.
             if (task.isCancelled()) discardQueuedTask(task);
         } catch (RejectedExecutionException rejected) {
             failIfCurrent(entry, attempt, task, ProviderOutcome.Status.FAILURE,
                     "Provider is busy; retry shortly");
+            task.cancel(false);
         } catch (RuntimeException error) {
             failIfCurrent(entry, attempt, task, ProviderOutcome.Status.FAILURE, safeDiagnostic(error));
+            task.cancel(false);
         }
     }
 
-    private void onTimeout(Entry<T> entry, int attempt, FutureTask<T> task) {
+    private void onTimeout(Entry<T> entry, int attempt, FutureTask<T> task, int phase, String message) {
         boolean changed;
         synchronized (this) {
             changed = !closed && entry.attempt == attempt && entry.task == task
-                    && entry.status == ProviderOutcome.Status.LOADING;
+                    && entry.timeoutPhase == phase && entry.status == ProviderOutcome.Status.LOADING;
             if (changed) {
                 entry.status = ProviderOutcome.Status.TIMEOUT;
-                entry.message = "Timed out after " + timeoutMs + " ms";
+                entry.message = message;
                 entry.task = null;
                 entry.timeout = null;
             }
@@ -300,7 +468,7 @@ public final class ProviderBatch<T> implements AutoCloseable {
             message = "Cancelled";
         } catch (ExecutionException error) {
             Throwable cause = error.getCause() == null ? error : error.getCause();
-            if (cause instanceof CancellationException) {
+            if (cause instanceof CancellationException || cause instanceof InterruptedException) {
                 status = ProviderOutcome.Status.CANCELLED;
                 message = "Cancelled";
             } else {
@@ -365,7 +533,8 @@ public final class ProviderBatch<T> implements AutoCloseable {
                 if (cause == current) break;
                 current = cause;
             }
-            android.util.Log.w("OrbitProviderDetails", "Failure types: " + types);
+            try { android.util.Log.w("OrbitProviderDetails", "Failure types: " + types); }
+            catch(RuntimeException unavailable) { /* Diagnostics must not block terminal state. */ }
             StackTraceElement[] frames = error.getStackTrace();
             StringBuilder locations = new StringBuilder();
             for (int index = 0; index < frames.length && index < 8; index++) {
@@ -374,8 +543,11 @@ public final class ProviderBatch<T> implements AutoCloseable {
                 locations.append(frame.getClassName()).append('.')
                         .append(frame.getMethodName()).append(':').append(frame.getLineNumber());
             }
-            android.util.Log.w("OrbitProviderDetails", "Failure frames: " + locations);
+            try { android.util.Log.w("OrbitProviderDetails", "Failure frames: " + locations); }
+            catch(RuntimeException unavailable) { /* Diagnostics must not block terminal state. */ }
         }
+        if (error instanceof UnifiedPlaybackDiscovery.NoVerifiedMatch) return ((UnifiedPlaybackDiscovery.NoVerifiedMatch) error).reason;
+        if (error instanceof UnifiedPlaybackDiscovery.NoPlayableLinks) return "No streams";
         if (error instanceof SocketTimeoutException) return "Connection timed out";
         if (error instanceof UnknownHostException) return "Network unavailable";
         if (error instanceof SSLException) return "Secure connection failed";
@@ -394,6 +566,8 @@ public final class ProviderBatch<T> implements AutoCloseable {
             frozen = snapshot();
             if (closed) return frozen;
             closed = true;
+            if (discoverySessionTimeout != null) discoverySessionTimeout.cancel(false);
+            discoverySessionTimeout = null;
         }
         cancelAllAfterClose();
         if (closeCallback != null) closeCallback.onClosed(this);

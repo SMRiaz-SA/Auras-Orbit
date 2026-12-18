@@ -29,6 +29,8 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     public static final int MAX_PROVIDERS_PER_BATCH = 256;
     private final DetailsRequestSingleFlight<MediaItem> detailsSingleFlight = new DetailsRequestSingleFlight<>();
     private final PlaybackLinkCache playbackLinks = new PlaybackLinkCache();
+    private final VerifiedPlaybackReferenceCache verifiedReferences = new VerifiedPlaybackReferenceCache(
+            (owner, operation) -> invokeProvider(owner.owningPluginId(), operation));
     private final MetaSessionHomeCache metaHomeCache = new MetaSessionHomeCache();
     private final boolean metaSessionEnabled;
     private final boolean metaPredictiveEnabled;
@@ -42,13 +44,17 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
             if (!providerCallAdmissionOpen || blockedPluginCalls.contains(provider.owningPluginId())) return null;
         }
         ProviderLinkResult value = playbackLinks.get(provider, profile, payload,
-                android.os.SystemClock.elapsedRealtime(), completeOnly);
+                playbackClock.getAsLong(), completeOnly);
         return value == null ? null : new ProviderOutcome<>(provider.descriptor(), 0, 0,
                 value.resolved ? ProviderOutcome.Status.SUCCESS : ProviderOutcome.Status.LOADING,
                 value, "");
     }
 
+    private final java.util.function.LongSupplier playbackClock;
     private final ExecutorService workers;
+    private final ExecutorService discoveryPreparation;
+    private final ThreadPoolExecutor discoveryVerification;
+    private final PlaybackExtractionFlights extractionFlights;
     private final ScheduledExecutorService timer;
     /** Registration/close handshake prevents callbacks from running before tracking begins. */
     private final Object batchRegistrationLock = new Object();
@@ -78,6 +84,12 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
 
     public ProviderOperationCoordinator(int maxConcurrentProviders, boolean metaPriorityEnabled,
                                         boolean metaPredictiveEnabled) {
+        this(maxConcurrentProviders,metaPriorityEnabled,metaPredictiveEnabled,android.os.SystemClock::elapsedRealtime);
+    }
+
+    ProviderOperationCoordinator(int maxConcurrentProviders,boolean metaPriorityEnabled,
+            boolean metaPredictiveEnabled,java.util.function.LongSupplier playbackClock){
+        this.playbackClock=java.util.Objects.requireNonNull(playbackClock);
         this.metaSessionEnabled = metaPriorityEnabled;
         this.metaPredictiveEnabled = metaPredictiveEnabled;
         if (maxConcurrentProviders < 1 || maxConcurrentProviders > 64) {
@@ -100,6 +112,17 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
             }
         };
         this.workers = pool;
+        int preparationThreads=Math.max(1,Math.min(2,maxConcurrentProviders-1));
+        discoveryPreparation=new ThreadPoolExecutor(preparationThreads,preparationThreads,0L,
+                TimeUnit.MILLISECONDS,new LinkedBlockingQueue<Runnable>(maxQueuedCalls),
+                namedFactory("orbit-playback-prepare"),new ThreadPoolExecutor.AbortPolicy());
+        discoveryVerification = new ThreadPoolExecutor(preparationThreads, preparationThreads,
+                0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<Runnable>(maxQueuedCalls),
+                namedFactory("orbit-playback-evidence"), new ThreadPoolExecutor.AbortPolicy());
+        extractionFlights = new PlaybackExtractionFlights(new ThreadPoolExecutor(
+                Math.max(1, Math.min(4, maxConcurrentProviders)), Math.max(1, Math.min(4, maxConcurrentProviders)),
+                0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<Runnable>(32),
+                namedFactory("orbit-shared-extraction"), new ThreadPoolExecutor.AbortPolicy()));
         if (metaPredictiveEnabled) pool.prestartAllCoreThreads();
         java.util.concurrent.ScheduledThreadPoolExecutor scheduler =
                 new java.util.concurrent.ScheduledThreadPoolExecutor(1, namedFactory("orbit-provider-timeout"));
@@ -264,6 +287,154 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
         return registerAndStart(batch.withMetaPriority(metaPriority));
     }
 
+    /** Bounded discovery of independently owned playback targets in the existing worker pool. */
+    public ProviderBatch<UnifiedPlaybackDiscovery.OwnedResult> discoverPlaybackLinks(
+            List<MediaProvider> orderedProviders, ResolvedProviderTarget original, String profile,
+            PlaybackTargetIdentity identity, long timeoutMs,
+            ProviderBatch.Listener<UnifiedPlaybackDiscovery.OwnedResult> listener) {
+        return discoverPlaybackLinks(orderedProviders, original, profile, identity, null, timeoutMs, listener);
+    }
+
+    public ProviderBatch<UnifiedPlaybackDiscovery.OwnedResult> discoverPlaybackLinks(
+            List<MediaProvider> orderedProviders, ResolvedProviderTarget original, String profile,
+            PlaybackTargetIdentity identity, com.auras.orbit.metadata.TmdbTitleMetadataRepository metadata,
+            long timeoutMs, ProviderBatch.Listener<UnifiedPlaybackDiscovery.OwnedResult> listener) {
+        if (identity == null || profile == null || profile.isEmpty()) {
+            throw new IllegalArgumentException("Playback identity and profile are required");
+        }
+        ensureOpen();
+        final List<MediaProvider> requested = copyProviderOrder(orderedProviders);
+        final List<MediaProvider> admitted = new ArrayList<>();
+        final Set<String> ids = new HashSet<>();
+        if (original != null) {
+            boolean exactRegistration = false;
+            for (MediaProvider provider : requested) {
+                if (provider == original.provider) exactRegistration = true;
+            }
+            if (!profile.equals(original.profileId) || !original.isCurrent()
+                    || !identity.originalProviderId.equals(original.provider.descriptor().id)
+                    || !exactRegistration) {
+                throw new IllegalArgumentException("Original provider registration expired");
+            }
+            admitted.add(original.provider);
+            ids.add(original.provider.descriptor().id);
+        }
+        for (MediaProvider provider : requested) {
+            if (!profile.equals(provider.profileScopeId()) || !provider.isRegistrationCurrent()
+                    || !provider.descriptor().playback || !provider.descriptor().links
+                    || provider.descriptor().id.equals(identity.originalProviderId)
+                    || !ids.add(provider.descriptor().id)) continue;
+            admitted.add(provider);
+        }
+        final SharedDiscoveryVerification<PlaybackTargetIdentity> verified =
+                new SharedDiscoveryVerification<>(discoveryVerification, () -> {
+                    long verificationStarted=System.nanoTime();
+                    try {
+                    PlaybackTargetIdentity evidence;
+                    try { evidence=identity.verifyImdb(metadata); }
+                    catch (CancellationException cancelled) { throw cancelled; }
+                    catch (java.io.IOException | RuntimeException unavailable) {
+                        if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+                        return identity;
+                    }
+                    if(!evidence.verifiedCanonicalEpisode||!evidence.canonicalStremioVideoId.isEmpty())return evidence;
+                    // Reuse at most two installed canonical metadata providers, including
+                    // metadata-only origins. Do not synthesize a video ID from TMDB numbering.
+                    int attempted=0;
+                    for(MediaProvider candidate:requested){
+                        if(Thread.currentThread().isInterrupted())throw new CancellationException();
+                        if(!profile.equals(candidate.profileScopeId())||!candidate.isRegistrationCurrent()
+                                ||!candidate.canSupplyCanonicalEpisodeEvidence(evidence))continue;
+                        if(++attempted>2)break;
+                        final PlaybackTargetIdentity lookup=evidence;
+                        try{
+                            MediaItem details=invokeProvider(candidate.owningPluginId(),
+                                    ()->candidate.loadDetailsByExternalIdentity(lookup));
+                            UnifiedPlaybackDiscovery.requireCurrent(candidate,profile);
+                            evidence=evidence.withCanonicalDetails(details);
+                            if(!evidence.canonicalStremioVideoId.isEmpty())break;
+                        }catch(CancellationException cancelled){if(Thread.currentThread().isInterrupted())throw cancelled;}
+                        catch(InterruptedException interrupted){
+                            Thread.currentThread().interrupt();
+                            throw new CancellationException();
+                        }
+                        catch(Exception unavailable){
+                            if(Thread.currentThread().isInterrupted())throw new CancellationException();
+                            /* Fail closed for this namespace. */
+                        }
+                    }
+                    return evidence;
+                    } finally { DiscoveryTiming.record(-1,0,"shared-verification",System.nanoTime()-verificationStarted); }
+                });
+        ProviderBatch.ProgressCall<UnifiedPlaybackDiscovery.OwnedResult> originalCall=(provider,progress)->
+                extractOwnedLinks(provider,profile,original,progress);
+        ProviderBatch<UnifiedPlaybackDiscovery.OwnedResult> batch = new ProviderBatch<>(
+                admitted, workers, timer, timeoutMs, originalCall, listener, closedBatch -> {
+                    verified.cancel();
+                    removeBatch(closedBatch);
+                });
+        batch.withPreparation(discoveryPreparation,provider->original==null||provider!=original.provider,provider->{
+            UnifiedPlaybackDiscovery.requireCurrent(provider,profile);
+            PlaybackTargetIdentity evidence;
+            try { evidence=metadata == null || identity.claimedImdbId.isEmpty() ? identity : verified.await(); }
+            catch(java.util.concurrent.ExecutionException unavailable){
+                Throwable cause = unavailable.getCause();
+                if (Thread.currentThread().isInterrupted() || cause instanceof CancellationException
+                        || cause instanceof InterruptedException) throw new CancellationException();
+                if (cause instanceof Error) throw (Error) cause;
+                evidence=identity;
+            }
+            UnifiedPlaybackDiscovery.requireCurrent(provider,profile);
+            ResolvedProviderTarget target=verifiedReferences.resolve(provider,profile,evidence);
+            if(target==null)throw new UnifiedPlaybackDiscovery.NoVerifiedMatch();
+            return (owner,progress)->extractOwnedLinks(owner,profile,target,progress);
+        });
+        long sessionMs = timeoutMs;
+        for (MediaProvider provider : admitted)
+            sessionMs = Math.max(sessionMs, boundedLinkResolutionTimeoutMs(provider));
+        return registerAndStart(batch.withDiscoveryDeadlines(60_000L, sessionMs + 60_000L)
+                .withDiscoveryExpiry(verified::cancel));
+    }
+
+    private UnifiedPlaybackDiscovery.OwnedResult extractOwnedLinks(MediaProvider provider,String profile,
+            ResolvedProviderTarget target,ProviderBatch.ProgressListener<UnifiedPlaybackDiscovery.OwnedResult> progress)
+            throws Exception {
+        {
+            UnifiedPlaybackDiscovery.requireCurrent(provider,profile);
+            String payload=target.payloadFor(provider);
+            ProviderOutcome<ProviderLinkResult> cached=invokeProvider(provider.owningPluginId(),()->
+                    target.permitsCacheReuse()?cachedPlaybackOutcome(provider,profile,payload,true):null);
+            if(cached!=null){
+                UnifiedPlaybackDiscovery.requireCurrent(provider,profile);
+                return new UnifiedPlaybackDiscovery.OwnedResult(target,cached.value,true);
+            }
+            progress.onProgress(new UnifiedPlaybackDiscovery.OwnedResult(target,
+                    new ProviderLinkResult(false,Collections.emptyList(),Collections.emptyList(),"")));
+            ProviderLinkResult result=resolveProviderLinks(provider,payload,false,partial->{
+                if(partial!=null&&target.isCurrent()&&!Thread.currentThread().isInterrupted())
+                    progress.onProgress(new UnifiedPlaybackDiscovery.OwnedResult(target,partial));
+            });
+            UnifiedPlaybackDiscovery.requireCurrent(provider,profile);
+            if(result!=null&&!result.resolved&&result.links.isEmpty())throw new UnifiedPlaybackDiscovery.NoPlayableLinks();
+            return new UnifiedPlaybackDiscovery.OwnedResult(target,requireResolvedLinkResult(result));
+        }
+    }
+
+    private ProviderLinkResult resolveProviderLinks(MediaProvider provider,String payload,boolean casting,
+            MediaProvider.LinkProgressListener progress) throws Exception {
+        // CS3 action contexts and verifier seeds are deliberately never shared across requests.
+        // The built-in Stremio adapter returns immutable direct metadata, without those objects.
+        if(provider.supportsSharedLinkExtraction()
+                && provider.profileScopeId()!=null && provider.isRegistrationCurrent()) {
+            return invokeProvider(provider.owningPluginId(),()->
+                    extractionFlights.execute(provider,provider.profileScopeId(),payload,casting,
+                        listener->invokeProvider(provider.owningPluginId(),
+                                ()->provider.resolveLinks(payload,casting,listener)),progress));
+        }
+        return invokeProvider(provider.owningPluginId(),()->progress==null
+                ?provider.resolveLinks(payload,casting):provider.resolveLinks(payload,casting,progress));
+    }
+
     /** Resolves links for one provider item; callers decide separately whether to open playback. */
     public ProviderBatch<ProviderLinkResult> loadLinks(
             MediaProvider provider, String providerItemId, boolean isCasting, long timeoutMs,
@@ -321,9 +492,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
                             throw new UnsupportedOperationException(
                                     "Provider does not offer link resolution");
                         }
-                        ProviderLinkResult result = invokeProvider(providerRef.owningPluginId(),
-                                () -> providerRef.resolveLinks(selectedItemId, isCasting,
-                                        progress::onProgress));
+                        ProviderLinkResult result = resolveProviderLinks(providerRef,selectedItemId,isCasting,progress::onProgress);
                         return requireResolvedLinkResult(result);
                     }, listener, this::removeBatch);
         } else {
@@ -332,8 +501,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
                         throw new UnsupportedOperationException(
                                 "Provider does not offer link resolution");
                     }
-                    ProviderLinkResult result = invokeProvider(providerRef.owningPluginId(),
-                            () -> providerRef.resolveLinks(selectedItemId, isCasting));
+                    ProviderLinkResult result = resolveProviderLinks(providerRef,selectedItemId,isCasting,null);
                     return requireResolvedLinkResult(result);
                 }, listener, this::removeBatch);
         }
@@ -365,7 +533,8 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
 
     /** Cancels every in-flight batch before a profile reconciliation changes the active source set. */
     public int cancelAll() {
-        playbackLinks.clear();
+        playbackLinks.clear(); verifiedReferences.clear();
+        extractionFlights.cancelAll();
         metaHomeCache.clear();
         int cancelled = 0;
         for (ProviderBatch<?> batch : liveBatches()) {
@@ -445,7 +614,7 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     /** Cancels any aggregate batch that contains a provider from the changed plugin. */
     public int cancelForPlugin(String pluginId) {
         if (pluginId == null) return 0;
-        playbackLinks.clear();
+        playbackLinks.clear(); verifiedReferences.clear();
         metaHomeCache.clear();
         cancelProviderResources(pluginId, null);
         int cancelled = 0;
@@ -461,7 +630,8 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
     /** Cancels every aggregate batch tied to the profile being left or reconciled. */
     public int cancelForProfile(String profileId) {
         if (profileId == null) return 0;
-        playbackLinks.clear();
+        playbackLinks.clear(); verifiedReferences.clear();
+        extractionFlights.cancelProfile(profileId);
         metaHomeCache.clear();
         cancelProviderResources(null, profileId);
         int cancelled = 0;
@@ -699,11 +869,14 @@ public final class ProviderOperationCoordinator implements AutoCloseable {
         synchronized (providerCallMonitor) {
             providerCallAdmissionOpen = false;
         }
-        playbackLinks.clear();
+        playbackLinks.clear(); verifiedReferences.clear();
         metaHomeCache.clear();
         cancelProviderResources(null, null);
         for (ProviderBatch<?> batch : liveBatches()) batch.close();
         batches.clear();
+        discoveryPreparation.shutdownNow();
+        discoveryVerification.shutdownNow();
+        extractionFlights.close();
         workers.shutdownNow();
         timer.shutdownNow();
     }

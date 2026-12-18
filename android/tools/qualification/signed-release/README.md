@@ -1,12 +1,12 @@
 # Signed release qualification
 
-Build with PowerShell from this directory using `./build.ps1`. The script creates a new temporary Android checkout, copies the qualification tests and builds the release instrumentation APK offline. It uses the existing local release signer configuration. The script does not install anything or modify the production checkout. The APK is built against the current source tree, so runtime compatibility with the archived release still needs verification.
+Build with PowerShell from this directory using `./build.ps1`. The script creates a new temporary Android checkout, copies the qualification tests and builds the release instrumentation APK offline. It uses the existing local release signer configuration. The script does not install anything or modify the production checkout. The test APK targets the current source candidate. Verify its version and certificate against the matching signed candidate before installation. Testing an older archived release requires separate compatibility verification.
 
-Verify the test APK against the archived 1.0.0.30 APK with Android SDK `apksigner verify --verbose --print-certs` before installation. Both must have the same certificate. Use a separate disposable Android user with a nonzero ID. Never run these tests in the primary user. The test guard requires the actual user ID to match the explicit `disposableUserId` argument.
+Verify the test APK against the matching candidate APK with Android SDK `apksigner verify --verbose --print-certs` before installation. Both must have the same certificate. Use a separate disposable Android user with a nonzero ID. Never run these tests in the primary user. The test guard requires the actual user ID to match the explicit `disposableUserId` argument.
 
 ## Runtime procedure
 
-The matched catalogue fixture requires the local server in `android/tools/qualification/tv-matched-catalogue/stremio_fixture.py` and `adb reverse tcp:18766 tcp:18766`. Install the archived release and the test APK for the disposable user using the device's supported installation procedure. Substitute the actual nonzero user ID for USER below. Run each command separately and inspect its output.
+The matched catalogue fixture requires the local server in `android/tools/qualification/tv-matched-catalogue/stremio_fixture.py` and `adb reverse tcp:18766 tcp:18766`. Install the matching candidate and the test APK for the disposable user using the device's supported installation procedure. Substitute the actual nonzero user ID for USER below. Run each command separately and inspect its output.
 
 ```powershell
 adb shell am instrument --user USER -w -e disposableUserId USER -e class com.auras.orbit.performance.OrbitMatchedCatalogueFixtureTest -e matchedCataloguePhase seed com.auras.orbit.qualification.test/androidx.test.runner.AndroidJUnitRunner

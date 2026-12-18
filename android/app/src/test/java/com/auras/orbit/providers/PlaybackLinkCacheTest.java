@@ -37,6 +37,28 @@ public final class PlaybackLinkCacheTest {
         p.current = false;
         assertNull(cache.get(p, "a", "episode", 2, false));
     }
+    @Test public void unresolvedResultCannotReplaceCompleteEntryEvenWithSuccessHint() {
+        PlaybackLinkCache cache = new PlaybackLinkCache();
+        Provider p = new Provider("a");
+        ProviderLinkResult complete = result("https://fixture.invalid/complete.mp4");
+        ProviderLinkResult incomplete = new ProviderLinkResult(false,
+                result("https://fixture.invalid/partial.mp4").links, Collections.emptyList(), "");
+        cache.put(p, "a", "episode", complete, true, 0);
+        cache.put(p, "a", "episode", incomplete, true, 1);
+        assertEquals("https://fixture.invalid/complete.mp4",
+                cache.get(p, "a", "episode", 2, true).links.get(0).uri);
+    }
+    @Test public void refererDependentLinkUsesConservativeLifetime() {
+        PlaybackLinkCache cache = new PlaybackLinkCache();
+        Provider p = new Provider("a");
+        ProviderLinkCandidate link = new ProviderLinkCandidate("one", "Fixture", "Fixture",
+                "https://fixture.invalid/video.mp4", "https://fixture.invalid/page",
+                1080, "VIDEO", "", Collections.emptyMap());
+        cache.put(p, "a", "episode", new ProviderLinkResult(true,
+                Collections.singletonList(link), Collections.emptyList(), ""), true, 0);
+        assertNotNull(cache.get(p, "a", "episode", 59999, true));
+        assertNull(cache.get(p, "a", "episode", 60000, true));
+    }
     @Test public void boundedLruAndSignedUrlLifetime() {
         PlaybackLinkCache cache = new PlaybackLinkCache();
         Provider p = new Provider("a");

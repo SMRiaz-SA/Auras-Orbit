@@ -34,17 +34,36 @@ object LogBuffer {
     )
 
     fun sanitize(text: String): String {
+        // Do not truncate before redaction: a cut token or header could leak its prefix.
+        if (text.length > 16_384) return "[oversized diagnostic omitted]"
         var sanitized = Regex("""(?i)("(?:[^"]*(?:token|password|secret|authorization|api[_-]?key)|code|cookie)"\s*:\s*)"(?:\\.|[^"\\])*"""")
             .replace(text) { "${it.groupValues[1]}\"***MASKED***\"" }
         sanitized = Regex("""(?i)(https?://[^\s?#]+)\?[^\s"<>]+""")
             .replace(sanitized) { "${it.groupValues[1]}?***MASKED***" }
         sanitized = Regex("""(?i)(https(?:%25)*%3a(?:%25)*%2f(?:%25)*%2f[^\s"<>]*?)(?:%25)*%3f[^\s"<>]+""")
             .replace(sanitized) { "${it.groupValues[1]}%3F***MASKED***" }
+        sanitized = Regex("""(?i)(https?://)[^\s/?#<>"]+@""").replace(sanitized) {
+            "${it.groupValues[1]}***MASKED***@"
+        }
+        sanitized = Regex("""(?im)\b((?:set-)?cookie\s*:\s*)[^\r\n]+""").replace(sanitized) {
+            "${it.groupValues[1]}***MASKED***"
+        }
+        sanitized = Regex("""(?i)(https?://[^\s?#"<>]+)#[^\s"<>]+""").replace(sanitized) {
+            "${it.groupValues[1]}#***MASKED***"
+        }
         sanitized = SENSITIVE_PARAM_REGEX.replace(sanitized) { matchResult ->
             "${matchResult.groupValues[1]}=***MASKED***"
         }
         sanitized = AUTH_HEADER_REGEX.replace(sanitized) { matchResult ->
             "${matchResult.groupValues[1]}***MASKED***"
+        }
+        // Authorization schemes other than Basic/Bearer and arbitrary URL paths
+        // can also carry credentials (signed path URLs, access-token route segments).
+        sanitized = Regex("""(?im)\b(authorization\s*:\s*)[^\r\n]+""").replace(sanitized) {
+            it.groupValues[1] + "***MASKED***"
+        }
+        sanitized = Regex("""(?i)(https?://[^/\s?#"<>]+)(/[^\s"<>]*)""").replace(sanitized) {
+            it.groupValues[1] + "/***MASKED***"
         }
         return sanitized
     }
@@ -53,15 +72,21 @@ object LogBuffer {
     fun sanitizeThrowable(throwable: Throwable): Throwable {
         val visited = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
         val safeTrace = buildString {
-            fun appendThrowable(current: Throwable, prefix: String) {
+            fun appendThrowable(current: Throwable, prefix: String, depth: Int = 0) {
+                if (depth >= 16 || visited.size >= 64 || length >= 32_768) {
+                    appendLine("[additional exception details omitted]")
+                    return
+                }
                 if (!visited.add(current)) {
                     appendLine("$prefix[CIRCULAR REFERENCE]")
                     return
                 }
                 appendLine("$prefix${current.javaClass.name}: [message redacted]")
-                current.stackTrace.forEach { frame -> appendLine("\tat ${sanitize(frame.toString())}") }
-                current.suppressed.forEach { appendThrowable(it, "\tSuppressed: ") }
-                current.cause?.let { appendThrowable(it, "Caused by: ") }
+                current.stackTrace.take(128).forEach { frame ->
+                    if (length < 32_768) appendLine("\tat ${sanitize(frame.toString())}")
+                }
+                current.suppressed.take(8).forEach { appendThrowable(it, "\tSuppressed: ", depth + 1) }
+                current.cause?.let { appendThrowable(it, "Caused by: ", depth + 1) }
             }
             appendThrowable(throwable, "")
         }
@@ -145,7 +170,7 @@ object LogBuffer {
             all.indexOfLast { it.level == LogLevel.ERROR }.takeIf { it >= 0 } ?: (all.size - 1)
         }
 
-        val startIndex = (targetIndex - precedingCount).coerceAtLeast(0)
+        val startIndex = (targetIndex - precedingCount.coerceIn(0, 100)).coerceAtLeast(0)
         val contextEntries = all.subList(startIndex, (targetIndex + 1).coerceAtMost(all.size))
         val targetEntry = all[targetIndex]
 

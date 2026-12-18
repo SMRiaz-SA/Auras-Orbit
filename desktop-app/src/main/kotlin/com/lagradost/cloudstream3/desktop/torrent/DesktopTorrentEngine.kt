@@ -151,7 +151,7 @@ object DesktopTorrentEngine {
         // buffering instead of issuing an unsupported action or delaying that GET.
         val encodedMagnet = URLEncoder.encode(magnetLink, "UTF-8")
         val streamUrl = "${binary.baseUrl}/stream?link=$encodedMagnet&index=$fileIdx&play"
-        AppLogger.i("DesktopTorrentEngine resolved stream URL: $streamUrl (File #$fileIdx, Seeds: $seeds, Peers: $peers)")
+        AppLogger.i("DesktopTorrentEngine resolved stream (File #$fileIdx, Seeds: $seeds, Peers: $peers)")
 
         startStatsPolling(hash)
 

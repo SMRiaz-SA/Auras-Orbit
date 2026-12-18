@@ -154,18 +154,16 @@ private class FilemoonCaptureSession(
             return
         }
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                val settings = ServiceWorkerController.getInstance().serviceWorkerWebSettings
-                serviceWorkerSettingsSnapshot = ServiceWorkerSettingsSnapshot(
-                    settings.blockNetworkLoads,
-                    settings.allowFileAccess,
-                    settings.allowContentAccess,
-                )
-                settings.apply {
-                    blockNetworkLoads = true
-                    allowFileAccess = false
-                    allowContentAccess = false
-                }
+            val settings = ServiceWorkerController.getInstance().serviceWorkerWebSettings
+            serviceWorkerSettingsSnapshot = ServiceWorkerSettingsSnapshot(
+                settings.blockNetworkLoads,
+                settings.allowFileAccess,
+                settings.allowContentAccess,
+            )
+            settings.apply {
+                blockNetworkLoads = true
+                allowFileAccess = false
+                allowContentAccess = false
             }
 
             val view = WebView(context)
@@ -177,7 +175,7 @@ private class FilemoonCaptureSession(
                 setSupportMultipleWindows(false)
                 allowFileAccess = false
                 allowContentAccess = false
-                // API 16+ defaults these deprecated file-origin flags to false; Orbit's minSdk is 23.
+                // API 16+ defaults these deprecated file-origin flags to false; Orbit's minSdk is 26.
                 blockNetworkLoads = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 cacheMode = WebSettings.LOAD_NO_CACHE
@@ -342,10 +340,6 @@ private class FilemoonCaptureSession(
     }
 
     private fun restoreServiceWorkerSettings(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
-            serviceWorkerSettingsSnapshot = null
-            return true
-        }
         val previous = serviceWorkerSettingsSnapshot ?: return true
         return try {
             val settings = ServiceWorkerController.getInstance().serviceWorkerWebSettings
@@ -361,7 +355,6 @@ private class FilemoonCaptureSession(
     }
 
     private fun keepServiceWorkerNetworkBlocked() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
         try {
             ServiceWorkerController.getInstance().serviceWorkerWebSettings.apply {
                 blockNetworkLoads = true

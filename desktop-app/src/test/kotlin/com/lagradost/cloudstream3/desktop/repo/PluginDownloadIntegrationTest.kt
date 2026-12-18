@@ -370,10 +370,46 @@ class PluginDownloadIntegrationTest {
                 version = 2,
                 fileHash = hash(pluginBytes),
             )
-            assertEquals(null, PluginFileUtils.downloadPlugin(plugin, source, listOf(plugin.url), client))
+            val failure = assertFailsWith<PluginFileUtils.ConversionFailure> {
+                PluginFileUtils.downloadPlugin(plugin, source, listOf(plugin.url), client)
+            }
+            assertTrue(failure.message.orEmpty().contains("DEX conversion"))
             assertEquals("old source", source.readText())
             assertEquals("old cache", sidecar.readText())
             assertEquals("old identity", marker.readText())
+            assertFalse(directory.listFiles().orEmpty().any { it.name.endsWith(".tmp") })
+        } finally {
+            client.dispatcher.executorService.shutdownNow()
+            client.connectionPool.evictAll()
+            server.stop(0)
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun interruptedDownloadPreservesInstalledVersion() = runBlocking {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/partial.cs3") { exchange ->
+            try {
+                exchange.sendResponseHeaders(HttpURLConnection.HTTP_OK, 1024)
+                exchange.responseBody.write(byteArrayOf(1, 2, 3))
+            } finally {
+                exchange.close()
+            }
+        }
+        server.start()
+        val directory = Files.createTempDirectory("plugin-interrupted-test").toFile()
+        val client = OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build()
+        try {
+            val installed = directory.resolve("StreamPlay.jar").apply { writeText("working") }
+            val plugin = SitePlugin(
+                name = "StreamPlay",
+                internalName = "StreamPlay",
+                version = 2,
+                url = "http://127.0.0.1:${server.address.port}/partial.cs3",
+            )
+            assertEquals(null, PluginFileUtils.downloadPlugin(plugin, installed, listOf(plugin.url), client))
+            assertEquals("working", installed.readText())
             assertFalse(directory.listFiles().orEmpty().any { it.name.endsWith(".tmp") })
         } finally {
             client.dispatcher.executorService.shutdownNow()

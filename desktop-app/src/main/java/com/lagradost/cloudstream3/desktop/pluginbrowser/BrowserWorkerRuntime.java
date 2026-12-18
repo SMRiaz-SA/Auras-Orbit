@@ -94,8 +94,9 @@ public final class BrowserWorkerRuntime {
                 throw new IOException("Missing required Orbit browser binary: " + name);
         }
         Files.createDirectories(appData);
-        Path work = Files.createTempDirectory(appData, ".orbit-browser-worker-");
+        Path work = BrowserWorkerDirectory.create();
         Handler callbacks = new Handler(Looper.getMainLooper());
+        Throwable operationFailure = null;
         try (var owner=new SharedBrowserProfile(verified,work,appData,pluginArchive);
              var scope = new InlineWebViewWorkerScope(
                 owner::open,
@@ -108,11 +109,19 @@ public final class BrowserWorkerRuntime {
                 try { android.webkit.CookieManager.awaitPendingOperations(); }
                 finally { cookieOwner=null; }
             }
+        } catch (IOException | RuntimeException | Error failure) {
+            operationFailure = failure;
+            throw failure;
         } finally {
             callbacks.removeCallbacksAndMessages(null);
             // Session.close owns its own directory. Do not recursively delete
             // unknown data if a browser cleanup has failed.
-            Files.deleteIfExists(work);
+            try {
+                Files.deleteIfExists(work);
+            } catch (IOException cleanup) {
+                if (operationFailure != null) operationFailure.addSuppressed(cleanup);
+                else throw cleanup;
+            }
         }
     }
 }

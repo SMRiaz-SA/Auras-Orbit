@@ -33,6 +33,8 @@ import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import com.lagradost.cloudstream3.actions.VideoClickAction
 import com.lagradost.cloudstream3.actions.VideoClickActionHolder
+import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.insecureApp
 import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.utils.DrmExtractorLink
@@ -304,9 +306,15 @@ object PluginProviderWorkerRegistry {
     ): ByteArray? {
         val request = runCatching { ProviderRpcJson.mapper.readTree(frame) }.getOrNull() ?: return null
         if (request.path("event").asText() != "hostRequest") return null
+        if (request.path("operation").asText() == "brokerHttp") {
+            if (!WindowsPluginIsolationProvision.required) return null
+            return ScopedWorkerAccess.handle(sourcePluginPath, request).toString().toByteArray(StandardCharsets.UTF_8)
+        }
         val requestId = request.path("requestId").asText().take(80)
         val response = ProviderRpcJson.mapper.createObjectNode().put("hostResponseId", requestId)
         return try {
+            // Required AppContainer qualification must not borrow unrestricted host extractors.
+            require(!WindowsPluginIsolationProvision.required) { "Host extractor delegation is not provisioned for AppContainer isolation" }
             require(workerPaths.isNotEmpty() && samePluginPath(workerPaths.last(), sourcePluginPath)) {
                 "Invalid plugin worker call chain"
             }
@@ -398,6 +406,7 @@ object PluginProviderWorkerRegistry {
                 workingDirectory = pluginFile.parentFile,
                 maxResponseBytes = MAX_PROVIDER_RPC_FRAME_BYTES,
                 workerKey = canonicalPath,
+                sessionAccessFactory = { ScopedWorkerAccess.provision(pluginFile, appDataDirectory) },
             )
         }
     }
@@ -409,6 +418,7 @@ object PluginProviderWorkerRegistry {
             workingDirectory = pluginFile.parentFile,
             maxResponseBytes = MAX_PROVIDER_RPC_FRAME_BYTES,
             workerKey = pluginFile.canonicalPath,
+            sessionAccessFactory = { ScopedWorkerAccess.provision(pluginFile, isolatedProfile) },
         )
         val ignoreSettings: (ByteArray) -> Boolean = { frame ->
             val node = ProviderRpcJson.mapper.readTree(frame)
@@ -427,11 +437,15 @@ object PluginProviderWorkerRegistry {
                     onIntermediateFrame = ignoreSettings,
                 ),
             )
-            require(descriptors.path("providers").isArray && descriptors.path("extractors").isArray) {
-                "Invalid candidate registration response"
+            try {
+                require(descriptors.path("providers").isArray && descriptors.path("extractors").isArray) {
+                    "Invalid candidate registration response"
+                }
+                descriptors.path("providers").forEach(ProviderRpcJson::decodeProviderDescriptor)
+                descriptors.path("extractors").forEach(ProviderRpcJson::decodeExtractorDescriptor)
+            } catch (failure: Exception) {
+                throw IllegalStateException("Plugin registration validation failed", failure)
             }
-            descriptors.path("providers").forEach(ProviderRpcJson::decodeProviderDescriptor)
-            descriptors.path("extractors").forEach(ProviderRpcJson::decodeExtractorDescriptor)
             val shutdown = readSuccess(
                 worker.request(
                     controlRequest("shutdown"),
@@ -535,22 +549,43 @@ object PluginProviderWorkerRegistry {
         val packagedExecutable = currentCommand?.let(::File)?.takeIf { file ->
             file.isFile && file.name.equals("Auras-Orbit.exe", ignoreCase = true)
         }
-        val appDataPath = appDataDirectory.canonicalPath
         val nativeHost = PluginBrowserResources.discover()
-        val browserDirectory = nativeHost?.let { listOf(it.absolutePath) }.orEmpty()
+        val scope = WindowsPluginIsolationProvision.resolve(pluginFile, appDataDirectory)
+        if (scope != null) {
+            check(PlatformPaths.currentOS == PlatformPaths.OS.WINDOWS && nativeHost != null) {
+                "Required AppContainer launcher unavailable"
+            }
+        }
+        val workerArchive = scope?.archive ?: pluginFile
+        val workerData = scope?.storage ?: appDataDirectory
+        val appDataPath = workerData.canonicalPath
+        fun wrap(command: List<String>): List<String> = if (scope != null) {
+            WorkerLaunchCommand.wrapAppContainer(command, requireNotNull(nativeHost), scope.packageSid, scope.storage)
+        } else {
+            WorkerLaunchCommand.wrap(command, nativeHost)
+        }
+        // Browser runtime and its host mediation are not yet provisioned for strict mode.
+        val browserDirectory = if (scope != null) emptyList() else nativeHost?.let { listOf(it.absolutePath) }.orEmpty()
         if (packagedExecutable != null) {
-            return WorkerLaunchCommand.wrap(listOf(packagedExecutable.absolutePath, "--auras-plugin-worker", pluginFile.canonicalPath, providerIndex.toString(), appDataPath) + browserDirectory, nativeHost)
+            val strictMarker = if (scope != null) listOf("--strict-broker") else emptyList()
+            return wrap(listOf(packagedExecutable.absolutePath, "--auras-plugin-worker", workerArchive.canonicalPath, providerIndex.toString(), appDataPath) + browserDirectory + strictMarker)
         }
 
+        check(scope == null) { "Strict mode requires the packaged runtime" }
         val javaExecutable = File(System.getProperty("java.home"), "bin/java${if (PlatformPaths.currentOS == PlatformPaths.OS.WINDOWS) ".exe" else ""}")
         val classPath = System.getProperty("java.class.path")
         check(javaExecutable.isFile && classPath.isNotBlank()) { "Cannot locate the Java runtime for a plugin worker" }
-        val workerClassPath = if (PlatformPaths.currentOS == PlatformPaths.OS.WINDOWS) {
-            windowsWorkerClassPath(classPath, appDataDirectory)
+        val workerClassPath = if (scope != null) {
+            // Never trust a classpath JAR cached in a worker-writable directory.
+            // The native launcher will reject overlong development commands instead of downgrading.
+            check(classPath.length <= 12_000) { "Strict development worker classpath exceeds launch budget; use packaged runtime" }
+            classPath
+        } else if (PlatformPaths.currentOS == PlatformPaths.OS.WINDOWS) {
+            windowsWorkerClassPath(classPath, workerData)
         } else {
             classPath
         }
-        return WorkerLaunchCommand.wrap(
+        return wrap(
             listOf(
                 javaExecutable.absolutePath,
                 "-cp",
@@ -561,7 +596,6 @@ object PluginProviderWorkerRegistry {
                 providerIndex.toString(),
                 appDataPath,
             ) + browserDirectory,
-            nativeHost,
         )
     }
 }
@@ -687,8 +721,13 @@ internal class WorkerBackedMainAPI(
                 }
             },
             onWorkerRequest = { frame ->
-                onHostRequest?.invoke(frame)
-                    ?: PluginProviderWorkerRegistry.handleHostRequest(pluginFile.canonicalPath, workerPaths, frame)
+                // Per-operation callbacks must not bypass the strict host capability boundary.
+                if (WindowsPluginIsolationProvision.required) {
+                    PluginProviderWorkerRegistry.handleHostRequest(pluginFile.canonicalPath, workerPaths, frame)
+                } else {
+                    onHostRequest?.invoke(frame)
+                        ?: PluginProviderWorkerRegistry.handleHostRequest(pluginFile.canonicalPath, workerPaths, frame)
+                }
             },
         )
         val response = ProviderRpcJson.mapper.readTree(bytes)
@@ -1054,7 +1093,6 @@ private class HostRoutedExtractorApi(
     override val name: String,
     override val mainUrl: String,
     override val requiresReferer: Boolean,
-    private val requestHost: (ObjectNode) -> JsonNode,
 ) : ExtractorApi() {
     override suspend fun getUrl(url: String, referer: String?): List<ExtractorLink>? {
         val links = mutableListOf<ExtractorLink>()
@@ -1076,11 +1114,10 @@ private class HostRoutedExtractorApi(
         result.path("subtitles").forEach { value -> subtitleCallback(ProviderRpcJson.decodeSubtitle(value)) }
     }
 
-    override fun getExtractorUrl(id: String): String = runBlocking {
+    override fun getExtractorUrl(id: String): String =
         invokeHost("getExtractorUrl", id = id).path("value").asText(id)
-    }
 
-    private suspend fun invokeHost(operation: String, url: String? = null, referer: String? = null, id: String? = null): JsonNode {
+    private fun invokeHost(operation: String, url: String? = null, referer: String? = null, id: String? = null): JsonNode {
         val frame = ProviderRpcJson.mapper.createObjectNode()
             .put("event", "hostRequest")
             .put("requestId", UUID.randomUUID().toString())
@@ -1089,7 +1126,7 @@ private class HostRoutedExtractorApi(
         url?.let { frame.put("url", it) }
         putNullableText(frame, "referer", referer)
         id?.let { frame.put("id", it) }
-        val response = requestHost(frame)
+        val response = PluginWorkerCallContext.request(frame)
         if (response.path("hostResponseId").asText() != frame.path("requestId").asText()) {
             throw PluginProviderRpcException("Mismatched host extractor response")
         }
@@ -1104,22 +1141,25 @@ private class HostRoutedExtractorApi(
     }
 }
 
-private class PluginWorkerCallContext(
+internal class PluginWorkerCallContext(
     val workerPaths: List<String>,
-) : ThreadContextElement<List<String>?>, AbstractCoroutineContextElement(Key) {
+    private val requestHost: (ObjectNode) -> JsonNode,
+) : ThreadContextElement<PluginWorkerCallContext?>, AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<PluginWorkerCallContext> {
-        private val currentPaths = ThreadLocal<List<String>?>()
-        fun current(): List<String> = currentPaths.get().orEmpty()
+        private val activeCall = ThreadLocal<PluginWorkerCallContext?>()
+        fun current(): List<String> = activeCall.get()?.workerPaths.orEmpty()
+        fun request(frame: ObjectNode): JsonNode =
+            (activeCall.get()?.requestHost ?: throw PluginProviderRpcException("Host request outside an active operation"))(frame)
     }
 
-    override fun updateThreadContext(context: CoroutineContext): List<String>? {
-        val previous = currentPaths.get()
-        currentPaths.set(workerPaths)
+    override fun updateThreadContext(context: CoroutineContext): PluginWorkerCallContext? {
+        val previous = activeCall.get()
+        activeCall.set(this)
         return previous
     }
 
-    override fun restoreThreadContext(context: CoroutineContext, oldState: List<String>?) {
-        if (oldState == null) currentPaths.remove() else currentPaths.set(oldState)
+    override fun restoreThreadContext(context: CoroutineContext, oldState: PluginWorkerCallContext?) {
+        if (oldState == null) activeCall.remove() else activeCall.set(oldState)
     }
 }
 
@@ -1537,7 +1577,7 @@ object PluginProviderWorkerMain {
 
     fun run(args: Array<String>) {
         require(args.size == 3 || args.size == 4) { "Expected plugin archive, provider index, app data path, optional host browser directory" }
-        if (args.size == 3) {
+        if (args.size == 3 || args[3] == "--strict-broker") {
             runWithContext(args, null)
         } else {
             System.setProperty("auras.data.dir", args[2])
@@ -1552,15 +1592,43 @@ object PluginProviderWorkerMain {
     // Browser-provisioned and legacy workers share this normal entry point.
     @Suppress("DEPRECATION") // Preserve fatal JVM errors during worker bootstrap.
     internal fun runWithContext(args: Array<String>, context: android.content.Context?) {
-        require(args.size == 3) { "Expected plugin archive, provider index, and app data path" }
+        require(args.size == 3 || (args.size == 4 && args[3] == "--strict-broker")) { "Expected plugin archive, provider index, and app data path" }
+        val strict = args.size == 4
+        if (strict) com.lagradost.runtime.security.PluginIsolationPolicy.enterVerifiedContainer()
         System.setProperty("auras.data.dir", args[2])
-        val pluginFile = File(args[0]).canonicalFile
-        require(pluginFile.isFile) { "Plugin archive does not exist" }
+        val sourcePlugin = File(args[0]).canonicalFile
+        require(sourcePlugin.isFile) { "Plugin archive does not exist" }
         val providerIndex = args[1].toIntOrNull()?.takeIf { it >= -1 } ?: error("Invalid provider index")
 
         val rawInput = DataInputStream(BufferedInputStream(FileInputStream(java.io.FileDescriptor.`in`)))
         val rawOutput = DataOutputStream(BufferedOutputStream(FileOutputStream(java.io.FileDescriptor.out)))
-        var activeHostRequest: ((ObjectNode) -> JsonNode)? = null
+        var firstPayload: ByteArray? = if (strict) {
+            val size = rawInput.readInt()
+            require(size in 1..MAX_PROVIDER_RPC_FRAME_BYTES)
+            ByteArray(size).also(rawInput::readFully)
+        } else {
+            null
+        }
+        val capability = firstPayload?.let {
+            ProviderRpcJson.mapper.readTree(it).path("brokerCapability").asText().also { token ->
+                require(token.length == 43 && token.all { char -> char.isLetterOrDigit() || char == '-' || char == '_' })
+            }
+        }
+        val pluginFile = if (strict) {
+            // Cleanup runs inside the verified AppContainer, under the worker's
+            // existing filesystem permissions. The host never traverses this tree.
+            val directory = ScopedWorkerStageCleanup.create(File(args[2]).toPath())
+            val key = ScopedWorkerStageCleanup.identity(directory)
+            Runtime.getRuntime().addShutdownHook(
+                Thread {
+                    ScopedWorkerStageCleanup.clean(directory, key)
+                },
+            )
+            require(sourcePlugin.length() in 1..(64L * 1024 * 1024))
+            java.nio.file.Files.copy(sourcePlugin.toPath(), directory.resolve(sourcePlugin.name)).toFile()
+        } else {
+            sourcePlugin
+        }
         System.setOut(PrintStream(System.err, true, StandardCharsets.UTF_8))
         System.setProperty("auras.logs.dir", PlatformPaths.logsDir.absolutePath.replace('\\', '/'))
         try {
@@ -1568,6 +1636,13 @@ object PluginProviderWorkerMain {
             // initSecurity initializes the data store. Do not initialize it twice.
             com.lagradost.cloudstream3.desktop.init.initSecurity(worker = true)
             com.lagradost.cloudstream3.desktop.init.initNetwork()
+            if (capability != null) {
+                val client = okhttp3.OkHttpClient.Builder()
+                    .addInterceptor(ScopedPluginHttpInterceptor(capability, PluginWorkerCallContext::request))
+                    .build()
+                app.baseClient = client
+                insecureApp.baseClient = client
+            }
             if (context == null) {
                 ExtensionLoader.loadAndInit(pluginFile)
             } else {
@@ -1578,7 +1653,7 @@ object PluginProviderWorkerMain {
             if (failure is VirtualMachineError || failure is ThreadDeath) throw failure
             AppLogger.e("PluginCompatibility", "Worker initialization failed: " + com.lagradost.runtime.loader.PluginFailureDiagnostics.classify(failure).name, failure)
             AppLogger.e("Plugin worker bootstrap failed for ${pluginFile.name}", failure)
-            reportBootstrapFailure(rawInput, rawOutput, failure)
+            reportBootstrapFailure(rawInput, rawOutput, failure, requestConsumed = strict)
             return
         }
         val providers = APIHolder.allProviders.filter { provider ->
@@ -1611,14 +1686,15 @@ object PluginProviderWorkerMain {
         }
 
         while (true) {
-            val size = try {
-                rawInput.readInt()
-            } catch (_: java.io.EOFException) {
-                return
+            val payload = firstPayload?.also { firstPayload = null } ?: run {
+                val size = try {
+                    rawInput.readInt()
+                } catch (_: java.io.EOFException) {
+                    return
+                }
+                require(size in 1..MAX_PROVIDER_RPC_FRAME_BYTES) { "Invalid provider RPC frame length" }
+                ByteArray(size).also(rawInput::readFully)
             }
-            require(size in 1..MAX_PROVIDER_RPC_FRAME_BYTES) { "Invalid provider RPC frame length" }
-            val payload = ByteArray(size)
-            rawInput.readFully(payload)
             val outputLock = Any()
             val hostRequestLock = Any()
             var acceptingEvents = true
@@ -1646,7 +1722,6 @@ object PluginProviderWorkerMain {
                 }
                 response
             }
-            activeHostRequest = ::requestHost
             val response = runCatching {
                 val request = ProviderRpcJson.mapper.readTree(payload)
                 currentOperation = request.path("operation").asText("unknown")
@@ -1662,9 +1737,8 @@ object PluginProviderWorkerMain {
                             if (acceptingEvents) writeFrame(bytes)
                         }
                     },
-                    requestHost = { frame ->
-                        (activeHostRequest ?: throw PluginProviderRpcException("Host extractor request made outside an active plugin call"))(frame)
-                    },
+                    // Capture this exact operation, never a mutable pointer to a future operation.
+                    requestHost = ::requestHost,
                 )
             }.fold(
                 onSuccess = { result -> ProviderRpcJson.mapper.createObjectNode().put("ok", true).set<JsonNode>("value", result ?: ProviderRpcJson.mapper.nullNode()) },
@@ -1679,22 +1753,28 @@ object PluginProviderWorkerMain {
                     if (acceptingEvents) writeFrame(frame)
                 }
             }
-            synchronized(outputLock) {
-                acceptingEvents = false
-                writeFrame(response)
+            // Serialize retirement with any host request currently reading its reply.
+            // The next operation must never consume a previous operation's host response.
+            synchronized(hostRequestLock) {
+                synchronized(outputLock) {
+                    acceptingEvents = false
+                    writeFrame(response)
+                }
             }
-            activeHostRequest = null
         }
     }
 
-    private fun reportBootstrapFailure(
+    internal fun reportBootstrapFailure(
         input: DataInputStream,
         output: DataOutputStream,
         failure: Throwable,
+        requestConsumed: Boolean = false,
     ) {
-        val requestSize = input.readInt()
-        require(requestSize in 1..MAX_PROVIDER_RPC_FRAME_BYTES) { "Invalid provider RPC bootstrap frame length" }
-        input.readFully(ByteArray(requestSize))
+        if (!requestConsumed) {
+            val requestSize = input.readInt()
+            require(requestSize in 1..MAX_PROVIDER_RPC_FRAME_BYTES) { "Invalid provider RPC bootstrap frame length" }
+            input.readFully(ByteArray(requestSize))
+        }
         val response = ProviderRpcJson.mapper.createObjectNode()
             .put("ok", false)
             .put("errorType", failure.javaClass.simpleName.take(160))
@@ -1761,7 +1841,6 @@ object PluginProviderWorkerMain {
                         name = descriptor.path("name").asText(),
                         mainUrl = descriptor.path("mainUrl").asText(),
                         requiresReferer = descriptor.path("requiresReferer").asBoolean(false),
-                        requestHost = requestHost,
                     ).also { it.sourcePlugin = HOST_EXTERNAL_EXTRACTOR_SOURCE }
                 }
                 synchronized(com.lagradost.cloudstream3.utils.extractorApis) {
@@ -1800,7 +1879,7 @@ object PluginProviderWorkerMain {
             val extractor = extractors[extractorIndex]
             require(request.path("extractorClass").asText() == extractor.javaClass.name) { "Extractor class changed in worker" }
             val args = request.path("arguments")
-            return runBlocking(Dispatchers.IO + PluginWorkerCallContext(request.path("workerPaths").map { it.asText() })) {
+            return runBlocking(Dispatchers.IO + PluginWorkerCallContext(request.path("workerPaths").map { it.asText() }, requestHost)) {
                 when (operation) {
                     "extractorGetUrl" -> extractor.getUrl(
                         args.path("url").asText(),
@@ -1831,7 +1910,7 @@ object PluginProviderWorkerMain {
         provider.lang = request.path("lang").asText(provider.lang)
         provider.storedCredentials = request.get("storedCredentials")?.takeUnless(JsonNode::isNull)?.asText()
         val args = request.path("arguments")
-        return runBlocking(Dispatchers.IO + PluginWorkerCallContext(request.path("workerPaths").map { it.asText() })) {
+        return runBlocking(Dispatchers.IO + PluginWorkerCallContext(request.path("workerPaths").map { it.asText() }, requestHost)) {
             when (request.path("operation").asText()) {
                 "ready" -> ProviderRpcJson.mapper.createObjectNode().put("ready", true)
                 "initializeProvider" -> {

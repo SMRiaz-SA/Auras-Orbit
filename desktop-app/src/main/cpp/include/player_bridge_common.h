@@ -74,6 +74,7 @@ typedef int  (*mpv_set_property_string_fn)(mpv_handle *ctx, const char *name, co
 extern JavaVM*   g_jvm;
 extern jobject   g_listener;
 extern jmethodID g_listenerMethod;
+extern std::mutex g_listenerMutex;
 
 extern mpv_handle* g_mpvHandle;
 extern std::mutex  g_mpvMutex;

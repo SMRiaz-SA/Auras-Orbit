@@ -210,6 +210,12 @@ require(!(orbitCs3AcceptanceAndroidTest &&
 }
 
 android {
+    // Local APKs omit Play-encrypted dependency metadata for reproducible signing.
+    // Bundles retain it for Google Play dependency inspection.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = true
+    }
     namespace = "com.auras.orbit"
     ndkVersion = "28.2.13676358"
     compileSdk {

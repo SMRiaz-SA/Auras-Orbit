@@ -31,16 +31,20 @@ object UniversalCrossProviderAggregator {
         val localTask = DesktopDownloadManager.tasks.value.find { task ->
             task.status == DownloadStatus.COMPLETED &&
                 task.existsOnDisk &&
+                task.season == request.season && task.episode == request.episode &&
                 (
-                    task.canonicalKey.equals(request.imdbId, ignoreCase = true) ||
-                        task.canonicalKey.equals(request.tmdbId?.toString(), ignoreCase = true) ||
-                        (task.showName.equals(request.title, ignoreCase = true) && task.season == request.season && task.episode == request.episode)
+                    (!request.imdbId.isNullOrBlank() && task.canonicalKey.equals(request.imdbId, ignoreCase = true)) ||
+                        (request.tmdbId != null && task.canonicalKey == request.tmdbId.toString()) ||
+                        (
+                            !request.primaryApiName.isNullOrBlank() && !request.primaryUrl.isNullOrBlank() &&
+                                task.apiName == request.primaryApiName && task.showUrl == request.primaryUrl
+                            )
                     )
         }
 
         if (localTask != null) {
             val localFile = File(localTask.filePath)
-            if (localFile.exists() && localFile.length() > 0) {
+            if (localFile.isFile && localFile.length() > 0) {
                 AppLogger.i("UniversalCrossProviderAggregator: Found local offline download -> ${localFile.absolutePath}")
                 send(
                     newExtractorLink(
@@ -57,7 +61,7 @@ object UniversalCrossProviderAggregator {
 
         coroutineScope {
             // 2. Query Stremio Addons in parallel (if IMDb ID available)
-            if (!request.imdbId.isNullOrBlank() || request.title.isNotBlank()) {
+            if (!request.imdbId.isNullOrBlank()) {
                 launch(Dispatchers.IO) {
                     try {
                         AppLogger.d("UniversalCrossProviderAggregator: Querying Stremio stream addons for '${request.title}' (imdb=${request.imdbId})")
@@ -70,6 +74,8 @@ object UniversalCrossProviderAggregator {
                                 launch { send(link) }
                             },
                         )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
                     } catch (e: Exception) {
                         AppLogger.w("Stremio addon aggregation failed: ${e.message}")
                     }

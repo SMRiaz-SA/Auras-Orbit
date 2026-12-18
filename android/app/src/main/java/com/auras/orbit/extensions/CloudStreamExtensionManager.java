@@ -424,21 +424,27 @@ public final class CloudStreamExtensionManager {
     }
 
     public List<PluginInfo> getCatalog(String repositoryUrl) {
-        File file = catalogFile(repositoryUrl);
-        if (!file.isFile()) return Collections.emptyList();
-        try (FileInputStream input = new FileInputStream(file)) {
-            JSONArray encoded = new JSONArray(new String(readLimited(input, MAX_JSON_BYTES), java.nio.charset.StandardCharsets.UTF_8));
-            RepositoryCatalogLimits.checkCatalogRecords(encoded.length());
-            ArrayList<PluginInfo> result = new ArrayList<>();
-            for (int index = 0; index < encoded.length(); index++) {
-                JSONObject item = encoded.optJSONObject(index);
-                if (item == null) continue;
-                PluginInfo plugin = PluginInfo.fromJson(item);
-                if (plugin != null) result.add(plugin);
+        synchronized (lock) {
+            File file = catalogFile(repositoryUrl);
+            if (!file.isFile()) {
+                File backup = new File(repositoryCacheDir, file.getName() + ".previous");
+                if (!backup.isFile()) return Collections.emptyList();
+                file = backup;
             }
-            return Collections.unmodifiableList(result);
-        } catch (IOException | JSONException ignored) {
-            return Collections.emptyList();
+            try (FileInputStream input = new FileInputStream(file)) {
+                JSONArray encoded = new JSONArray(new String(readLimited(input, MAX_JSON_BYTES), java.nio.charset.StandardCharsets.UTF_8));
+                RepositoryCatalogLimits.checkCatalogRecords(encoded.length());
+                ArrayList<PluginInfo> result = new ArrayList<>();
+                for (int index = 0; index < encoded.length(); index++) {
+                    JSONObject item = encoded.optJSONObject(index);
+                    if (item == null) continue;
+                    PluginInfo plugin = PluginInfo.fromJson(item);
+                    if (plugin != null) result.add(plugin);
+                }
+                return Collections.unmodifiableList(result);
+            } catch (IOException | JSONException ignored) {
+                return Collections.emptyList();
+            }
         }
     }
 
@@ -1509,26 +1515,31 @@ public final class CloudStreamExtensionManager {
         }
         File destination = catalogFile(repositoryUrl);
         File temporary = File.createTempFile("catalog-", ".tmp", repositoryCacheDir);
-        try (FileOutputStream output = new FileOutputStream(temporary)) {
+        try {
             JSONArray encoded = new JSONArray();
             for (PluginInfo plugin : plugins) encoded.put(plugin.toJson());
-            output.write(encoded.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            output.getFD().sync();
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                try {
-                    Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE,
-                            StandardCopyOption.REPLACE_EXISTING);
-                    return;
-                } catch (AtomicMoveNotSupportedException ignored) { }
+            byte[] bytes = encoded.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            if (bytes.length > MAX_JSON_BYTES) throw new IOException("Repository catalog exceeds the supported byte limit.");
+            try (FileOutputStream output = new FileOutputStream(temporary)) {
+                output.write(bytes);
+                output.getFD().sync();
             }
+            try {
+                Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+                return;
+            } catch (AtomicMoveNotSupportedException ignored) { }
             File backup = new File(repositoryCacheDir, destination.getName() + ".previous");
+            if (backup.exists() && !destination.exists() && !backup.renameTo(destination)) {
+                throw new IOException("Could not restore the previous catalog cache.");
+            }
             if (backup.exists() && !backup.delete()) throw new IOException("Could not clear the previous catalog backup.");
             boolean hadDestination = destination.exists();
             if (hadDestination && !destination.renameTo(backup)) throw new IOException("Could not preserve the previous catalog cache.");
             if (!temporary.renameTo(destination)) {
-                if (hadDestination) backup.renameTo(destination);
+                if (hadDestination && !backup.renameTo(destination)) {
+                    throw new IOException("Could not store the repository catalog; previous cache retained for recovery.");
+                }
                 throw new IOException("Could not store the repository catalog.");
             }
             if (backup.exists()) backup.delete();
@@ -1966,6 +1977,30 @@ public final class CloudStreamExtensionManager {
     private File catalogFile(String repositoryUrl) {
         return new File(repositoryCacheDir, sha256String(canonicalize(repositoryUrl) == null
                 ? repositoryUrl : canonicalize(repositoryUrl)) + ".json");
+    }
+
+    /** Only the deterministic archive in Orbit's private, non-redirected package directory
+     * may enter ordinary activation. This is an admission check, not a same-UID sandbox. */
+    boolean isManagedInstalledArchive(InstalledPlugin plugin) {
+        if (plugin == null || plugin.id == null || plugin.id.isEmpty() || plugin.filePath == null) return false;
+        return isManagedArchive(appContext.getFilesDir(), pluginDir, pluginFile(plugin.id),
+                new File(plugin.filePath));
+    }
+
+    static boolean isManagedArchive(File filesRoot, File managedDir, File expected, File supplied) {
+        try {
+            if (filesRoot == null || managedDir == null || expected == null || supplied == null
+                    || !supplied.isAbsolute() || !expected.getAbsoluteFile().equals(supplied.getAbsoluteFile())
+                    || !supplied.isFile()) return false;
+            File root = filesRoot.getCanonicalFile();
+            File privateDir = new File(root, "cloudstream/plugins");
+            if (!privateDir.equals(managedDir.getCanonicalFile())
+                    || !privateDir.equals(expected.getCanonicalFile().getParentFile())
+                    || !expected.getName().equals(supplied.getCanonicalFile().getName())) return false;
+            return !java.nio.file.Files.isSymbolicLink(supplied.toPath())
+                    && !java.nio.file.Files.isSymbolicLink(managedDir.toPath())
+                    && !java.nio.file.Files.isSymbolicLink(managedDir.getParentFile().toPath());
+        } catch (IOException | RuntimeException invalid) { return false; }
     }
 
     private File pluginFile(String pluginId) {

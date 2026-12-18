@@ -29,7 +29,73 @@ public final class TvHomeArtwork {
     private static final Set<String> currentKeys=new HashSet<>();
     private static final Set<Uri> supersededGrants=new HashSet<>();
     private static final Set<Uri> grantsToRevoke=new HashSet<>();
-    private static final long RETRY_MS=5*60*1000L;
+    private static final Set<Uri> failedRevocations=new HashSet<>();
+    private static final long RETRY_MS=30_000L;
+    private static final Map<String,Integer> attempts=new HashMap<>();
+    // Only in-process candidates; stored launcher hints remain opaque references.
+    private static final LinkedHashMap<String,ArtworkRepository.Candidate> candidates=new LinkedHashMap<>();
+    private static final Set<String> desiredReferences=new HashSet<>();
+    private static final Map<String,String> renderKeys=new HashMap<>();
+    private static final Map<String,Set<String>> renderReferences=new HashMap<>();
+    private static final Map<String,Long> candidateExpiry=new HashMap<>();
+    private static final int MAX_CANDIDATES=96;
+
+    static synchronized String captureReference(Context c,String profile,String provider,String raw,
+            ArtworkRepository.Role role,Map<String,String> headers,String origin){
+        String reference=reference(profile,provider,raw);
+        if(reference.isEmpty()||!ArtworkRepository.isSourceReference(reference)
+                ||ArtworkRepository.isSourceReference(raw)||ArtworkRepository.isLibraryReference(raw))
+            return reference;
+        try{
+            ArtworkRepository.Candidate candidate=ArtworkRepository.Candidate.provider(role,provider,raw,
+                    origin,headers);
+            if(reference.equals(ArtworkRepository.sourceReference(profile,candidate))){
+                // Do not replace a credential-bearing candidate with a bare history URL.
+                ArtworkRepository.Candidate previous=candidates.get(reference);
+                if(previous==null||!candidate.headersFor(candidate.url()).isEmpty()
+                        ||previous.headersFor(previous.url()).isEmpty()){
+                    long now=android.os.SystemClock.elapsedRealtime();
+                    boolean renewed=previous==null||now>=candidateExpiry.getOrDefault(reference,0L)
+                            ||!previous.headersFor(previous.url()).equals(candidate.headersFor(candidate.url()));
+                    candidates.put(reference,candidate);
+                    candidateExpiry.put(reference,now+300_000L);
+                    if(renewed){
+                        // The persisted reference can be unchanged when a provider supplies
+                        // fresh credentials. Reopen only the affected card's retry budget.
+                        boolean affected=false;
+                        for(Map.Entry<String,Set<String>> entry:renderReferences.entrySet()){
+                            if(!entry.getValue().contains(reference))continue;
+                            attempts.remove(entry.getKey());retryAfter.remove(entry.getKey());
+                            File marker=new File(directory(c),entry.getKey()+".retry");
+                            if(marker.isFile()){marker.setLastModified(0L);affected=true;}
+                            else if(!new File(directory(c),entry.getKey()).isFile())affected=true;
+                        }
+                        if(affected)TvHomeIntegration.schedule(c);
+                    }
+                }
+                while(candidates.size()>MAX_CANDIDATES){
+                    String oldest=candidates.keySet().iterator().next();
+                    candidates.remove(oldest);candidateExpiry.remove(oldest);
+                }
+            }
+        }catch(IllegalArgumentException ignored){}
+        return reference;
+    }
+
+    private static synchronized ArtworkRepository.Candidate candidate(String profile,String ref){
+        // The caller already checks exact card authorization; a concurrent begin() must not hide a live candidate.
+        if(ArtworkRepository.libraryReference(profile,ref).isEmpty())return null;
+        if(android.os.SystemClock.elapsedRealtime()>=candidateExpiry.getOrDefault(ref,0L)){
+            candidates.remove(ref);candidateExpiry.remove(ref);return null;
+        }
+        return candidates.get(ref);
+    }
+    private static boolean current(Context c,String profile){
+        if(!(c.getApplicationContext() instanceof com.auras.orbit.OrbitApplication))return false;
+        com.auras.orbit.OrbitApplication app=(com.auras.orbit.OrbitApplication)c.getApplicationContext();
+        return !app.isArchiveRecoveryBlocked()&&profile.equals(app.getLocalProfileStore().getActiveProfileId())
+                &&(TvHomeIntegration.enabled(c,profile,false)||TvHomeIntegration.enabled(c,profile,true));
+    }
     private TvHomeArtwork() {}
     public static final class Provider extends FileProvider {}
 
@@ -95,7 +161,57 @@ public final class TvHomeArtwork {
     private static Uri versionedUri(Context c,File file){
         return uri(c,file).buildUpon().appendQueryParameter("rev",Long.toString(file.lastModified())).build();
     }
+    private static final String REVOCATION_PREFS="orbit_tv_home_pending_revocations";
+    private static Set<String> pendingRevocations(Context c) {
+        return new HashSet<>(c.getSharedPreferences(REVOCATION_PREFS,Context.MODE_PRIVATE)
+                .getStringSet("uris",Collections.emptySet()));
+    }
+    private static boolean persistRevocations(Context c,Set<String> pending) {
+        return c.getSharedPreferences(REVOCATION_PREFS,Context.MODE_PRIVATE).edit()
+                .putStringSet("uris",new HashSet<>(pending)).commit();
+    }
+    private static boolean localCardUri(Context c,Uri uri) {
+        return uri!=null && (c.getPackageName()+".tvhome.artwork").equals(uri.getAuthority())
+                && uri.getLastPathSegment()!=null && uri.getLastPathSegment().matches("[0-9a-f]{64}\\.jpg");
+    }
+    /** Keep revocation evidence durably, never keep private artwork solely as a retry record. */
+    private static synchronized boolean revokeCardUri(Context c,Uri uri) {
+        if(!localCardUri(c,uri))return false;
+        Set<String> pending=pendingRevocations(c);
+        try {
+            c.revokeUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            if(pending.remove(uri.toString())&&!persistRevocations(c,pending)){
+                failedRevocations.add(uri);return false;
+            }
+            grantsToRevoke.remove(uri);failedRevocations.remove(uri);
+            return true;
+        }catch(RuntimeException denied){
+            grantsToRevoke.add(uri);failedRevocations.add(uri);
+            pending.add(uri.toString());
+            persistRevocations(c,pending);
+            return false;
+        }
+    }
+    private static synchronized boolean retryPendingRevocations(Context c) {
+        boolean clean=true;
+        Set<String> retry=new HashSet<>(pendingRevocations(c));
+        for(Uri uri:failedRevocations)retry.add(uri.toString());
+        for(String value:retry){
+            Uri uri=Uri.parse(value);
+            if(!localCardUri(c,uri)){
+                Set<String> pending=pendingRevocations(c);pending.remove(value);
+                if(!persistRevocations(c,pending))clean=false;
+            }else if(!revokeCardUri(c,uri))clean=false;
+        }
+        return clean;
+    }
+    private static synchronized boolean pendingCard(Context c,String name) {
+        for(String value:pendingRevocations(c))if(name.equals(Uri.parse(value).getLastPathSegment()))return true;
+        for(Uri uri:failedRevocations)if(name.equals(uri.getLastPathSegment()))return true;
+        return false;
+    }
     private static boolean grant(Context c,Uri uri) {
+        if(pendingCard(c,uri.getLastPathSegment()))return false;
         boolean granted=false;
         Intent home=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
         ResolveInfo selected=c.getPackageManager().resolveActivity(home,
@@ -113,8 +229,45 @@ public final class TvHomeArtwork {
         catch(RuntimeException ignored){}
         return granted;
     }
+    /** Fail closed on a profile transition even if the launcher database is unavailable. */
+    static synchronized void prepareProfile(Context c,String profile){
+        android.content.SharedPreferences prefs=c.getSharedPreferences("orbit_tv_home_art_owner",Context.MODE_PRIVATE);
+        String owner=profile==null?"":digest(profile);
+        boolean pendingClean=retryPendingRevocations(c);
+        if(owner.equals(prefs.getString("owner","uninitialised"))){
+            if(!pendingClean)TvHomeIntegration.scheduleArtworkRetry(c,RETRY_MS);
+            return;
+        }
+        active.clear();building.clear();currentKeys.clear();renderKeys.clear();renderReferences.clear();desiredReferences.clear();
+        displayed.clear();retryAfter.clear();attempts.clear();
+        // Preserve only newly captured in-memory candidates that prove the new profile.
+        candidates.keySet().removeIf(ref->profile==null||ArtworkRepository.libraryReference(profile,ref).isEmpty());
+        candidateExpiry.keySet().retainAll(candidates.keySet());
+        Set<Uri> stale=new HashSet<>(supersededGrants);stale.addAll(grantsToRevoke);
+        boolean clean=pendingClean;
+        for(Uri u:stale){
+            if(revokeCardUri(c,u))supersededGrants.remove(u);
+            else clean=false;
+        }
+        File dir=directory(c);
+        File[] files=dir.listFiles();
+        if(files==null)clean=false;
+        else for(File f:files)if(f.getName().matches("[0-9a-f]{64}\\.jpg")){
+            if(!revokeCardUri(c,versionedUri(c,f)))clean=false;
+            if(!revokeCardUri(c,uri(c,f)))clean=false;
+            // Delete private bytes even if permission revocation failed; the URI journal
+            // preserves the retry without leaving stale-profile artwork readable.
+            if(!f.delete()&&f.exists())clean=false;
+            File retry=new File(dir,f.getName()+".retry");
+            if(retry.exists()&&!retry.delete())clean=false;
+        }
+        if(!c.getSharedPreferences("orbit_tv_home_displayed",Context.MODE_PRIVATE).edit().clear().commit())clean=false;
+        if(!clean||!prefs.edit().putString("owner",owner).commit())
+            throw new IllegalStateException("Launcher artwork owner transition incomplete");
+    }
+
     static synchronized void begin(Context c) {
-        building.clear();currentKeys.clear();
+        building.clear();currentKeys.clear();desiredReferences.clear();
         grantsToRevoke.addAll(supersededGrants);supersededGrants.clear();
         // Retain only files actually published by Orbit across process death.
         displayed.clear();
@@ -131,9 +284,13 @@ public final class TvHomeArtwork {
                 stamp(c,profile,provider,backdrop),stamp(c,profile,provider,poster),
                 stamp(c,profile,provider,logo))+".jpg";
         building.add(name); currentKeys.add(key);
+        renderKeys.put(name,key);
+        renderReferences.put(name,new HashSet<>(Arrays.asList(still,backdrop,poster,logo)));
+        Collections.addAll(desiredReferences,still,backdrop,poster,logo);
         File output=new File(directory(c),name);
         File marker=new File(directory(c),name+".retry");
-        boolean refresh=marker.isFile() && System.currentTimeMillis()-marker.lastModified()>=RETRY_MS;
+        boolean refresh=marker.isFile() && System.currentTimeMillis()-marker.lastModified()>=RETRY_MS
+                && attempts.getOrDefault(name,0)<3;
         if(output.isFile() && !refresh){
             Uri u=versionedUri(c,output);
             if(grant(c,u)){
@@ -141,7 +298,7 @@ public final class TvHomeArtwork {
                 return u.toString();
             }
         }
-        if(!queued.contains(name) && queued.size()<26
+        if(!queued.contains(name) && queued.size()<26 && attempts.getOrDefault(name,0)<3
                 && android.os.SystemClock.elapsedRealtime()>=retryAfter.getOrDefault(name,0L)){
             queued.add(name);
             WORKER.execute(() -> render(c,name,profile,provider,title,episode,still,backdrop,poster,logo));
@@ -161,46 +318,80 @@ public final class TvHomeArtwork {
         }
         return "android.resource://"+c.getPackageName()+"/"+R.drawable.orbit_tv_banner;
     }
-    static synchronized void end(Context c) {
+    /** Keep artwork for existing, still-authorised previews during a deferred channel lookup. */
+    static synchronized void retainDisplayed(String key) {
+        currentKeys.add(key);
+        String name=displayed.get(key);
+        if(name!=null) building.add(name);
+    }
+    static synchronized void end(Context c,Set<Uri> committedUris) {
         active.clear();active.addAll(building);
+        // Read-back may show a still-authorised prior revision during deferred reconciliation.
+        for(Uri committed:committedUris){
+            if(committed.getAuthority()!=null && committed.getAuthority().equals(c.getPackageName()+".tvhome.artwork")
+                    && committed.getLastPathSegment()!=null
+                    && committed.getLastPathSegment().matches("[0-9a-f]{64}\\.jpg"))
+                active.add(committed.getLastPathSegment());
+        }
         displayed.keySet().retainAll(currentKeys);
         android.content.SharedPreferences.Editor editor=c.getSharedPreferences(
                 "orbit_tv_home_displayed",Context.MODE_PRIVATE).edit().clear();
         for(Map.Entry<String,String> e:displayed.entrySet())editor.putString(e.getKey(),e.getValue());
         editor.apply();
-        for(Uri stale:grantsToRevoke){
-            try{c.revokeUriPermission(stale,Intent.FLAG_GRANT_READ_URI_PERMISSION);}
-            catch(RuntimeException ignored){}
+        boolean cleanupRetry=false;
+        for(Uri stale:new HashSet<>(grantsToRevoke)){
+            if(committedUris.contains(stale))continue;
+            if(!revokeCardUri(c,stale))cleanupRetry=true;
         }
-        grantsToRevoke.clear();
         retryAfter.keySet().retainAll(active);
+        attempts.keySet().retainAll(active);
+        candidateExpiry.entrySet().removeIf(e->android.os.SystemClock.elapsedRealtime()>=e.getValue());
+        candidates.keySet().retainAll(candidateExpiry.keySet());
+        if(currentKeys.isEmpty()){candidates.clear();candidateExpiry.clear();}
+        renderKeys.keySet().retainAll(active);
+        renderReferences.keySet().retainAll(active);
         File[] files=directory(c).listFiles();
         if(files==null)return;
         for(File f:files)if(f.getName().matches("[0-9a-f]{64}\\.jpg")&&!active.contains(f.getName())){
-            try{
-                c.revokeUriPermission(versionedUri(c,f),Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                c.revokeUriPermission(uri(c,f),Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            }
-            catch(RuntimeException ignored){}
-            f.delete();
-            new File(directory(c),f.getName()+".retry").delete();
+            if(!revokeCardUri(c,versionedUri(c,f)))cleanupRetry=true;
+            if(!revokeCardUri(c,uri(c,f)))cleanupRetry=true;
+            if(!f.delete()&&f.exists()){cleanupRetry=true;continue;}
+            File marker=new File(directory(c),f.getName()+".retry");
+            if(marker.exists()&&!marker.delete())cleanupRetry=true;
         }
+        if(cleanupRetry)TvHomeIntegration.scheduleArtworkRetry(c,RETRY_MS);
     }
     private static synchronized boolean wanted(String name){return active.contains(name)||building.contains(name);}
+    private static boolean authorized(Context c,String profile,String name){
+        String key;
+        synchronized(TvHomeArtwork.class){key=renderKeys.get(name);}
+        return key!=null&&current(c,profile)&&TvHomeIntegration.isArtworkAuthorized(c,profile,key);
+    }
+    private static boolean hasArtwork(String value){return value!=null&&!value.isEmpty();}
     private static boolean publicArtwork(String value){
         return value!=null && value.startsWith("https://image.tmdb.org/") && !safeReference(value).isEmpty();
     }
-    private static Bitmap load(Context c,String profile,String provider,String raw,boolean logo) {
-        if(raw==null||raw.isEmpty())return null;
+    private static Bitmap load(Context c,String name,String profile,String provider,String raw,boolean logo) {
+        if(raw==null||raw.isEmpty()||!authorized(c,profile,name))return null;
         File f=source(c,profile,provider,raw);
         byte[] bytes=ArtworkRepository.readBoundedFile(f);
-        if(bytes==null && !safeReference(raw).isEmpty()
-                && raw.startsWith("https://image.tmdb.org/")){
+        if(bytes!=null&&!ArtworkRepository.isValidImageBytes(bytes))bytes=null;
+        if(bytes==null && authorized(c,profile,name)){
             try {
-                // The existing repository validates the public TMDB origin and bounds downloads.
-                ArtworkRepository.Candidate candidate=ArtworkRepository.Candidate.tmdb(
-                    ArtworkRepository.Role.BACKDROP,provider,raw);
-                bytes=ArtworkRepository.fetch(candidate,3500,null);
+                ArtworkRepository.Candidate request=candidate(profile,raw);
+                ArtworkRepository.Candidate retained=request;
+                if(publicArtwork(raw)){
+                    ArtworkRepository.Role role=ArtworkRepository.Role.BACKDROP;
+                    retained=ArtworkRepository.Candidate.tmdb(role,provider,raw);
+                    // Fetch a TV-sized public variant, retain under the original scoped identity.
+                    String sized=raw.replaceFirst("/t/p/(original|w[0-9]+)/","/t/p/"+(logo?"w500":"w1280")+"/");
+                    request=ArtworkRepository.Candidate.tmdb(role,provider,sized);
+                }
+                if(request!=null){
+                    bytes=ArtworkRepository.fetch(request,6000,null);
+                    if(!authorized(c,profile,name)||!ArtworkRepository.isValidImageBytes(bytes))return null;
+                    ArtworkRepository.retainDownloadedBytes(c,profile,retained,bytes);
+                }
             }catch(IllegalArgumentException ignored){}
         }
         if(bytes==null)return null;
@@ -220,21 +411,21 @@ public final class TvHomeArtwork {
         File temp=null;
         boolean published=false, incomplete=false;
         try{
-            if(!wanted(name))return;
-            art=load(c,profile,provider,still,false);
-            incomplete=art==null && publicArtwork(still);
+            if(!wanted(name)||!authorized(c,profile,name))return;
+            art=load(c,name,profile,provider,still,false);
+            incomplete=art==null && hasArtwork(still);
             if(art==null){
-                art=load(c,profile,provider,backdrop,false);
-                incomplete|=art==null && publicArtwork(backdrop);
+                art=load(c,name,profile,provider,backdrop,false);
+                incomplete|=art==null && hasArtwork(backdrop);
             }
             if(art==null){
-                art=load(c,profile,provider,poster,false);
-                incomplete|=art==null && publicArtwork(poster);
+                art=load(c,name,profile,provider,poster,false);
+                incomplete|=art==null && hasArtwork(poster);
             }
-            if(!wanted(name))return;
+            if(!wanted(name)||!authorized(c,profile,name))return;
             if(episode==null||episode.isEmpty()){
-                mark=load(c,profile,provider,logo,true);
-                incomplete|=mark==null && publicArtwork(logo);
+                mark=load(c,name,profile,provider,logo,true);
+                incomplete|=mark==null && hasArtwork(logo);
             }
             result=compose(art,mark,title,episode);
             temp=File.createTempFile("render-",".tmp",directory(c));
@@ -242,7 +433,7 @@ public final class TvHomeArtwork {
                 if(!result.compress(Bitmap.CompressFormat.JPEG,88,os))return;
             }
             synchronized(TvHomeArtwork.class){
-                if(wanted(name)){
+                if(wanted(name)&&authorized(c,profile,name)&&!pendingCard(c,name)){
                     File output=new File(directory(c),name);
                     Uri oldUri=output.isFile()?versionedUri(c,output):null;
                     published=temp.renameTo(output);
@@ -261,11 +452,18 @@ public final class TvHomeArtwork {
         finally{
             if(temp!=null)temp.delete();
             if(art!=null)art.recycle();if(mark!=null)mark.recycle();if(result!=null)result.recycle();
+            boolean retry=false;
             synchronized(TvHomeArtwork.class){
                 queued.remove(name);
-                if(!published&&wanted(name))retryAfter.put(name,android.os.SystemClock.elapsedRealtime()+60000L);
+                if(wanted(name)&&(!published||incomplete)){
+                    int count=attempts.getOrDefault(name,0)+1;
+                    attempts.put(name,count);
+                    retryAfter.put(name,android.os.SystemClock.elapsedRealtime()+RETRY_MS);
+                    retry=count<3;
+                }else if(published){attempts.remove(name);retryAfter.remove(name);}
             }
             if(published)TvHomeIntegration.schedule(c);
+            if(retry)TvHomeIntegration.scheduleArtworkRetry(c,RETRY_MS);
         }
     }
     private static final int SAFE_LEFT=180, SAFE_RIGHT=1120, SAFE_BOTTOM=632;

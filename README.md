@@ -1,5 +1,7 @@
 # Auras Orbit
 
+**Local development:** 1.0.0.31 (unreleased). Published stable remains 1.0.0.30. Android baseline currently requires API 26 due to maintained dependencies; API 23 restoration is not yet qualified.
+
 ### Your extensions. Your watchlist. Your screen.
 
 Auras Orbit brings the extensions you choose into one place to discover titles, play streams, and keep your own library and watch progress. It is an independent client: Orbit does not host media or curate provider catalogs, and what you can browse depends on the extensions and add-ons you install.
@@ -62,7 +64,7 @@ More Android setup and playback details are in the [Android guide](android/READM
 
 ## Providers and privacy
 
-Install only repositories and extensions you trust. Orbit does not host or verify their catalogs, links, or availability. Providers and add-ons may receive the search text or title IDs needed to answer your requests; their own privacy practices apply.
+Install only repositories and extensions you trust. Orbit does not host or verify their catalogs, links, or availability. Extension workers provide process/lifecycle isolation on Windows, not an OS security sandbox: third-party code may exercise the current user's filesystem and network authority. Android extensions can exercise the app's permissions. Archive validation does not establish that code is trustworthy. Providers and add-ons may receive the search text or title IDs needed to answer your requests; their own privacy practices apply.
 
 Orbit keeps profiles, settings, bookmarks, history, and playback progress in local app data. There is no Auras watch-tracking account or cross-device sync. Exported `.orbitlib` files contain saved titles, provider URLs, statuses, and progress; keep them private.
 

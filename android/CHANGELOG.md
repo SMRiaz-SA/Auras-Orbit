@@ -4,6 +4,84 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
+- Stremio: allow public catalogue requests to follow validated HTTPS redirects while blocking unsafe destinations.
+
+- Android TV: keep featured launcher selections available while Home and providers restore, so selecting a movie or series can open playback.
+
+- Added explicit per-profile isolation settings with archive-bound consent, bounded home/search/detail projection, and brokered direct and HLS playback with supported headerless subtitles. Unsupported capabilities fail closed.
+
+- Added an API 29+ isolated CS3 worker with bounded archive/IPC, explicit public HTTPS origin grants and disposable session lifecycle. The compatibility runtime remains the default.
+
+- Enforce exact managed CS3 archive paths during activation and preflight; retain shared extraction results under profile revocation until subscribers return.
+
+- Hardened canonical Stremio series identity and added bounded in-flight sharing for immutable, profile-scoped Stremio extraction results. Cancelled reference and extraction calls retain their reservations until actual retirement; stateful CS3 action/verifier sessions remain request-owned.
+
+- Retain non-cacheable next-episode preloads for a bounded exact-owner handoff; harden Stremio canonical episode identity, artwork credentials/retry recovery, and launcher programme metadata.
+
+- Hardened shared provider verification cancellation, late callback admission, TV artwork revocation recovery and TMDB request cancellation.
+
+- Android: retain failed plugin activation handles until quiescence and registration rollback, publish admitted package identity before provider notifications, and release plugin assets after cleanup.
+
+- Android: bind CS3 provider registration and hook restoration to the actually loaded package digest; bound normalization work and reverify package admission.
+- Android: reject invalid update digests before offering downloads, validate HTTPS redirect origins and transfer size, and check download-folder capabilities off the UI thread.
+- Android: handle synchronous media-source creation failures without recursive failover and stop stale-profile TV preview cleanup.
+
+- Android: verify installed CS3 archive digests at activation and capture credential-free artifact identity at playback failure.
+
+- Android: require complete person-search totals, verified person names and both filmography sections.
+
+- Android: validate resume media identity and duplicate episode IDs before navigation publication; reject inconsistent empty actor search responses.
+
+- Android: verify selected filmography listings against provider Details and typed TMDB identity, reject conflicts and require confirmation when verification is unavailable.
+
+- Android: reject explicitly declared non-media HTTP documents before playback parsing, remove superseded queued actor lookups, and reject incomplete person-search/filmography responses.
+
+- Android: require explicit selection of filmography search candidates even when only one is returned, and discard stale actor-generation search results.
+
+- Android: bound resume episode catalogue preparation and discard cancelled preparation jobs or unavailable saved progress.
+
+- Android: reuse resolved movie/series cast credits and person IDs for actor profiles, cache recent lookups, distinguish incomplete or ambiguous searches, and reject conflicting-year filmography matches.
+
+- Android TV: position title details metadata, synopsis, actions and genres near the bottom of the hero, with matching spacing around the metadata rules.
+
+- Android: resume eligible Continue Watching titles directly in Finding Links, restoring the saved position and validating the current provider and episode.
+
+- Android TV: place title-page Back actions in the fixed header using the square Sources-button theme; preserve return routing, focus tags and the existing phone layout.
+
+- Android: enforce catalogue write/read size parity, clean failed staging writes and retain previous catalogue data for recovery.
+
+- Android: serialize Jellyfin credential operations across store instances and shut down the reporting worker even when a terminal playback snapshot is unavailable.
+
+- Android: bind update sessions to Orbit's package identity and use unique installer session callbacks.
+- Android: enforce subtitle count limits using a single admission snapshot, revalidate resolved playback references and stop TV Home writes when a profile changes during launcher queries.
+
+- Android: separated bounded playback reference preparation from extraction workers, published Stremio stream candidates before optional subtitles, coalesced discovery updates and reused unchanged owner projections. Reserved later-provider representation under source-budget pressure; clarified unverified link counts and unsupported media responses.
+
+- Android keeps manual source choices during recovery, defers playback while backgrounded, and reports clearer provider matching outcomes while retaining usable partial links.
+
+- Android: expose live per-provider discovery outcomes and admitted link counts, preserve provider ownership in the Sources picker, and distinguish unmatched titles from empty stream results.
+
+- Android opens movie and episode playback when the CS3 registry recreates a current provider adapter.
+- Android retries the affected provider when a playback link expires, including freshly discovered links.
+- Android avoids ambiguous matches across search pages and shares concurrent provider discovery.
+- Android TV retries failed channel visibility requests.
+
+- Android TV Home: deterministic owned-row fault reconciliation, verified duplicate-channel cleanup, opt-in/profile transition checks and artwork candidate recovery during concurrent refresh.
+
+- Android: recognize bounded series premiere-year ranges; reject incomplete or unlocatable alternative search results; isolate failed canonical lookups and diagnostic failures from independent provider outcomes. Added deterministic cached-origin, metadata-only, and partial-search fixtures.
+
+- Android: updated Coil and Compose; removed obsolete SDK checks for the existing Android 8 minimum, hardened durable TV launcher state, and rejected ambiguous episode coordinates and invalidated playback references.
+
+- Android playback reuses verified provider-local references briefly and resolves compatible stream-only series after independent episode evidence checks.
+
+- Android TV Home now prepares eligible artwork independently, retries temporary failures, validates continuation eligibility and verifies launcher database reconciliation.
+
+- Android rejects updates without a valid published APK digest before opening an installation session.
+- Android rolls back newly acquired download-folder permissions when the selection cannot be saved.
+- Android journals incomplete folder selection transactions and reconciles them before admitting new downloads.
+- Android unifies eligible providers in Orbit Player link discovery, preserving original title history and provider-specific playback ownership. Adds combined movie, episode, next-episode and catalogue discovery with bounded identity matching.
+- Android TV retains authorised featured previews and artwork during temporary channel failures and retries unconfirmed launcher cleanup.
+
 ## [1.0.0.30](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.30) — 2026-12-16
 
 - Android adds isolated signed-release performance qualification tooling for seeded catalogues and metadata endurance.

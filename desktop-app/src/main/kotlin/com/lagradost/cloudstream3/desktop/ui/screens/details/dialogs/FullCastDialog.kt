@@ -239,7 +239,7 @@ fun FullCastDialog(
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) {
-                    items(filteredList, key = { it.actor.name + (it.roleString ?: "") + (it.voiceActor?.name ?: "") }) { actor ->
+                    items(filteredList) { actor ->
                         FullCastGridCard(
                             actor = actor,
                             provider = provider,

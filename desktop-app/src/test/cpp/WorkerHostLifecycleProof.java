@@ -37,6 +37,18 @@ public final class WorkerHostLifecycleProof {
         if (p.isAlive()) throw new AssertionError("Owned process survived supervisor termination");
     }
     public static void main(String[] args) throws Exception {
+        if (args.length>0 && args[0].equals("--environment")) {
+            if (System.getenv("ORBIT_TEST_PARENT_SECRET") != null)
+                throw new AssertionError("Parent secret inherited by worker");
+            if (System.getenv("JAVA_TOOL_OPTIONS") != null)
+                throw new AssertionError("Parent JVM options inherited by worker");
+            if (System.getenv("SystemRoot") == null || System.getenv("TEMP") == null)
+                throw new AssertionError("Required Windows environment missing");
+            if (System.getProperty("orbit.test.injected") != null)
+                throw new AssertionError("Parent JVM options changed worker JVM");
+            System.out.println("WORKER_ENVIRONMENT_PROOF_PASSED");
+            return;
+        }
         if (args.length>0 && args[0].equals("--echo")) {
             for (int i=1;i<args.length;i++)
                 System.out.println(Base64.getEncoder().encodeToString(args[i].getBytes(StandardCharsets.UTF_8)));
@@ -76,6 +88,19 @@ public final class WorkerHostLifecycleProof {
             throw new AssertionError("Argument quoting changed at " + i + ": expected=["+values[i]+"] actual=["+new String(Base64.getDecoder().decode(lines.get(i)),StandardCharsets.UTF_8)+"]");
         if(!new String(echo.getErrorStream().readAllBytes(),StandardCharsets.UTF_8).contains("STDERR_FIXTURE"))
             throw new AssertionError("Stderr not propagated");
+        var environmentProbe = new ProcessBuilder(wrap(launcher,javaCommand("--environment")));
+        environmentProbe.environment().put("ORBIT_TEST_PARENT_SECRET","synthetic-test-secret");
+        environmentProbe.environment().put("JAVA_TOOL_OPTIONS","-Dorbit.test.injected=true");
+        Process environmentWorker = environmentProbe.start();
+        try {
+            if (!environmentWorker.waitFor(15,TimeUnit.SECONDS) || environmentWorker.exitValue()!=0)
+                throw new AssertionError("Worker environment isolation proof failed");
+            if (!new String(environmentWorker.getInputStream().readAllBytes(),StandardCharsets.UTF_8)
+                    .contains("WORKER_ENVIRONMENT_PROOF_PASSED"))
+                throw new AssertionError("Worker environment proof marker missing");
+        } finally {
+            if (environmentWorker.isAlive()) environmentWorker.destroyForcibly();
+        }
         Path root=Files.createTempDirectory("orbit-worker-host-proof-");
         Process supervisor=null;
         List<ProcessHandle> owned=new ArrayList<>();

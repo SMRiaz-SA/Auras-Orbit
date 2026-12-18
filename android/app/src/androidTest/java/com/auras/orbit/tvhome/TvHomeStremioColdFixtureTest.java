@@ -209,7 +209,9 @@ public final class TvHomeStremioColdFixtureTest {
                 SavedTitle title=new SavedTitle(item.stableId,scoped,item.title,item.kind.name(),item.detailUrl,
                         item.posterUrl,item.year,item.overview);
                 boolean isSeries=item.kind==MediaKind.SERIES;
-                assertTrue(app(c).getLocalLibraryStore().recordPlaybackProgress(profile.id,title,1000,5000,
+                // Synthetic qualifying history; this fixture tests cold launcher routing,
+                // not sustained playback duration of the short local video fixture.
+                assertTrue(app(c).getLocalLibraryStore().recordPlaybackProgress(profile.id,title,180000,1800000,
                         isSeries?episode.stableId:"",isSeries?episode.title:"",isSeries?episode.season:-1,
                         isSeries?episode.number:-1,null));
             }

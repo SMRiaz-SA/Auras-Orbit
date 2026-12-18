@@ -186,4 +186,33 @@ class DesktopCookieJarTest {
         assertEquals(searchHtml, searchConsumed.html)
         assertNull(SettledPageCache.get(searchUrl))
     }
+
+    @Test
+    fun settledPageCacheKeepsDistinctRoutesAndRejectsUserInfo() {
+        SettledPageCache.clear()
+        try {
+            val route = "https://example.com/watch"
+            SettledPageCache.put(route, "first", "test")
+            assertNull(SettledPageCache.get("$route/"))
+            assertNull(SettledPageCache.get("$route#other"))
+            SettledPageCache.put("$route/", "second", "test")
+            assertEquals("first", SettledPageCache.consume(route)?.html)
+            assertEquals("second", SettledPageCache.consume("$route/")?.html)
+            val credentialUrl = "https://user:secret@example.com/watch"
+            SettledPageCache.put(credentialUrl, "private", "test")
+            assertNull(SettledPageCache.get(credentialUrl))
+        } finally {
+            SettledPageCache.clear()
+        }
+    }
+
+    @Test
+    fun debuggingSocketMustBelongToExpectedLoopbackPort() {
+        val valid = "ws://127.0.0.1:9222/devtools/page/fixture"
+        assertEquals(valid, SystemBrowserCdpBypass.verifiedPageSocket(valid, 9222))
+        assertNull(SystemBrowserCdpBypass.verifiedPageSocket(valid, 9223))
+        assertNull(SystemBrowserCdpBypass.verifiedPageSocket("ws://example.com:9222/devtools/page/fixture", 9222))
+        assertNull(SystemBrowserCdpBypass.verifiedPageSocket("ws://127.0.0.1:9222/devtools/browser/fixture", 9222))
+        assertNull(SystemBrowserCdpBypass.verifiedPageSocket("ws://user@127.0.0.1:9222/devtools/page/fixture", 9222))
+    }
 }

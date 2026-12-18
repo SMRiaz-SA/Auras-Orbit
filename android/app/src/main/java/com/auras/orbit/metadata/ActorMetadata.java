@@ -8,6 +8,7 @@ import java.util.List;
 public final class ActorMetadata {
     /** Fail explicitly for pathological metadata rather than allocating from untrusted size(). */
     public static final int MAX_CREDITS = 20_000;
+    public final int personId;
     public final String name;
     /** TMDB relative profile path, never an arbitrary image URL. */
     public final String profilePath;
@@ -19,6 +20,12 @@ public final class ActorMetadata {
 
     public ActorMetadata(String name, String profilePath, String biography, String birthday,
             String deathday, String placeOfBirth, List<Credit> credits) {
+        this(0, name, profilePath, biography, birthday, deathday, placeOfBirth, credits);
+    }
+
+    public ActorMetadata(int personId, String name, String profilePath, String biography,
+            String birthday, String deathday, String placeOfBirth, List<Credit> credits) {
+        this.personId = Math.max(0, personId);
         this.name = bounded(name, 160);
         this.profilePath = bounded(profilePath, 512);
         this.biography = bounded(biography, 4_000);
@@ -54,6 +61,7 @@ public final class ActorMetadata {
     }
 
     public static final class Credit {
+        public final int catalogId;
         public final String title;
         public final String year;
         public final String mediaType;
@@ -67,6 +75,12 @@ public final class ActorMetadata {
 
         public Credit(String title, String year, String mediaType, String role,
                 String posterPath) {
+            this(0, title, year, mediaType, role, posterPath);
+        }
+
+        public Credit(int catalogId, String title, String year, String mediaType, String role,
+                String posterPath) {
+            this.catalogId = Math.max(0, catalogId);
             this.title = bounded(title, 240);
             this.year = bounded(year, 16);
             this.mediaType = "TV".equalsIgnoreCase(mediaType) ? "TV" : "Movie";

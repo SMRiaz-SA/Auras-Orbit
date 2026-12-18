@@ -43,7 +43,7 @@ class HeroRepositoryImpl : HeroRepository {
             for (history in topHistory) {
                 val provider = providers.find { it.name == history.apiName }
                 val cacheKey = "${history.apiName}_${history.showUrl}"
-                if (provider != null && !DetailsCache.containsKey(history.showUrl) && HeroCache.getOrLoadPersisted(cacheKey) == null) {
+                if (provider != null && !DetailsCache.containsKey(provider, history.showUrl) && HeroCache.getOrLoadPersisted(cacheKey) == null) {
                     if (!prefetchingHistoryUrls.add(cacheKey)) continue
                     try {
                         val raw = DetailsRepository.fetchRaw(provider, history.showUrl)

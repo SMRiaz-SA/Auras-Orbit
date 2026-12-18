@@ -464,6 +464,24 @@ public final class LocalLibraryStore extends SQLiteOpenHelper {
         }
     }
 
+    /** Exact eligible progress row, with the same successor projection as the Home rail. */
+    public synchronized SavedTitle getContinueWatchingTitle(String profileId, String stableId) {
+        if (isBlank(profileId) || isBlank(stableId)) return null;
+        String sql = "SELECT p.*, CASE WHEN p.source_id<>'' AND p.source_id=s.source_id"
+                + " THEN s.detail_url ELSE '' END AS saved_detail_url, CASE WHEN p.source_id<>''"
+                + " AND p.source_id=s.source_id"
+                + " THEN s.poster_url ELSE '' END AS saved_poster_fallback_url FROM "
+                + TABLE_PLAYBACK + " p LEFT JOIN " + TABLE_TITLES
+                + " s ON p.profile_id=s.profile_id AND p.stable_id=s.stable_id"
+                + " WHERE p.profile_id=? AND p.stable_id=? AND (p.continuation_state='NEXT_EPISODE' OR (p.continuation_state<>'CAUGHT_UP' AND p.progress_ms>0"
+                + " AND (p.duration_ms<=0 OR p.progress_ms<p.duration_ms)))"
+                + " AND COALESCE(s.watch_status, p.watch_status)<>? LIMIT 1";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql,
+                new String[]{profileId, stableId, STATUS_COMPLETED})) {
+            return cursor.moveToFirst() ? projectSuccessorProgress(profileId, readPlaybackTitle(cursor)) : null;
+        }
+    }
+
     /** Checks one title's Continue Watching state without scanning or limiting the profile rail. */
     public synchronized boolean hasContinueWatching(String profileId, String stableId) {
         if (isBlank(profileId) || isBlank(stableId)) return false;

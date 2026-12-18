@@ -253,7 +253,7 @@ object MetadataPipeline {
                 )
 
                 // 3. Resolve Media Identity (Stage 1 Resolvers with Canonical Identity Caching)
-                val identityKey = "${cleanName.lowercase().trim()}_${loaded.year}_${loaded.type}"
+                val identityKey = playbackIdentityKey(loaded)
                 val suppliedMatch = suppliedIdentityMatch(cleanName, loaded.year, directImdbId, directTmdbId)
                 val activeMatch = resolveIdentityMatch(
                     identityKey = identityKey,
@@ -355,15 +355,24 @@ object MetadataPipeline {
     /**
      * Attempts to retrieve a verified IMDb ID from the in-memory identity cache.
      */
-    fun getCachedImdbId(showName: String?): String? {
-        if (showName.isNullOrBlank()) return null
-        val (cleanName, _) = TitleUtils.cleanProviderTitle(showName)
-        val cleanLower = cleanName.lowercase().trim()
+    private fun playbackIdentityKey(loaded: LoadResponse): String {
+        val (cleanName, _) = TitleUtils.cleanProviderTitle(loaded.name)
+        // Exact origin, type and year prevent homonyms and provider editions sharing a match.
+        return listOf(
+            ProfileManager.activeProfileId.toString(),
+            loaded.apiName,
+            loaded.url,
+            cleanName.lowercase().trim(),
+            loaded.year.toString(),
+            loaded.type.toString(),
+        )
+            .joinToString("") { "${it.length}:$it" }
+    }
+
+    fun getCachedImdbId(loaded: LoadResponse?): String? {
+        if (loaded == null || loaded.url.isBlank()) return null
         return synchronized(identityCacheLock) {
-            identityCache.values.firstOrNull { match ->
-                match.imdbId?.startsWith("tt", ignoreCase = true) == true &&
-                    (match.matchedTitle.equals(cleanName, ignoreCase = true) || match.matchedTitle.lowercase().trim() == cleanLower)
-            }?.imdbId
+            identityCache[playbackIdentityKey(loaded)]?.imdbId?.takeIf { it.matches(Regex("tt[0-9]+")) }
         }
     }
 

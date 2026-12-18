@@ -51,13 +51,13 @@ class PlayerStreamScraperTest {
         waitUntilInactive(scraper)
 
         assertFalse(scraper.isPreScrapeActive)
-        assertNull(LinkCache.get(episode.data))
+        assertNull(LinkCache.get(LinkCache.Key(provider, 0, "", episode.data)))
 
         scraper.preScrapeNextEpisode(episode, provider)
         waitUntilInactive(scraper)
 
         assertEquals(2, calls)
-        assertEquals("retry-success", LinkCache.get(episode.data)?.links?.single()?.name)
+        assertEquals("retry-success", LinkCache.get(LinkCache.Key(provider, 0, "", episode.data))?.links?.single()?.name)
     }
 
     @Test
@@ -90,8 +90,8 @@ class PlayerStreamScraperTest {
         oldLinkCallback(link("late-old-episode"))
         delay(50L)
 
-        assertNull(LinkCache.get(oldEpisode.data))
-        assertEquals("new-episode", LinkCache.get(newEpisode.data)?.links?.single()?.name)
+        assertNull(LinkCache.get(LinkCache.Key(provider, 0, "", oldEpisode.data)))
+        assertEquals("new-episode", LinkCache.get(LinkCache.Key(provider, 0, "", newEpisode.data))?.links?.single()?.name)
     }
 
     @Test
@@ -113,7 +113,7 @@ class PlayerStreamScraperTest {
         withTimeout(2_000L) { callbackThreadsDone.await() }
         waitUntilInactive(scraper)
 
-        assertEquals(24, LinkCache.get(episode.data)?.links?.size)
+        assertEquals(24, LinkCache.get(LinkCache.Key(provider, 0, "", episode.data))?.links?.size)
     }
 
     @Test
@@ -129,7 +129,32 @@ class PlayerStreamScraperTest {
         scraper.preScrapeNextEpisode(episode, provider)
         waitUntilInactive(scraper)
 
-        assertNull(LinkCache.get(episode.data))
+        assertNull(LinkCache.get(LinkCache.Key(provider, 0, "", episode.data)))
+    }
+
+    @Test
+    fun cacheSeparatesOpaquePayloadByProviderProfileAndTitle() {
+        val owner = fixtureProvider { _, _, _ -> true }
+        val other = fixtureProvider { _, _, _ -> true }
+        val key = LinkCache.Key(owner, 1, "title-a", "shared")
+        LinkCache.set(key, listOf(link("owner")), emptyList())
+        assertEquals("owner", LinkCache.get(key)?.links?.single()?.name)
+        assertNull(LinkCache.get(LinkCache.Key(other, 1, "title-a", "shared")))
+        assertNull(LinkCache.get(LinkCache.Key(owner, 2, "title-a", "shared")))
+        assertNull(LinkCache.get(LinkCache.Key(owner, 1, "title-b", "shared")))
+    }
+
+    @Test
+    fun unsuccessfulProviderResultDoesNotPopulatePreScrapeCache() = runBlocking {
+        val provider = fixtureProvider { _, _, callback ->
+            callback(link("partial"))
+            false
+        }
+        val scraper = PlayerStreamScraper(scope)
+        val episode = provider.newEpisode("episode-partial")
+        scraper.preScrapeNextEpisode(episode, provider)
+        waitUntilInactive(scraper)
+        assertNull(LinkCache.get(LinkCache.Key(provider, 0, "", episode.data)))
     }
 
     private suspend fun waitUntilInactive(scraper: PlayerStreamScraper) {

@@ -72,6 +72,11 @@
         android:supportsRtl="true"
         android:theme="@style/OrbitTheme"
         tools:targetApi="31">
+        <service
+            android:name=".extensions.IsolatedPluginService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":orbit_plugin_isolated" />
         <activity
             android:name=".ui.OrbitShellActivity"
             android:exported="true"
@@ -178,8 +183,7 @@
             android:exported="false"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize"
             android:resizeableActivity="true"
-            android:supportsPictureInPicture="true"
-            tools:targetApi="24" />
+            android:supportsPictureInPicture="true" />
         <receiver
             android:name=".player.OrbitPlayerActivity$PipActionReceiver"
             android:exported="false" />

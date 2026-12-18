@@ -70,14 +70,14 @@ public final class PhoneLinkDiscoveryViewInstrumentationTest {
         InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
             PhoneLinkDiscoveryView view = create(true, () -> {}, () -> {});
             view.updateSources(Collections.emptyList());
-            assertEquals("0 playable links found", text(view, "player_discovery_count"));
+            assertEquals("0 links found", text(view, "player_discovery_count"));
             PlaybackRequest.Source one = source("one", 1080);
             PlaybackRequest.Source two = source("two", 720);
             PlaybackRequest.Source three = source("three", 1080);
             view.updateSources(Collections.singletonList(one));
-            assertEquals("1 playable link found", text(view, "player_discovery_count"));
+            assertEquals("1 link found", text(view, "player_discovery_count"));
             view.updateSources(Arrays.asList(one, two, three));
-            assertEquals("3 playable links found", text(view, "player_discovery_count"));
+            assertEquals("3 links found", text(view, "player_discovery_count"));
             String qualities = text(view, "player_discovery_qualities");
             assertTrue(qualities, qualities.contains("1080"));
             assertTrue(qualities, qualities.contains("720"));

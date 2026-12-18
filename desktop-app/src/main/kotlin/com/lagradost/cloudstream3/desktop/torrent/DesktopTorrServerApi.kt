@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.common.logging.AppLogger
+import com.lagradost.common.net.readBoundedBytes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -53,6 +55,9 @@ class DesktopTorrServerApi(
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -77,12 +82,14 @@ class DesktopTorrServerApi(
                     AppLogger.e("TorrServer addTorrent failed: HTTP ${res.code}")
                     return@withContext null
                 }
-                val body = res.body.string()
+                val body = res.body.byteStream().readBoundedBytes(8 * 1024 * 1024)
                 val root = mapper.readTree(body)
                 val hash = root.get("hash")?.asText()?.takeIf { it.isNotBlank() }
                 AppLogger.d("TorrServer added torrent: $hash")
                 hash
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             AppLogger.e("TorrServer addTorrent error: ${e.message}")
             null
@@ -103,9 +110,11 @@ class DesktopTorrServerApi(
 
             httpClient.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) return@withContext null
-                val body = res.body.string()
+                val body = res.body.byteStream().readBoundedBytes(8 * 1024 * 1024)
                 mapper.readValue<TorrServerStats>(body)
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             null
         }
@@ -126,6 +135,8 @@ class DesktopTorrServerApi(
             httpClient.newCall(req).execute().use { res ->
                 res.isSuccessful
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             false
         }

@@ -63,6 +63,24 @@ class TmdbEpisodeArtworkRepository(
         return Collections.unmodifiableMap(stills)
     }
 
+    /** Independent canonical episode evidence, separate from display-only artwork. */
+    data class EpisodeEvidence(val title: String, val airDateMs: Long)
+
+    @Throws(IOException::class)
+    fun loadEvidence(seriesId: Int, season: Int, number: Int): EpisodeEvidence? {
+        if (seriesId <= 0 || season !in 1..MAX_SEASON_NUMBER || number !in 1..MAX_EPISODE_NUMBER) return null
+        checkNotCancelled()
+        val call = tmdb.tvSeasonsService().season(seriesId, season, "en-US")
+        activeCall.set(call)
+        if (cancellationRequested.get() || Thread.currentThread().isInterrupted) call.cancel()
+        val response = try { call.execute().requireBody() } finally { activeCall.compareAndSet(call, null) }
+        checkNotCancelled()
+        val exact = response.episodes.orEmpty().filter {
+            it.episode_number == number && it.season_number == season
+        }.singleOrNull() ?: return null
+        return EpisodeEvidence(exact.name.orEmpty(), exact.air_date?.time ?: 0L)
+    }
+
     private fun checkNotCancelled() {
         if (cancellationRequested.get() || Thread.currentThread().isInterrupted) {
             throw IOException("TMDB episode artwork request cancelled")

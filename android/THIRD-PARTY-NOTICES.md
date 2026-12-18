@@ -86,8 +86,8 @@ CloudStream's pinned stable [`TmdbProvider.kt`](https://github.com/recloudstream
 The pinned CloudStream project is GPL-3.0; the complete license text is included in the
 repository's [`LICENSE`](../android-reference/LICENSE). Orbit's TMDB transport overrides the SDK client with a
 fixed-host, public-DNS-pinned, redirect-disabled client with request, timeout, and response
-bounds. It uses [`tmdb-java` 2.13.0](https://github.com/UweTrottmann/tmdb-java/tree/v2.13.0),
-licensed Apache-2.0, plus Retrofit 2.11.0 and its Gson converter. The provider contains the
+bounds. It uses [`tmdb-java` 2.14.0](https://github.com/UweTrottmann/tmdb-java/tree/v2.14.0),
+licensed Apache-2.0, plus Retrofit 3.0.0 and its Gson converter. The provider contains the
 upstream public TMDB API key used by the pinned compatibility source.
 
 ## Torrentserver Orbit loopback engine

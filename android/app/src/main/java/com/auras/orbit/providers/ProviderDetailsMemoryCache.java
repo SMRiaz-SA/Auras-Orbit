@@ -38,6 +38,27 @@ public final class ProviderDetailsMemoryCache {
         return entry.details;
     }
 
+    /** Reuse the actual cached owner, not another wrapper's opaque execution context. */
+    public synchronized MediaProvider currentOwner(MediaProvider current, String profileId,
+            MediaItem seed, long nowMs) {
+        if (current == null || seed == null || profileId == null || profileId.isEmpty()
+                || current.descriptor() == null || !current.isRegistrationCurrent()
+                || !profileId.equals(current.profileScopeId())) return current;
+        for (Key key : new java.util.ArrayList<>(lru.keySet())) {
+            MediaProvider owner = key.provider;
+            if (!profileId.equals(key.profileId) || !seed.stableId.equals(key.stableId)
+                    || !seed.detailUrl.equals(key.detailUrl) || owner.descriptor() == null
+                    || !current.descriptor().id.equals(owner.descriptor().id)) continue;
+            if (owner != current && (current.owningPluginId() == null
+                    || !current.owningPluginId().equals(owner.owningPluginId()))) continue;
+            if (!profileId.equals(owner.profileScopeId()) || !owner.isRegistrationCurrent()) continue;
+            MediaItem details = get(owner, profileId, seed, nowMs);
+            if (details != null && details.kind == seed.kind
+                    && owner.isLoadedDetailsContextCurrent(details)) return owner;
+        }
+        return current;
+    }
+
     public synchronized boolean put(MediaProvider provider, String profileId,
                                     MediaItem seed, MediaItem details, long nowMs) {
         Key key = Key.of(provider, profileId, seed);

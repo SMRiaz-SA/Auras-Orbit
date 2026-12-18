@@ -63,6 +63,7 @@ class TmdbTitleMetadataRepository internal constructor(
             year(localized.releaseDate),
             image(localized.posterPath),
             image(localized.backdropPath),
+            localized.originalTitle ?: english?.originalTitle,
         )
     }
 

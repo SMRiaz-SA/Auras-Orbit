@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.desktop.ui.screens.links
 
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.desktop.profile.ProfileManager
 import com.lagradost.cloudstream3.desktop.ui.base.BaseMviViewModel
 import com.lagradost.cloudstream3.desktop.ui.screens.links.contract.LinksUiEffect
 import com.lagradost.cloudstream3.desktop.ui.screens.links.contract.LinksUiEvent
@@ -13,6 +14,8 @@ import com.lagradost.runtime.executor.SafePluginInvoker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class LinksViewModel : BaseMviViewModel<LinksUiState, LinksUiEvent, LinksUiEffect>(
     initialState = LinksUiState(
@@ -21,6 +24,7 @@ class LinksViewModel : BaseMviViewModel<LinksUiState, LinksUiEvent, LinksUiEffec
     ),
 ) {
     private var scrapeJob: Job? = null
+    private val scrapeGeneration = AtomicLong()
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -73,6 +77,10 @@ class LinksViewModel : BaseMviViewModel<LinksUiState, LinksUiEvent, LinksUiEffec
     }
 
     private fun scrapeLinks(provider: MainAPI, dataUrl: String) {
+        val generation = scrapeGeneration.incrementAndGet()
+        val profileId = ProfileManager.activeProfileId
+        val callbacksOpen = AtomicBoolean(true)
+        fun current() = scrapeGeneration.get() == generation && ProfileManager.activeProfileId == profileId
         scrapeJob?.cancel()
 
         updateState {
@@ -85,86 +93,92 @@ class LinksViewModel : BaseMviViewModel<LinksUiState, LinksUiEvent, LinksUiEffec
         }
 
         scrapeJob = viewModelScope.launch {
-            val linkCallback = SafePluginInvoker.wrapCallback("LinkCallback") { link: ExtractorLink ->
-                AppLogger.i("Plugin:${provider.name}", "Extracted link: ${link.name} (quality=${link.quality}, source=${link.source}) -> ${link.url}")
-                updateState {
-                    val newLinks = com.lagradost.cloudstream3.desktop.player.QualityDataHelper.sortLinks(links + link)
-                    val text = "Found ${newLinks.size} stream${if (newLinks.size == 1) "" else "s"}..."
-                    copy(links = newLinks, statusText = text)
-                }
-            }
-
-            val cleanImdb = if (dataUrl.startsWith("tt", ignoreCase = true)) dataUrl.substringBefore(":") else null
-            val parts = if (dataUrl.startsWith("tt", ignoreCase = true)) dataUrl.split(":") else emptyList()
-            val season = parts.getOrNull(1)?.toIntOrNull()
-            val episode = parts.getOrNull(2)?.toIntOrNull()
-            viewModelScope.launch(Dispatchers.IO) {
-                com.lagradost.cloudstream3.desktop.stremio.StremioAddonManager.searchStreams(
-                    imdbId = cleanImdb,
-                    season = season,
-                    episode = episode,
-                    title = provider.name,
-                    onLink = { linkCallback(it) },
-                )
-            }
-
-            val result = SafePluginInvoker.invoke(
-                tag = "LinksViewModel:${provider.name}",
-                providerName = provider.name,
-                timeoutMs = SafePluginInvoker.resolveScrapeTimeoutMs(provider.loadLinksTimeoutMs),
-                // Timeout on scraping is expected — links stream via callback and may already
-                // be in UI. A slow/dead extractor should not trip the circuit breaker.
-                penalizeOnTimeout = false,
-            ) {
-                provider.loadLinks(
-                    data = dataUrl,
-                    isCasting = false,
-                    subtitleCallback = SafePluginInvoker.wrapCallback("SubtitleCallback") { sub: SubtitleFile ->
-                        val cleanUrl = sub.url.trim()
-                        if (cleanUrl.isNotBlank()) {
-                            val cleanSub = sub.copy(url = cleanUrl, lang = sub.lang.trim())
-                            AppLogger.i("Plugin:${provider.name}", "Extracted subtitle: [${cleanSub.lang}] ${cleanSub.url}")
-                            updateState { copy(subtitles = (subtitles + cleanSub).distinctBy { it.url.trim().lowercase() }) }
-                        }
-                    },
-                    callback = linkCallback,
-                )
-            }
-
-            if (result.isSuccess) {
-                val finalLinks = uiState.value.links
-                val finalText = when {
-                    finalLinks.isEmpty() -> "No streams found for this title."
-                    else -> "Ready — ${finalLinks.size} stream${if (finalLinks.size == 1) "" else "s"} available."
-                }
-                AppLogger.i("Plugin:${provider.name}", "Scraping complete: ${finalLinks.size} streams, ${uiState.value.subtitles.size} subtitles")
-                updateState { copy(isScraping = false, statusText = finalText) }
-            } else {
-                val ex = result.exceptionOrNull()
-                if (ex is kotlinx.coroutines.CancellationException) {
-                    val finalLinks = uiState.value.links
-                    val text = "Search stopped (${finalLinks.size} found)."
-                    AppLogger.i("Plugin:${provider.name}", "Scraping cancelled by user")
-                    updateState { copy(isScraping = false, statusText = text) }
-                } else {
-                    val finalLinks = uiState.value.links
-                    if (finalLinks.isNotEmpty()) {
-                        // Timeout fired after links were already delivered via callback — not an error.
-                        val text = "Ready — ${finalLinks.size} stream${if (finalLinks.size == 1) "" else "s"} available."
-                        AppLogger.d("Plugin:${provider.name}", "Scrape timed out but ${finalLinks.size} links already found — suppressing error")
-                        updateState { copy(isScraping = false, statusText = text) }
-                    } else {
-                        AppLogger.e("Plugin:${provider.name}", "Error loading links: ${ex?.message}", ex)
-                        val text = "Error: ${ex?.message ?: "Failed to load streams"}"
-                        updateState { copy(isScraping = false, statusText = text) }
+            try {
+                val linkCallback = SafePluginInvoker.wrapCallback("LinkCallback") { link: ExtractorLink ->
+                    if (!current() || !callbacksOpen.get()) return@wrapCallback
+                    AppLogger.i("Plugin:${provider.name}", "Extracted link: ${link.name} (quality=${link.quality}, source=${link.source})")
+                    updateState {
+                        if (!current() || !callbacksOpen.get()) return@updateState this
+                        val newLinks = com.lagradost.cloudstream3.desktop.player.QualityDataHelper.sortLinks(links + link)
+                        val text = "Found ${newLinks.size} stream${if (newLinks.size == 1) "" else "s"}..."
+                        copy(links = newLinks, statusText = text)
                     }
                 }
+
+                val request = com.lagradost.cloudstream3.desktop.stremio.StremioPlaybackIdentity.fromPayload(dataUrl)
+                val addonJob = launch(Dispatchers.IO) {
+                    if (request != null) {
+                        com.lagradost.cloudstream3.desktop.stremio.StremioAddonManager
+                            .streamByExactIdentity(request, linkCallback)
+                    }
+                }
+
+                val result = SafePluginInvoker.invoke(
+                    tag = "LinksViewModel:${provider.name}",
+                    providerName = provider.name,
+                    timeoutMs = SafePluginInvoker.resolveScrapeTimeoutMs(provider.loadLinksTimeoutMs),
+                    // Timeout on scraping is expected — links stream via callback and may already
+                    // be in UI. A slow/dead extractor should not trip the circuit breaker.
+                    penalizeOnTimeout = false,
+                ) {
+                    provider.loadLinks(
+                        data = dataUrl,
+                        isCasting = false,
+                        subtitleCallback = SafePluginInvoker.wrapCallback("SubtitleCallback") { sub: SubtitleFile ->
+                            if (!current() || !callbacksOpen.get()) return@wrapCallback
+                            val cleanUrl = sub.url.trim()
+                            if (cleanUrl.isNotBlank()) {
+                                val cleanSub = sub.copy(url = cleanUrl, lang = sub.lang.trim())
+                                AppLogger.i("Plugin:${provider.name}", "Extracted subtitle: [${cleanSub.lang}]")
+                                updateState { if (current() && callbacksOpen.get()) copy(subtitles = (subtitles + cleanSub).distinctBy { it.url.trim() }) else this }
+                            }
+                        },
+                        callback = linkCallback,
+                    )
+                }
+
+                addonJob.join()
+                callbacksOpen.set(false)
+                if (!current()) return@launch
+                if (result.isSuccess && result.getOrNull() == true) {
+                    val finalLinks = uiState.value.links
+                    val finalText = when {
+                        finalLinks.isEmpty() -> "No streams found for this title."
+                        else -> "Ready — ${finalLinks.size} stream${if (finalLinks.size == 1) "" else "s"} available."
+                    }
+                    AppLogger.i("Plugin:${provider.name}", "Scraping complete: ${finalLinks.size} streams, ${uiState.value.subtitles.size} subtitles")
+                    updateState { if (current()) copy(isScraping = false, statusText = finalText) else this }
+                } else {
+                    val ex = result.exceptionOrNull()
+                    if (ex is kotlinx.coroutines.CancellationException) {
+                        val finalLinks = uiState.value.links
+                        val text = "Search stopped (${finalLinks.size} found)."
+                        AppLogger.i("Plugin:${provider.name}", "Scraping cancelled by user")
+                        updateState { if (current()) copy(isScraping = false, statusText = text) else this }
+                    } else {
+                        val finalLinks = uiState.value.links
+                        if (finalLinks.isNotEmpty()) {
+                            // Timeout fired after links were already delivered via callback — not an error.
+                            val text = "Ready — ${finalLinks.size} stream${if (finalLinks.size == 1) "" else "s"} available."
+                            AppLogger.d("Plugin:${provider.name}", "Scrape timed out but ${finalLinks.size} links already found — suppressing error")
+                            updateState { if (current()) copy(isScraping = false, statusText = text) else this }
+                        } else {
+                            AppLogger.e("Plugin:${provider.name}", "Error loading links: ${ex?.message}", ex)
+                            val text = "Error: ${ex?.message ?: "Failed to load streams"}"
+                            updateState { if (current()) copy(isScraping = false, statusText = text) else this }
+                        }
+                    }
+                }
+            } finally {
+                callbacksOpen.set(false)
             }
         }
     }
 
     private fun cancelScrape() {
+        scrapeGeneration.incrementAndGet()
         scrapeJob?.cancel()
+        updateState { copy(isScraping = false, statusText = "Search stopped (${links.size} found).") }
     }
 
     private fun saveWatchPosition(history: com.lagradost.common.storage.WatchHistory, positionMs: Long, durationMs: Long) {
@@ -183,6 +197,7 @@ class LinksViewModel : BaseMviViewModel<LinksUiState, LinksUiEvent, LinksUiEffec
     }
 
     override fun dispose() {
+        scrapeGeneration.incrementAndGet()
         scrapeJob?.cancel()
         super.dispose()
     }

@@ -30,6 +30,7 @@ object DexConversionWorker {
 
     @Synchronized
     fun convert(source: File, destination: File, timeoutMs: Long = DEFAULT_TIMEOUT_MS) {
+        com.lagradost.runtime.security.PluginIsolationPolicy.requireCompatibilityAllowed("Unrestricted DEX conversion")
         require(timeoutMs in 1..600_000L) { "Invalid conversion deadline" }
         require(source.isFile && source.canonicalFile != destination.canonicalFile) { "Invalid conversion input" }
         require(source.length() <= 64L * 1024 * 1024) { "Plugin archive exceeds compressed size limit" }

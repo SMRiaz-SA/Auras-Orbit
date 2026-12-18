@@ -10,6 +10,57 @@ import kotlin.test.assertTrue
 
 class DownloadsViewModelTest {
 
+    @Test
+    fun stagingUsesSavedDestinationAndRejectsUnsafeTaskIdentity() {
+        val root = java.nio.file.Files.createTempDirectory("orbit-staging-test").toFile().canonicalFile
+        try {
+            val id = java.util.UUID.randomUUID().toString()
+            val task = createSampleTask(
+                id,
+                "Movie",
+                filePath =
+                java.io.File(root, "Movies/Movie/video.mkv").absolutePath,
+            )
+            assertEquals(java.io.File(root, ".temp/$id"), DesktopDownloadManager.stagingDirectoryFor(task))
+            assertNull(DesktopDownloadManager.stagingDirectoryFor(task.copy(id = "../outside")))
+            assertNull(DesktopDownloadManager.stagingDirectoryFor(task.copy(filePath = "relative.mkv")))
+            assertNull(
+                DesktopDownloadManager.stagingDirectoryFor(
+                    task.copy(
+                        filePath =
+                        java.io.File(root, "Unrelated/video.mkv").absolutePath,
+                    ),
+                ),
+            )
+            val series = task.copy(
+                season = 1,
+                episode = 2,
+                filePath =
+                java.io.File(root, "Shows/Series/Season 01/video.mkv").absolutePath,
+            )
+            assertEquals(java.io.File(root, ".temp/$id"), DesktopDownloadManager.stagingDirectoryFor(series))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deniedPublicationKeepsStagingAndDoesNotCreateDestination() {
+        val directory = java.nio.file.Files.createTempDirectory("orbit-publish-test").toFile()
+        try {
+            val part = java.io.File(directory, "staging.part").apply { writeText("fixture") }
+            val destination = java.io.File(directory, "complete.mkv")
+            assertFalse(DesktopDownloadManager.publishCompletedFile(part, destination) { false })
+            assertTrue(part.isFile)
+            assertFalse(destination.exists())
+            assertTrue(DesktopDownloadManager.publishCompletedFile(part, destination))
+            assertEquals("fixture", destination.readText())
+            assertFalse(part.exists())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     private fun createSampleTask(
         id: String,
         showName: String,

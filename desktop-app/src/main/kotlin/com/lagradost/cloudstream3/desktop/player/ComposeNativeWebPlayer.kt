@@ -6,6 +6,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.SwingPanel
 import com.lagradost.cloudstream3.desktop.player.ipc.PlayerInboundEvent
 import com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge
+import com.lagradost.cloudstream3.desktop.player.webview.NativeSurfaceSession
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import kotlinx.coroutines.launch
 import java.awt.event.*
@@ -23,6 +24,7 @@ private val NULL_SKIP_INTERVAL_FLOW = kotlinx.coroutines.flow.flowOf<com.lagrado
 @Composable
 fun ComposeNativeWebPlayer(
     modifier: Modifier = Modifier.fillMaxSize(),
+    nativeSurface: NativeSurfaceSession,
     link: ExtractorLink?,
     title: String? = null,
     seriesPosterUrl: String? = null,
@@ -291,7 +293,7 @@ fun ComposeNativeWebPlayer(
             val wrapper = MetadataUpdatePayloadWrapper(
                 value = payload,
             )
-            NativePlayerBridge.postMessage(playerObjectMapper.writeValueAsString(wrapper))
+            nativeSurface.postMessage(playerObjectMapper.writeValueAsString(wrapper))
         } catch (e: Throwable) {
             com.lagradost.common.logging.AppLogger.e("pushSyncStateToWebView error: ${e.message}")
         }
@@ -313,7 +315,7 @@ fun ComposeNativeWebPlayer(
                 "type" to "show_toast",
                 "message" to toastMessage,
             )
-            NativePlayerBridge.postMessage(playerObjectMapper.writeValueAsString(payload))
+            nativeSurface.postMessage(playerObjectMapper.writeValueAsString(payload))
         }
     }
 
@@ -332,7 +334,7 @@ fun ComposeNativeWebPlayer(
                 statusText = p2pTelemetry.statusText,
             )
             try {
-                NativePlayerBridge.postMessage(playerObjectMapper.writeValueAsString(payload))
+                nativeSurface.postMessage(playerObjectMapper.writeValueAsString(payload))
             } catch (e: Throwable) {
                 com.lagradost.common.logging.AppLogger.e("pushP2pTelemetry error: ${e.message}")
             }
@@ -379,7 +381,7 @@ fun ComposeNativeWebPlayer(
                 pauseInfoMode = pauseInfoMode,
                 showPauseCast = showPauseCast,
             )
-            NativePlayerBridge.postMessage(playerObjectMapper.writeValueAsString(payload))
+            nativeSurface.postMessage(playerObjectMapper.writeValueAsString(payload))
         } catch (e: Throwable) {
             com.lagradost.common.logging.AppLogger.e("pushMetadataToWebView error: ${e.message}")
         }
@@ -393,6 +395,7 @@ fun ComposeNativeWebPlayer(
 
     BaseMpvPlayer(
         modifier = modifier,
+        nativeSurface = nativeSurface,
         link = link,
         title = title,
         subtitles = subtitles,
@@ -400,7 +403,7 @@ fun ComposeNativeWebPlayer(
         shouldPauseForResume = shouldPauseForResume,
         playbackGeneration = playbackGeneration,
         onPlaybackReady = {
-            com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.executeScript("if (window.__dismissProbingOverlay) window.__dismissProbingOverlay();")
+            nativeSurface.executeScript("if (window.__dismissProbingOverlay) window.__dismissProbingOverlay();")
             currentOnPlaybackReady()
         },
         onPlaybackError = currentOnPlaybackError,
@@ -417,11 +420,13 @@ fun ComposeNativeWebPlayer(
         onEventLoopReady = { h ->
             playerState?.updateAudioFilters()
             if (isUiReady) {
-                NativePlayerBridge.startMpvSync(com.sun.jna.Pointer.nativeValue(h))
+                nativeSurface.startMpvSync(com.sun.jna.Pointer.nativeValue(h))
             }
         },
         onPreInitialize = { handle, canvasWid, w, h ->
-            val childHwnd = NativePlayerBridge.initWebView(canvasWid, w, h)
+            isUiReady = false
+            val childHwnd = nativeSurface.open(canvasWid, w, h)
+            check(childHwnd != 0L) { "Windows player surface could not be initialized" }
             MpvLibrary.INSTANCE.mpv_set_option_string(handle, "wid", childHwnd.toString())
             MpvLibrary.INSTANCE.mpv_set_option_string(handle, "vo", "gpu")
             MpvLibrary.INSTANCE.mpv_set_option_string(handle, "gpu-api", "d3d11")
@@ -486,7 +491,7 @@ fun ComposeNativeWebPlayer(
                 com.lagradost.common.logging.AppLogger.e("[NativePlayer] player-ui resources not found!")
             }
 
-            NativePlayerBridge.setEventListener(object : NativePlayerBridge.NativePlayerEventListener {
+            nativeSurface.setEventListener(object : NativePlayerBridge.NativePlayerEventListener {
                 override fun onPlayerEvent(type: String, value: String) {
                     if (type != "message") return
 
@@ -502,9 +507,9 @@ fun ComposeNativeWebPlayer(
                             pushSyncStateToWebView()
                             val nativeHandle = playerState?.getNativeHandleValue() ?: com.sun.jna.Pointer.nativeValue(handle)
                             if (nativeHandle != 0L) {
-                                NativePlayerBridge.startMpvSync(nativeHandle)
+                                nativeSurface.startMpvSync(nativeHandle)
                             }
-                            NativePlayerBridge.focusWebView()
+                            nativeSurface.focusWebView()
                         }
                         is PlayerInboundEvent.SelectShader -> {
                             playerState?.setShader(event.name)
@@ -519,7 +524,7 @@ fun ComposeNativeWebPlayer(
                                     val json = playerObjectMapper.writeValueAsString(
                                         mapOf("type" to "subtitle_search_results", "results" to allResults),
                                     )
-                                    NativePlayerBridge.postMessage(json)
+                                    nativeSurface.postMessage(json)
                                 } catch (e: Exception) {
                                     com.lagradost.common.logging.AppLogger.e("Player:Web", "searchSubtitles error: ${e.message}", e)
                                 }
@@ -568,13 +573,13 @@ fun ComposeNativeWebPlayer(
                                         val toastJson = playerObjectMapper.writeValueAsString(
                                             mapOf("type" to "show_toast", "message" to "Loaded subtitle: $cleanName"),
                                         )
-                                        NativePlayerBridge.postMessage(toastJson)
+                                        nativeSurface.postMessage(toastJson)
                                     } else {
                                         com.lagradost.common.logging.AppLogger.w("Player:Web", "Failed to extract/download subtitle for '$name'")
                                         val errToastJson = playerObjectMapper.writeValueAsString(
                                             mapOf("type" to "show_toast", "message" to "Failed to download subtitle: $name"),
                                         )
-                                        NativePlayerBridge.postMessage(errToastJson)
+                                        nativeSurface.postMessage(errToastJson)
                                     }
                                 } catch (e: Exception) {
                                     com.lagradost.common.logging.AppLogger.e("Player:Web", "downloadSubtitle error: ${e.message}", e)
@@ -663,7 +668,7 @@ fun ComposeNativeWebPlayer(
                         is PlayerInboundEvent.TogglePip -> {
                             val nextPip = !com.lagradost.cloudstream3.desktop.ui.PipState.isPipMode.value
                             com.lagradost.cloudstream3.desktop.ui.PipState.setPipMode(nextPip)
-                            NativePlayerBridge.executeScript("if(window.setPipUi) window.setPipUi($nextPip);")
+                            nativeSurface.executeScript("if(window.setPipUi) window.setPipUi($nextPip);")
                         }
                         is PlayerInboundEvent.StartWindowDrag -> {
                             val hwnd = com.sun.jna.Native.getComponentID(window)
@@ -706,7 +711,7 @@ fun ComposeNativeWebPlayer(
                             }
                         }
                         is PlayerInboundEvent.FocusWebView -> {
-                            NativePlayerBridge.focusWebView()
+                            nativeSurface.focusWebView()
                         }
                         is PlayerInboundEvent.ExitPlayer -> {
                             scope.launch(kotlinx.coroutines.Dispatchers.Main) {
@@ -724,7 +729,7 @@ fun ComposeNativeWebPlayer(
                                 val toastJson = playerObjectMapper.writeValueAsString(
                                     mapOf("type" to "show_toast", "message" to "Diagnostics copied to clipboard"),
                                 )
-                                NativePlayerBridge.postMessage(toastJson)
+                                nativeSurface.postMessage(toastJson)
                             }
                         }
                         is PlayerInboundEvent.ChangeLink -> {
@@ -986,39 +991,29 @@ fun ComposeNativeWebPlayer(
             })
 
             if (tempFile.exists()) {
-                NativePlayerBridge.loadUrl(tempFile.absoluteFile.toURI().toString())
+                nativeSurface.loadUrl(tempFile.absoluteFile.toURI().toString())
             }
         },
         videoRenderer = { videoCanvas, _ ->
             DisposableEffect(Unit) {
                 val componentListener = object : ComponentAdapter() {
                     override fun componentResized(e: ComponentEvent) {
-                        NativePlayerBridge.resizeWebView(e.component.width, e.component.height)
+                        nativeSurface.resizeWebView(e.component.width, e.component.height)
                     }
                 }
                 videoCanvas.addComponentListener(componentListener)
                 // Force initial layout push so WebView isn't hidden until the first resize
-                NativePlayerBridge.resizeWebView(videoCanvas.width, videoCanvas.height)
+                nativeSurface.resizeWebView(videoCanvas.width, videoCanvas.height)
                 onDispose {
                     videoCanvas.isVisible = false
                     videoCanvas.removeComponentListener(componentListener)
-                    NativePlayerBridge.resizeWebView(0, 0)
-                    NativePlayerBridge.stopMpvSync()
-                    NativePlayerBridge.setEventListener(null)
+                    nativeSurface.retire()
 
                     if (com.lagradost.cloudstream3.desktop.ui.PipState.isPipMode.value) {
                         com.lagradost.cloudstream3.desktop.ui.PipState.setPipMode(false)
                     }
 
-                    // Push the heavy WebView teardown to a background daemon thread
-                    // to prevent blocking the Compose EDT on first exit.
-                    java.lang.Thread({
-                        com.lagradost.common.logging.AppLogger.i("NativePlayer: Destroying WebView on daemon thread...")
-                        NativePlayerBridge.destroyWebView()
-                    }, "cs3-webview-dispose").apply {
-                        isDaemon = true
-                        start()
-                    }
+                    // The owner-specific retirement above reserves the native surface until teardown completes.
                 }
             }
 
@@ -1026,7 +1021,7 @@ fun ComposeNativeWebPlayer(
                 if (isExiting) {
                     videoCanvas.isVisible = false
                     videoCanvas.bounds = java.awt.Rectangle(0, 0, 0, 0)
-                    NativePlayerBridge.resizeWebView(0, 0)
+                    nativeSurface.resizeWebView(0, 0)
                 }
             }
 

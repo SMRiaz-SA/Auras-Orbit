@@ -99,6 +99,14 @@ public final class Cs3JobDefaultImplsNormalizerTest {
                 staticInput, isolated));
     }
 
+    @Test public void boundsAggregateNormalizedDexWithoutOverflow() throws Exception {
+        int limit = 192 * 1024 * 1024;
+        assertEquals(limit, Cs3JobDefaultImplsNormalizer.checkedNormalizedTotal(limit - 1, 1));
+        assertThrows(IOException.class, () -> Cs3JobDefaultImplsNormalizer.checkedNormalizedTotal(limit, 1));
+        assertThrows(IOException.class, () -> Cs3JobDefaultImplsNormalizer.checkedNormalizedTotal(1, Integer.MAX_VALUE));
+        assertThrows(IOException.class, () -> Cs3JobDefaultImplsNormalizer.checkedNormalizedTotal(-1, 1));
+    }
+
     private static byte[] fixtureDex(Opcode opcode, boolean includeUnrelatedCall) throws IOException {
         return fixtureDex(opcode, includeUnrelatedCall, false);
     }

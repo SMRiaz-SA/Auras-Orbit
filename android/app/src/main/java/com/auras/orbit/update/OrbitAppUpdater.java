@@ -33,6 +33,8 @@ public final class OrbitAppUpdater {
     private static final Pattern VERSION_PATTERN =
             Pattern.compile("^(\\d+)\\.(\\d+)\\.(\\d+)(?:\\.(\\d+))?$");
     private static final int MAX_RELEASE_RESPONSE_BYTES = 8 * 1024 * 1024;
+    private static final long MAX_APK_BYTES = 512L * 1024L * 1024L;
+    private static final int MAX_DOWNLOAD_REDIRECTS = 5;
 
     private OrbitAppUpdater() { }
 
@@ -42,6 +44,7 @@ public final class OrbitAppUpdater {
         long currentVersionCode = androidVersionCode(currentVersionName);
         HttpURLConnection connection = (HttpURLConnection) new URL(RELEASES_URL).openConnection();
         connection.setRequestMethod("GET");
+        connection.setInstanceFollowRedirects(false);
         connection.setConnectTimeout(15_000);
         connection.setReadTimeout(30_000);
         connection.setRequestProperty("Accept", "application/vnd.github.v3+json");
@@ -80,6 +83,13 @@ public final class OrbitAppUpdater {
                         asset.optString("name", ""), downloadUrl,
                         asset.isNull("digest") ? null : asset.optString("digest", null),
                         asset.optLong("size", -1L), release.optString("node_id", ""));
+            }
+            if (best != null) {
+                Digest.parse(best.digest);
+                if (!isReleaseAssetUrl(new URL(best.downloadUrl), true)) {
+                    throw new IOException("The release APK URL is not a trusted GitHub HTTPS download.");
+                }
+                if (best.assetSize > MAX_APK_BYTES) throw new IOException("The release APK exceeds the allowed download size.");
             }
             return best;
         } finally {
@@ -145,33 +155,28 @@ public final class OrbitAppUpdater {
     public static void downloadAndInstall(Activity activity, Update update, ProgressListener progress)
             throws Exception {
         if (activity == null || update == null) throw new IllegalArgumentException("An Activity and update are required.");
+        Digest digest = Digest.parse(update.digest);
         URL apkUrl = new URL(update.downloadUrl);
-        if (!"https".equalsIgnoreCase(apkUrl.getProtocol())
-                || !"github.com".equalsIgnoreCase(apkUrl.getHost())) {
-            throw new IOException("The release APK URL is not a GitHub HTTPS download.");
-        }
-
-        HttpURLConnection connection = (HttpURLConnection) apkUrl.openConnection();
-        connection.setConnectTimeout(20_000);
-        connection.setReadTimeout(60_000);
-        connection.setInstanceFollowRedirects(true);
-        connection.setRequestProperty("User-Agent", USER_AGENT);
-        connection.setRequestProperty("Accept", "application/octet-stream");
+        HttpURLConnection connection = openReleaseDownload(apkUrl);
         int sessionId = -1;
         try {
             int responseCode = connection.getResponseCode();
             if (responseCode != HttpURLConnection.HTTP_OK) {
                 throw new IOException("The release APK download failed with HTTP " + responseCode + ".");
             }
-            long contentLength = update.assetSize > 0L
-                    ? update.assetSize : contentLength(connection);
-            if (contentLength > 512L * 1024L * 1024L) {
+            long wireLength = contentLength(connection);
+            if (update.assetSize > 0L && wireLength >= 0L && update.assetSize != wireLength) {
+                throw new IOException("The release APK response size does not match GitHub release metadata.");
+            }
+            long contentLength = update.assetSize > 0L ? update.assetSize : wireLength;
+            if (contentLength > MAX_APK_BYTES) {
                 throw new IOException("The release APK exceeds the allowed download size.");
             }
-            Digest digest = Digest.parse(update.digest);
             PackageInstaller packageInstaller = activity.getPackageManager().getPackageInstaller();
             PackageInstaller.SessionParams params =
                     new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            // Bind the installation to Orbit; a different package must not be installed as an update.
+            params.setAppPackageName(activity.getPackageName());
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
             }
@@ -179,28 +184,30 @@ public final class OrbitAppUpdater {
             sessionId = packageInstaller.createSession(params);
 
             long transferred = 0L;
-            MessageDigest verifier = digest == null ? null : MessageDigest.getInstance(digest.algorithm);
+            MessageDigest verifier = MessageDigest.getInstance(digest.algorithm);
             try (InputStream input = connection.getInputStream();
                  PackageInstaller.Session session = packageInstaller.openSession(sessionId);
                  OutputStream output = session.openWrite("base.apk", 0L, contentLength > 0L ? contentLength : -1L)) {
                 byte[] buffer = new byte[32 * 1024];
                 int read;
                 while ((read = input.read(buffer)) != -1) {
-                    output.write(buffer, 0, read);
-                    if (verifier != null) verifier.update(buffer, 0, read);
-                    transferred += read;
-                    if (transferred > 512L * 1024L * 1024L) {
-                        throw new IOException("The release APK exceeds the allowed download size.");
+                    if (read == 0) throw new IOException("The release APK download made no progress.");
+                    if (read > MAX_APK_BYTES - transferred
+                            || (contentLength >= 0L && read > contentLength - transferred)) {
+                        throw new IOException("The release APK exceeds the expected download size.");
                     }
+                    output.write(buffer, 0, read);
+                    verifier.update(buffer, 0, read);
+                    transferred += read;
                     if (progress != null) progress.onProgress(transferred, contentLength);
                 }
                 output.flush();
                 session.fsync(output);
-                if (update.assetSize > 0L && transferred != update.assetSize) {
+                if (contentLength >= 0L && transferred != contentLength) {
                     throw new IOException("The downloaded APK size does not match GitHub release metadata.");
                 }
-                if (verifier != null && !MessageDigest.isEqual(verifier.digest(), digest.bytes)) {
-                    throw new DigestException("The downloaded APK SHA-256 does not match the GitHub release digest.");
+                if (!MessageDigest.isEqual(verifier.digest(), digest.bytes)) {
+                    throw new DigestException("The downloaded APK " + digest.algorithm + " does not match the GitHub release digest.");
                 }
             }
 
@@ -208,7 +215,7 @@ public final class OrbitAppUpdater {
             int flags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) flags |= PendingIntent.FLAG_MUTABLE;
             PendingIntent status = PendingIntent.getBroadcast(activity,
-                    (int) (System.currentTimeMillis() & 0x7fffffff), receiverIntent, flags);
+                    sessionId, receiverIntent, flags);
             PackageInstaller.Session session = packageInstaller.openSession(sessionId);
             try {
                 session.commit(status.getIntentSender());
@@ -226,12 +233,58 @@ public final class OrbitAppUpdater {
         }
     }
 
+    static boolean isReleaseAssetUrl(URL url, boolean initial) {
+        if (url == null || !"https".equalsIgnoreCase(url.getProtocol())
+                || url.getUserInfo() != null || (url.getPort() != -1 && url.getPort() != 443)) return false;
+        String host = url.getHost().toLowerCase(Locale.ROOT);
+        if ("github.com".equals(host)) {
+            return url.getPath().toLowerCase(Locale.ROOT)
+                    .startsWith("/smriaz-sa/auras-orbit/releases/download/");
+        }
+        return !initial && ("release-assets.githubusercontent.com".equals(host)
+                || "objects.githubusercontent.com".equals(host)
+                || "github-releases.githubusercontent.com".equals(host));
+    }
+
+    private static HttpURLConnection openReleaseDownload(URL initial) throws IOException {
+        URL current = initial;
+        for (int redirects = 0; redirects <= MAX_DOWNLOAD_REDIRECTS; redirects++) {
+            if (!isReleaseAssetUrl(current, redirects == 0)) {
+                throw new IOException("The release APK redirect is not a trusted GitHub HTTPS download.");
+            }
+            HttpURLConnection connection = (HttpURLConnection) current.openConnection();
+            boolean retained = false;
+            try {
+                connection.setConnectTimeout(20_000);
+                connection.setReadTimeout(60_000);
+                connection.setInstanceFollowRedirects(false);
+                connection.setRequestProperty("User-Agent", USER_AGENT);
+                connection.setRequestProperty("Accept", "application/octet-stream");
+                int status = connection.getResponseCode();
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    String location = connection.getHeaderField("Location");
+                    if (location == null || location.isEmpty() || redirects == MAX_DOWNLOAD_REDIRECTS) {
+                        throw new IOException("The release APK redirect is missing or exceeds its limit.");
+                    }
+                    current = new URL(current, location);
+                } else {
+                    retained = true;
+                    return connection;
+                }
+            } finally {
+                if (!retained) connection.disconnect();
+            }
+        }
+        throw new IOException("The release APK redirect exceeds its limit.");
+    }
+
     private static byte[] readBounded(InputStream input, int limit) throws IOException {
         try (InputStream stream = input; java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
             byte[] buffer = new byte[16 * 1024];
             int read;
             int total = 0;
             while ((read = stream.read(buffer)) != -1) {
+                if (read == 0) throw new IOException("GitHub release response made no progress.");
                 total += read;
                 if (total > limit) throw new IOException("GitHub release response exceeded the size limit.");
                 output.write(buffer, 0, read);
@@ -269,7 +322,7 @@ public final class OrbitAppUpdater {
         }
     }
 
-    private static final class Digest {
+    static final class Digest {
         final String algorithm;
         final byte[] bytes;
 
@@ -279,8 +332,12 @@ public final class OrbitAppUpdater {
         }
 
         static Digest parse(String encoded) throws IOException {
-            if (encoded == null || encoded.trim().isEmpty()) return null;
-            String[] parts = encoded.trim().split("[:\\-]", 2);
+            if (encoded == null || encoded.trim().isEmpty()) {
+                throw new IOException("The GitHub release digest is missing.");
+            }
+            String value = encoded.trim();
+            if (value.length() > 135) throw new IOException("The GitHub release digest has an invalid length.");
+            String[] parts = value.split("[:\\-]", 2);
             if (parts.length != 2 || parts[1].length() == 0 || (parts[1].length() & 1) != 0) {
                 throw new IOException("The GitHub release digest is malformed.");
             }
@@ -288,7 +345,11 @@ public final class OrbitAppUpdater {
             if ("sha256".equalsIgnoreCase(parts[0])) algorithm = "SHA-256";
             else if ("sha512".equalsIgnoreCase(parts[0])) algorithm = "SHA-512";
             else throw new IOException("The GitHub release uses an unsupported digest algorithm.");
-            byte[] bytes = new byte[parts[1].length() / 2];
+            int expectedHexLength = "SHA-256".equals(algorithm) ? 64 : 128;
+            if (parts[1].length() != expectedHexLength || !parts[1].matches("[0-9a-fA-F]+")) {
+                throw new IOException("The GitHub release digest is malformed or has an invalid length.");
+            }
+            byte[] bytes = new byte[expectedHexLength / 2];
             for (int index = 0; index < bytes.length; index++) {
                 int high = Character.digit(parts[1].charAt(index * 2), 16);
                 int low = Character.digit(parts[1].charAt(index * 2 + 1), 16);

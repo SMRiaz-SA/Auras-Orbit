@@ -74,7 +74,7 @@ fun DetailsCastSection(
                 r.contains("Screenplay", ignoreCase = true) ||
                 r.contains("Producer", ignoreCase = true)
         } ?: emptyList()
-        (baseActors + seasonCrew).distinctBy { it.actor.name + (it.roleString ?: "") }
+        (baseActors + seasonCrew).distinctBy { TmdbCastIdentity.rowKey(it) }
     } else {
         activeSeasonActors ?: baseActors
     }
@@ -103,7 +103,7 @@ fun DetailsCastSection(
                 !r.equals("Screenplay", ignoreCase = true) &&
                 !r.equals("Producer", ignoreCase = true) &&
                 !r.equals("Executive Producer", ignoreCase = true)
-        }.distinctBy { it.actor.name }
+        }.distinctBy { TmdbCastIdentity.personKey(it) }
     }
 
     val openFullCast: () -> Unit = {
@@ -129,7 +129,7 @@ fun DetailsCastSection(
         val invertedMap = remember { androidx.compose.runtime.mutableStateMapOf<ActorData, Boolean>() }
         val previewLimit = if (isCompact) 5 else 7
         val topCast = remember(cast, previewLimit) { cast.take(previewLimit) }
-        val keyCrew = remember(directors, writers) { (directors + writers).distinctBy { it.actor.name }.take(3) }
+        val keyCrew = remember(directors, writers) { (directors + writers).distinctBy { TmdbCastIdentity.personKey(it) }.take(3) }
 
         if (cast.isNotEmpty() || directors.isNotEmpty() || writers.isNotEmpty()) {
             Column(
@@ -243,7 +243,7 @@ fun DetailsCastSection(
                         contentPadding = PaddingValues(start = hPad, end = hPad, top = 8.dp, bottom = 12.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        items(topCast, key = { it.actor.name + (it.roleString ?: "") }) { actor ->
+                        items(topCast) { actor ->
                             ActorCard(
                                 actor = actor,
                                 provider = provider,
@@ -292,7 +292,7 @@ fun DetailsCastSection(
                         contentPadding = PaddingValues(start = hPad, end = hPad, top = 8.dp, bottom = 12.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        items(keyCrew, key = { it.actor.name + (it.roleString ?: "") }) { actor ->
+                        items(keyCrew) { actor ->
                             ActorCard(
                                 actor = actor,
                                 provider = provider,

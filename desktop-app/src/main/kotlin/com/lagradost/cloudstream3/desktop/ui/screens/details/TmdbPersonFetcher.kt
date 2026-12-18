@@ -35,46 +35,70 @@ object TmdbPersonFetcher {
 
     suspend fun searchPeople(query: String): List<TmdbPersonCandidate> {
         val trimmed = query.trim()
-        if (trimmed.length < 2) return emptyList()
+        if (trimmed.length !in 2..160) return emptyList()
 
         return withContext(Dispatchers.IO) {
             try {
-                TmdbRateLimiter.acquire()
-                val apiKey = TmdbEnrichmentService.TMDB_API_KEY
-                val searchUrl = "https://api.themoviedb.org/3/search/person?api_key=$apiKey&query=${URLEncoder.encode(trimmed, "UTF-8")}&page=1&language=en-US"
-                val searchData = app.get(searchUrl).parsedSafe<JsonNode>()
-                val results = searchData?.get("results")
-                if (results == null || !results.isArray) return@withContext emptyList()
-
-                results.mapNotNull { result ->
-                    val id = result.get("id")?.asInt()?.takeIf { it > 0 } ?: return@mapNotNull null
-                    val name = result.get("name")?.asText()?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                    val knownFor = result.get("known_for")
-                        ?.takeIf { it.isArray }
-                        ?.mapNotNull { credit ->
-                            (credit.get("title")?.asText() ?: credit.get("name")?.asText())
-                                ?.trim()
-                                ?.takeIf { it.isNotBlank() }
-                        }
-                        ?.distinct()
-                        ?.take(3)
-                        .orEmpty()
-
-                    TmdbPersonCandidate(
-                        tmdbId = id,
-                        name = name,
-                        profileUrl = TmdbEnrichmentService.tmdbImageUrl(
-                            result.get("profile_path")?.asText()?.takeIf { it.isNotBlank() && it != "null" },
-                            "w500",
-                        ),
-                        knownForDepartment = result.get("known_for_department")?.asText()?.takeIf { it.isNotBlank() },
-                        knownFor = knownFor,
-                    )
-                }.distinctBy { it.tmdbId }
+                val candidates = LinkedHashMap<Int, TmdbPersonCandidate>()
+                var totalPages = 1
+                var expectedPages: Int? = null
+                var page = 1
+                // This is an explicit candidate picker, not proof of a unique global name.
+                while (page <= minOf(totalPages, 3)) {
+                    TmdbRateLimiter.acquire()
+                    val apiKey = TmdbEnrichmentService.TMDB_API_KEY
+                    val searchUrl = "https://api.themoviedb.org/3/search/person?api_key=$apiKey&query=${URLEncoder.encode(trimmed, "UTF-8")}&page=$page&language=en-US"
+                    val searchData = app.get(searchUrl).parsedSafe<JsonNode>()
+                        ?: throw java.io.IOException("TMDB person search returned no response")
+                    val results = searchData.get("results")
+                    val returnedPage = searchData.get("page")?.takeIf { it.isIntegralNumber }?.asInt()
+                    val pages = searchData.get("total_pages")?.takeIf { it.isIntegralNumber }?.asInt()
+                    if (returnedPage != page || pages == null || pages < 0 ||
+                        results == null || !results.isArray || results.size() > 20 ||
+                        (expectedPages != null && expectedPages != pages)
+                    ) {
+                        throw java.io.IOException("TMDB person search was incomplete")
+                    }
+                    expectedPages = pages
+                    totalPages = pages
+                    if (pages == 0 && results.size() != 0) throw java.io.IOException("TMDB person search was inconsistent")
+                    results.forEach { result ->
+                        val id = result.get("id")?.takeIf { it.isIntegralNumber && it.canConvertToInt() }
+                            ?.asInt()?.takeIf { it > 0 } ?: return@forEach
+                        val name = result.get("name")?.asText()?.trim()
+                            ?.takeIf { it.isNotBlank() && it.length <= 512 } ?: return@forEach
+                        val knownFor = result.get("known_for")
+                            ?.takeIf { it.isArray }
+                            ?.take(20)
+                            ?.mapNotNull { credit ->
+                                (credit.get("title")?.asText() ?: credit.get("name")?.asText())
+                                    ?.trim()?.take(512)?.takeIf { it.isNotBlank() }
+                            }
+                            ?.distinct()?.take(3).orEmpty()
+                        candidates.putIfAbsent(
+                            id,
+                            TmdbPersonCandidate(
+                                tmdbId = id,
+                                name = name,
+                                profileUrl = TmdbEnrichmentService.tmdbImageUrl(
+                                    result.get("profile_path")?.asText()?.takeIf { it.isNotBlank() && it != "null" },
+                                    "w500",
+                                ),
+                                knownForDepartment = result.get("known_for_department")?.asText()?.takeIf { it.isNotBlank() },
+                                knownFor = knownFor,
+                            ),
+                        )
+                    }
+                    page++
+                }
+                if (candidates.isEmpty() && totalPages > 3) {
+                    throw java.io.IOException("TMDB person search exceeded the supported page limit")
+                }
+                candidates.values.toList()
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                AppLogger.e("TmdbPersonFetcher: Failed to search people", e)
-                throw e
+                AppLogger.w("TmdbPersonFetcher: Person search failed (${e.javaClass.simpleName})")
+                throw java.io.IOException("TMDB person search is unavailable or incomplete.")
             }
         }
     }
@@ -87,9 +111,10 @@ object TmdbPersonFetcher {
                 TmdbRateLimiter.acquire()
                 val detailsUrl = "https://api.themoviedb.org/3/person/$personId?api_key=$apiKey&append_to_response=combined_credits"
                 val detailsData = app.get(detailsUrl).parsedSafe<JsonNode>() ?: return@withContext null
+                if (detailsData.get("id")?.takeIf { it.isIntegralNumber && it.canConvertToInt() }?.asInt() != personId) return@withContext null
 
                 val profilePath = detailsData.get("profile_path")?.asText()?.takeIf { it.isNotBlank() && it != "null" }
-                val castList = detailsData.get("combined_credits")?.get("cast")
+                val castList = detailsData.get("combined_credits")?.get("cast")?.takeIf { it.isArray && it.size() <= 20_000 }
                 val knownFor = mutableListOf<SearchResponse>()
                 if (castList != null && castList.isArray) {
                     val sortedCast = castList.toList().sortedByDescending { it.get("popularity")?.asDouble() ?: 0.0 }
@@ -147,6 +172,7 @@ object TmdbPersonFetcher {
                 TmdbRateLimiter.acquire()
                 val detailsUrl = "https://api.themoviedb.org/3/person/$resolvedId?api_key=$apiKey&append_to_response=combined_credits"
                 val detailsData = app.get(detailsUrl).parsedSafe<JsonNode>() ?: return@withContext null
+                if (detailsData.get("id")?.takeIf { it.isIntegralNumber && it.canConvertToInt() }?.asInt() != resolvedId) return@withContext null
 
                 val personName = detailsData.get("name")?.asText()?.takeIf { it.isNotBlank() } ?: name
                 val bio = detailsData.get("biography")?.asText()?.takeIf { it.isNotBlank() }
@@ -157,17 +183,23 @@ object TmdbPersonFetcher {
                 val profileUrl = TmdbEnrichmentService.tmdbImageUrl(profilePath, "original")
                 val department = detailsData.get("known_for_department")?.asText()?.takeIf { it.isNotBlank() }
 
-                val castNode = detailsData.get("combined_credits")?.get("cast")
+                val combined = detailsData.get("combined_credits") ?: return@withContext null
+                val castNode = combined.get("cast")?.takeIf { it.isArray } ?: return@withContext null
+                val crewNode = combined.get("crew")?.takeIf { it.isArray } ?: return@withContext null
+                if (castNode.size().toLong() + crewNode.size().toLong() > 20_000L) return@withContext null
                 val movieCredits = mutableListOf<PersonMediaCredit>()
                 val tvCredits = mutableListOf<PersonMediaCredit>()
 
-                if (castNode != null && castNode.isArray) {
-                    val sortedList = castNode.toList().sortedByDescending { it.get("popularity")?.asDouble() ?: 0.0 }
+                run {
+                    val sortedList = (castNode.toList() + crewNode.toList())
+                        .sortedByDescending { it.get("popularity")?.asDouble() ?: 0.0 }
                     val seenIds = mutableSetOf<String>()
 
                     sortedList.forEach { credit ->
-                        val creditId = credit.get("id")?.asInt() ?: return@forEach
-                        val mediaTypeStr = credit.get("media_type")?.asText() ?: "movie"
+                        val creditId = credit.get("id")?.takeIf { it.isIntegralNumber && it.canConvertToInt() }
+                            ?.asInt()?.takeIf { it > 0 } ?: return@forEach
+                        val mediaTypeStr = credit.get("media_type")?.asText()
+                        if (mediaTypeStr != "movie" && mediaTypeStr != "tv") return@forEach
                         val key = "$mediaTypeStr-$creditId"
                         if (!seenIds.add(key)) return@forEach
 
@@ -176,7 +208,10 @@ object TmdbPersonFetcher {
                         val backdropPath = credit.get("backdrop_path")?.asText()
                         val releaseDate = credit.get("release_date")?.asText() ?: credit.get("first_air_date")?.asText()
                         val releaseYear = releaseDate?.take(4)?.takeIf { it.isNotBlank() && it != "null" }
-                        val character = credit.get("character")?.asText()?.takeIf { it.isNotBlank() && it != "null" }
+                        val character = (
+                            credit.get("character")?.asText()?.takeIf { it.isNotBlank() && it != "null" }
+                                ?: credit.get("job")?.asText()?.takeIf { it.isNotBlank() && it != "null" }
+                            )?.take(512)
                         val voteAverage = credit.get("vote_average")?.asDouble()?.takeIf { it > 0.0 }
                         val popularity = credit.get("popularity")?.asDouble() ?: 0.0
                         val overview = credit.get("overview")?.asText()?.takeIf { it.isNotBlank() && it != "null" }

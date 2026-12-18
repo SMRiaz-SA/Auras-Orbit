@@ -126,7 +126,7 @@ class FullCastViewModel(
                         !r.equals("Screenplay", ignoreCase = true) &&
                         !r.equals("Producer", ignoreCase = true) &&
                         !r.equals("Executive Producer", ignoreCase = true)
-                }.distinctBy { it.actor.name }
+                }.distinctBy { TmdbCastIdentity.personKey(it) }
             } else {
                 config.cast
             }
@@ -177,9 +177,9 @@ class FullCastViewModel(
                         actor.voiceActor?.name?.lowercase()?.contains(query) == true ||
                         actor.roleString?.lowercase()?.contains(query) == true
                 }
-            }.map { it.first }.distinctBy { it.actor.name + (it.roleString ?: "") }
+            }.map { it.first }.distinctBy { TmdbCastIdentity.rowKey(it) }
 
-            val totalCount = allMembers.distinctBy { it.first.actor.name + (it.first.roleString ?: "") }.size
+            val totalCount = allMembers.distinctBy { TmdbCastIdentity.rowKey(it.first) }.size
 
             return currentState.copy(
                 allMembers = allMembers,

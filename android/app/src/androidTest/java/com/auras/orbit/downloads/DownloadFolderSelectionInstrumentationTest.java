@@ -22,6 +22,15 @@ public final class DownloadFolderSelectionInstrumentationTest {
     private static final String OLD_FOLDER =
             "content://com.example.test.documents/tree/primary%3ADownload%2FOldFolder";
 
+    @Test public void providerMustAdvertiseDirectoryCreationCapability() {
+        String dir = android.provider.DocumentsContract.Document.MIME_TYPE_DIR;
+        int create = android.provider.DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE;
+        assertTrue(DownloadFolderSelection.supportsCreate(dir, create));
+        assertFalse(DownloadFolderSelection.supportsCreate(dir, 0));
+        assertFalse(DownloadFolderSelection.supportsCreate("video/mp4", create));
+        assertFalse(DownloadFolderSelection.supportsCreate(null, create));
+    }
+
     @Test public void missingWriteFlagPreservesOldFolderAndDoesNotDispatch() {
         FakeGrantAccess grants = new FakeGrantAccess();
         FakeFolderPreference folder = new FakeFolderPreference(OLD_FOLDER);
@@ -145,6 +154,23 @@ public final class DownloadFolderSelectionInstrumentationTest {
         assertEquals(0, pending.dispatchCount);
     }
 
+    @Test public void failedCommitReleasesOnlyNewWriteGrant() {
+        FakeGrantAccess grants = new FakeGrantAccess();
+        grants.persistedReadTree = NEW_TREE;
+        FakeFolderPreference folder = new FakeFolderPreference(OLD_FOLDER);
+        folder.failCommitAfterMemoryWrite = true;
+        FakePendingRequests pending = new FakePendingRequests(folder);
+        assertFalse(DownloadFolderSelection.acceptSelection(NEW_TREE,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                grants, folder, pending));
+        assertEquals(OLD_FOLDER, folder.value);
+        assertEquals(1, grants.releaseCount);
+        assertEquals(Intent.FLAG_GRANT_WRITE_URI_PERMISSION, grants.lastReleasedFlags);
+        assertEquals(NEW_TREE, grants.persistedReadTree);
+        assertEquals(null, grants.persistedWriteTree);
+        assertEquals(0, pending.dispatchCount);
+    }
+
     @Test public void exactPersistedWriteGrantCommitsBeforeDispatch() {
         FakeGrantAccess grants = new FakeGrantAccess();
         grants.persistedWriteTree = TREE;
@@ -165,6 +191,58 @@ public final class DownloadFolderSelectionInstrumentationTest {
         assertEquals(1, pending.dispatchCount);
     }
 
+    @Test public void failedReleaseKeepsRollbackJournalAndRejectsPendingWork() {
+        FakeGrantAccess grants = new FakeGrantAccess();
+        grants.failRelease = true;
+        FakeFolderPreference folder = new FakeFolderPreference(OLD_FOLDER);
+        folder.failCommitAfterMemoryWrite = true;
+        FakePendingRequests pending = new FakePendingRequests(folder);
+        assertFalse(DownloadFolderSelection.acceptSelection(NEW_TREE,
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION, grants, folder, pending));
+        assertEquals(OLD_FOLDER, folder.value);
+        assertTrue(folder.journalPending);
+        assertEquals(0, pending.dispatchCount);
+        assertEquals(1, grants.releaseCount);
+    }
+
+    @Test public void failedRestoreKeepsRollbackJournalAndDoesNotReleaseEarly() {
+        FakeGrantAccess grants = new FakeGrantAccess();
+        FakeFolderPreference folder = new FakeFolderPreference(OLD_FOLDER);
+        folder.failCommitAfterMemoryWrite = true;
+        folder.failRestore = true;
+        FakePendingRequests pending = new FakePendingRequests(folder);
+        assertFalse(DownloadFolderSelection.acceptSelection(NEW_TREE,
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION, grants, folder, pending));
+        assertTrue(folder.journalPending);
+        assertEquals(0, grants.releaseCount);
+        assertEquals(0, pending.dispatchCount);
+    }
+
+    @Test public void journalFailurePreventsPermissionAcquisition() {
+        FakeGrantAccess grants = new FakeGrantAccess();
+        FakeFolderPreference folder = new FakeFolderPreference(OLD_FOLDER);
+        folder.failBegin = true;
+        FakePendingRequests pending = new FakePendingRequests(folder);
+        assertFalse(DownloadFolderSelection.acceptSelection(NEW_TREE,
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION, grants, folder, pending));
+        assertEquals(0, grants.takeCount);
+        assertEquals(0, pending.dispatchCount);
+    }
+
+    @Test public void durableDownloadReferenceProtectsItsGrant() {
+        FakeGrantAccess grants = new FakeGrantAccess();
+        grants.requiredByDownload = true;
+        FakeFolderPreference folder = new FakeFolderPreference(OLD_FOLDER);
+        folder.failCommitAfterMemoryWrite = true;
+        FakePendingRequests pending = new FakePendingRequests(folder);
+        assertFalse(DownloadFolderSelection.acceptSelection(NEW_TREE,
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION, grants, folder, pending));
+        assertEquals(NEW_TREE, grants.persistedWriteTree);
+        assertEquals(0, grants.releaseCount);
+        assertFalse(folder.journalPending);
+        assertEquals(0, pending.dispatchCount);
+    }
+
     private static final class FakeGrantAccess implements DownloadFolderSelection.GrantAccess {
         int lastPersistableFlags = -1;
         int takeCount;
@@ -172,6 +250,8 @@ public final class DownloadFolderSelectionInstrumentationTest {
         boolean persistReadBeforeFailure;
         boolean persistWriteBeforeFailure;
         int releaseCount;
+        boolean failRelease;
+        boolean requiredByDownload;
         int lastReleasedFlags;
         Uri persistedReadTree;
         Uri persistedWriteTree;
@@ -201,8 +281,11 @@ public final class DownloadFolderSelectionInstrumentationTest {
             return flags;
         }
 
+        @Override public boolean isRequiredByDownload(Uri tree) { return requiredByDownload; }
+
         @Override public void releasePersistable(Uri tree, int flags) {
             releaseCount++;
+            if (failRelease) throw new SecurityException("synthetic release failure");
             lastReleasedFlags = flags;
             if ((flags & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0
                     && tree.equals(persistedReadTree)) persistedReadTree = null;
@@ -216,6 +299,17 @@ public final class DownloadFolderSelectionInstrumentationTest {
         int commitCount;
         int restoreCount;
         boolean failCommitAfterMemoryWrite;
+        boolean failBegin, failRestore, journalPending;
+
+        @Override public boolean begin(String tree, String previous, int flags) {
+            if (failBegin) return false;
+            journalPending = true;
+            return true;
+        }
+        @Override public boolean finishRollback() {
+            journalPending = false;
+            return true;
+        }
 
         FakeFolderPreference(String initialValue) { value = initialValue; }
         @Override public String read() { return value; }
@@ -223,11 +317,13 @@ public final class DownloadFolderSelectionInstrumentationTest {
         @Override public boolean commit(String treeUri) {
             commitCount++;
             value = treeUri;
+            if (!failCommitAfterMemoryWrite) journalPending = false;
             return !failCommitAfterMemoryWrite;
         }
 
         @Override public boolean restore(String oldValue) {
             restoreCount++;
+            if (failRestore) return false;
             value = oldValue;
             return true;
         }

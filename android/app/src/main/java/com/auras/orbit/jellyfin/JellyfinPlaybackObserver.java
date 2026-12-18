@@ -11,7 +11,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -74,8 +73,12 @@ public final class JellyfinPlaybackObserver implements OrbitPlayerActivity.Playb
 
     @Override public void onPlaybackStopped(OrbitPlayerActivity.PlaybackSnapshot snapshot,
                                             OrbitPlayerActivity.StopReason reason) {
-        if (snapshot == null || !terminal.compareAndSet(false, true)) return;
+        if (!terminal.compareAndSet(false, true)) return;
         latestProgress.set(null);
+        if (snapshot == null) {
+            reporter.shutdownNow();
+            return;
+        }
         PlaybackEvent event = event(snapshot);
         boolean failed = playerError || reason == OrbitPlayerActivity.StopReason.FAILURE;
         if (!enqueueReport(() -> {

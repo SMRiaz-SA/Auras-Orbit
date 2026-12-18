@@ -2589,11 +2589,22 @@ class Cs3ProviderFlowInstrumentationTest {
 
         val back = findTagged(activity, "provider_details_back")
             ?: throw AssertionError("LIVE Details must expose the Search return action")
+        if (readField(activity, "isTelevision") == true) {
+            onMain {
+                val header = findTagged(activity, "television_shell_header")
+                    ?: throw AssertionError("TV shell header must be mounted")
+                assertTrue("TV title Back belongs to the fixed header",
+                    generateSequence(back as View) { it.parent as? View }.any { it === header })
+                assertEquals("Back to Search", (back as android.widget.Button).text.toString())
+            }
+        }
         onMain { assertTrue("Back returns to the same Search listing", back.performClick()) }
         await("LIVE Details closes before the next open") {
             shellState(activity).route == ShellRoute.SEARCH
                 && readField(activity, "providerTitleDetailsOpen") == false
         }
+        assertTrue("Closed Details leaves no stale Back action",
+            findTagged(activity, "provider_details_back") == null)
         clickSearchResult(activity, liveDescription, "reopening the LIVE result starts a new Details session")
         await("a new open must reload changed dynamic LIVE data") {
             readField(activity, "providerDetailsLoading") == false

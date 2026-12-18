@@ -5,6 +5,7 @@ public final class TitleCatalogRecord {
     public final int catalogId;
     public final String kind;
     public final String title;
+    public final String originalTitle;
     public final String synopsis;
     public final String year;
     public final String posterUrl;
@@ -12,11 +13,17 @@ public final class TitleCatalogRecord {
 
     public TitleCatalogRecord(int catalogId, String kind, String title, String synopsis,
                               String year, String posterUrl, String backdropUrl) {
+        this(catalogId, kind, title, synopsis, year, posterUrl, backdropUrl, title);
+    }
+
+    public TitleCatalogRecord(int catalogId, String kind, String title, String synopsis,
+                              String year, String posterUrl, String backdropUrl, String originalTitle) {
         if (catalogId <= 0 || !("MOVIE".equals(kind) || "SERIES".equals(kind)))
             throw new IllegalArgumentException("A typed TMDB ID is required");
         this.catalogId = catalogId;
         this.kind = kind;
         this.title = bounded(title, 1024);
+        this.originalTitle = bounded(originalTitle, 512);
         this.synopsis = bounded(synopsis, 24000);
         this.year = bounded(year, 16);
         this.posterUrl = trustedTmdbArtwork(posterUrl);

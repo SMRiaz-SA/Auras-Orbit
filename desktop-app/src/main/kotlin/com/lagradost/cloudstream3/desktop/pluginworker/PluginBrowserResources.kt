@@ -13,7 +13,13 @@ internal object PluginBrowserResources {
         if (PlatformPaths.currentOS != PlatformPaths.OS.WINDOWS) return null
         val explicit = System.getProperty("auras.plugin.browser.dir")?.takeIf(String::isNotBlank)
         val resources = System.getProperty("compose.application.resources.dir")?.takeIf(String::isNotBlank)
-        val candidate = explicit?.let(::File) ?: resources?.let { File(it, "plugin-browser") } ?: return null
+        val packaged = ProcessHandle.current().info().command().orElse(null)
+            ?.let(::File)?.name?.equals("Auras-Orbit.exe", ignoreCase = true) == true
+        val candidate = explicit?.let(::File) ?: resources?.let { File(it, "plugin-browser") }
+        if (candidate == null) {
+            check(!packaged) { "Packaged Orbit requires its native worker host" }
+            return null
+        }
         return validate(candidate)
     }
 

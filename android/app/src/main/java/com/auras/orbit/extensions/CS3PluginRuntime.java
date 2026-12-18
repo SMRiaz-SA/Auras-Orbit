@@ -308,13 +308,16 @@ public final class CS3PluginRuntime {
             logCanaryRuntimeStage("dex.class_load.before", canaryStartedNanos,
                     stagedProviders, stagedExtractors, 0);
             File codeArchive = Cs3JobDefaultImplsNormalizer.prepareForClassLoading(
-                    appContext, file, appContext.getClassLoader());
+                    appContext, file, appContext.getClassLoader(), STREAMPLAY_CANARY_SHA256);
+            if (!STREAMPLAY_CANARY_SHA256.equals(sha256(file))) {
+                throw new IOException("Canary archive changed before class loading");
+            }
             loader = new PathClassLoader(codeArchive.getAbsolutePath(), appContext.getClassLoader());
             Class<?> basePlugin = Class.forName(BASE_PLUGIN, false, appContext.getClassLoader());
             Class<?> pluginClass = loader.loadClass(STREAMPLAY_CANARY_CLASS);
             logCanaryRuntimeStage("dex.class_load.after", canaryStartedNanos,
                     stagedProviders, stagedExtractors, 1);
-            if (!basePlugin.isAssignableFrom(pluginClass)) {
+            if (pluginClass.getClassLoader() != loader || !basePlugin.isAssignableFrom(pluginClass)) {
                 throw new IllegalStateException(
                         "The pinned StreamPlay manifest class does not extend Orbit's CS3 BasePlugin API.");
             }
@@ -367,11 +370,12 @@ public final class CS3PluginRuntime {
 
             logCanaryRuntimeStage("transaction.commit.before", canaryStartedNanos,
                     stagedProviders, stagedExtractors, 0);
+            canaryLoadedPlugin = new LoadedPlugin(instance, loader, file, transaction, pluginAssets, pluginId);
+            canaryLoadedPlugin.archiveSha256 = STREAMPLAY_CANARY_SHA256;
+            loadedPlugins.put(pluginId, canaryLoadedPlugin);
             transaction.commit();
             logCanaryRuntimeStage("transaction.commit.after", canaryStartedNanos,
                     stagedProviders, stagedExtractors, 1);
-            canaryLoadedPlugin = new LoadedPlugin(instance, loader, file, transaction, pluginAssets, pluginId);
-            loadedPlugins.put(pluginId, canaryLoadedPlugin);
             boolean grantSaved = canaryExtensionManager.setEnabledForProfile(activeProfileId, pluginId, true);
             temporaryGrantChanged = canaryExtensionManager.isEnabledForProfile(activeProfileId, pluginId);
             if (!grantSaved || !temporaryGrantChanged) {
@@ -572,7 +576,8 @@ public final class CS3PluginRuntime {
                     stagedProviders, stagedExtractors, searchEvidence);
         }
 
-        loadedPlugins.remove(pluginId, canaryLoadedPlugin);
+        if (canaryLoadedPlugin != null) loadedPlugins.remove(pluginId, canaryLoadedPlugin);
+        closePluginAssets(pluginAssets);
         List<String> restoreProfileFailures = Collections.emptyList();
         boolean providerOrderRestored = false;
         try {
@@ -960,8 +965,12 @@ public final class CS3PluginRuntime {
         try (InputStream input = new FileInputStream(file)) {
             byte[] buffer = new byte[32 * 1024];
             int count;
+            long total = 0L;
             while ((count = input.read(buffer)) != -1) {
-                if (count == 0) throw new IOException("Input stream made no progress.");
+                if (count == 0 || count > 512L * 1024L * 1024L - total) {
+                    throw new IOException("CS3 archive exceeded its digest read limit.");
+                }
+                total += count;
                 digest.update(buffer, 0, count);
             }
         }
@@ -1014,26 +1023,52 @@ public final class CS3PluginRuntime {
         return isOrdinaryPluginRuntimeEnabled()
                 && OrbitCs3HostServices.get().getExtensionManager().isStorageRecoveryReady()
                 && getMissingHostSymbols().isEmpty()
-                && plugin != null && plugin.filePath != null
-                && new File(plugin.filePath).isFile();
+                && OrbitCs3HostServices.get().getExtensionManager().isManagedInstalledArchive(plugin);
     }
 
     public boolean isReadyForMegaProvider(CloudStreamExtensionManager.InstalledPlugin plugin) {
         return isOrdinaryPluginRuntimeEnabled()
                 && OrbitCs3HostServices.get().getExtensionManager().isStorageRecoveryReady()
                 && getMissingMegaProviderSymbols().isEmpty()
-                && plugin != null
-                && plugin.filePath != null
-                && new File(plugin.filePath).isFile();
+                && OrbitCs3HostServices.get().getExtensionManager().isManagedInstalledArchive(plugin);
+    }
+
+    /**
+     * Explicit isolated qualification only; never registers worker objects in the host or
+     * falls back to the same-UID class loader. Query empty means describe registrations.
+     */
+    public org.json.JSONObject probeIsolatedPlugin(CloudStreamExtensionManager.InstalledPlugin plugin,
+            String query, int providerIndex, long timeoutMs) throws IOException, InterruptedException {
+        return probeIsolatedPlugin(plugin, query, providerIndex, timeoutMs, Collections.emptySet());
+    }
+
+    /** Origins are explicitly granted for this single qualification call, never inferred from plugin data. */
+    public org.json.JSONObject probeIsolatedPlugin(CloudStreamExtensionManager.InstalledPlugin plugin,
+            String query, int providerIndex, long timeoutMs, java.util.Set<String> grantedOrigins)
+            throws IOException, InterruptedException {
+        if (!BuildConfig.CS3_ACCEPTANCE_BUILD)
+            throw new IOException("Isolated qualification requires the disposable acceptance build");
+        if (plugin == null || plugin.requiresResources
+                || !OrbitCs3HostServices.get().getExtensionManager().isStorageRecoveryReady()
+                || !OrbitCs3HostServices.get().getExtensionManager().isManagedInstalledArchive(plugin)
+                || plugin.sha256 == null || !plugin.sha256.matches("[0-9a-fA-F]{64}"))
+            throw new IOException("Plugin not admitted for isolated qualification");
+        return IsolatedPluginClient.probe(appContext, new File(plugin.filePath),
+                plugin.sha256.toLowerCase(java.util.Locale.ROOT), plugin.pluginClassName,
+                query, providerIndex, timeoutMs, grantedOrigins);
     }
 
     public ActivationResult activate(CloudStreamExtensionManager.InstalledPlugin plugin) {
+        return activate(plugin, activeProfileId);
+    }
+
+    private ActivationResult activate(CloudStreamExtensionManager.InstalledPlugin plugin, String profileId) {
         synchronized (lifecycleLock) {
-            return activateLocked(plugin);
+            return activateLocked(plugin, profileId);
         }
     }
 
-    private ActivationResult activateLocked(CloudStreamExtensionManager.InstalledPlugin plugin) {
+    private ActivationResult activateLocked(CloudStreamExtensionManager.InstalledPlugin plugin, String profileId) {
         if (!isOrdinaryPluginRuntimeEnabled()) {
             return activationFailure("Plugin activation is blocked until the CS3 compatibility gate passes.");
         }
@@ -1044,13 +1079,83 @@ public final class CS3PluginRuntime {
         if (plugin.filePath == null) {
             return activationFailure("Installed plugin code path is missing.");
         }
+        if (!OrbitCs3HostServices.get().getExtensionManager().isManagedInstalledArchive(plugin)) {
+            return activationFailure("Installed CS3 package is outside its exact managed storage path or is redirected.");
+        }
         File file = new File(plugin.filePath);
-        if (!file.isFile()) return activationFailure("Installed CS3 package is missing from Orbit storage.");
+        if (file.length() <= 0 || file.length() > 512L * 1024L * 1024L) {
+            return activationFailure("Installed CS3 package exceeds the activation size limit.");
+        }
         if (Build.VERSION.SDK_INT >= 34 && file.canWrite() && !file.setReadOnly()) {
             return activationFailure("Orbit could not mark the DEX package read-only before loading.");
         }
+        // Verify the bytes admitted for execution against the recorded install digest.
+        final String admittedArchiveSha256;
+        try {
+            admittedArchiveSha256 = sha256(file);
+            if (plugin.sha256 == null || !plugin.sha256.matches("[0-9a-fA-F]{64}")
+                    || !admittedArchiveSha256.equalsIgnoreCase(plugin.sha256)) {
+                return activationFailure("Installed CS3 package integrity check failed. Reinstall the package.");
+            }
+        } catch (IOException | RuntimeException verificationFailure) {
+            return activationFailure("Installed CS3 package could not be verified. Reinstall the package.");
+        }
+        LoadedPlugin existing = loadedPlugins.get(plugin.id);
+        if (existing != null) {
+            if (existing.isolated != new IsolatedPluginPolicy(appContext).required(plugin.id, profileId, admittedArchiveSha256))
+                return activationFailure("Isolation policy changed; unload the previous registration first.");
+            if (existing.cleanupPending) {
+                return activationFailure("The prior plugin registration transaction is still awaiting cleanup.");
+            }
+            if (!admittedArchiveSha256.equals(existing.archiveSha256)
+                    || !file.equals(existing.file)) {
+                return activationFailure("The loaded plugin archive differs from the installed package; unload it before activation.");
+            }
+            return ActivationResult.success();
+        }
+        IsolatedPluginPolicy isolation = new IsolatedPluginPolicy(appContext);
+        if (isolation.required(plugin.id, profileId, admittedArchiveSha256)) {
+            if (profileId == null || plugin.requiresResources || android.os.Build.VERSION.SDK_INT < 29)
+                return activationFailure("Strict isolation requires a profile, API 29 and a resource-free plugin.");
+            if (!isolation.approved(plugin.id, profileId, admittedArchiveSha256))
+                return activationFailure("The current plugin archive requires explicit isolation approval.");
+            try {
+                java.util.Set<String> origins = isolation.grantedOrigins(plugin.id, profileId, admittedArchiveSha256);
+                org.json.JSONObject result = IsolatedPluginClient.probe(appContext, file,
+                        admittedArchiveSha256, plugin.pluginClassName, "", 0, 30_000, origins);
+                if (!result.optBoolean("ok")) return activationFailure("Isolated registration was rejected.");
+                org.json.JSONArray descriptors = result.getJSONArray("providers");
+                LoadedPlugin isolated = new LoadedPlugin(null, null, file, null, null, plugin.id);
+                isolated.isolated = true;
+                isolated.beforeUnloadInvoked = true;
+                isolated.archiveSha256 = admittedArchiveSha256;
+                java.util.ArrayList<com.auras.orbit.providers.MediaProvider> adapters = new java.util.ArrayList<>();
+                java.util.HashSet<String> names = new java.util.HashSet<>();
+                for (int i = 0; i < descriptors.length(); i++) {
+                    final LoadedPlugin owner = isolated;
+                    String name = descriptors.getJSONObject(i).getString("name");
+                    if (!names.add(name)) return activationFailure("Ambiguous isolated provider names.");
+                    adapters.add(new IsolatedMediaProvider(appContext, file, admittedArchiveSha256,
+                            plugin.pluginClassName, plugin.id, profileId, i, name,
+                            descriptors.getJSONObject(i).getBoolean("home"), origins,
+                            () -> loadedPlugins.get(plugin.id) == owner && !owner.cleanupPending
+                                    && profileId.equals(activeProfileId)
+                                    && isolation.required(plugin.id, profileId, admittedArchiveSha256)
+                                    && isolation.approved(plugin.id, profileId, admittedArchiveSha256)
+                                    && isolation.grantedOrigins(plugin.id, profileId, admittedArchiveSha256).equals(origins)));
+                }
+                isolated.isolatedProviders = java.util.Collections.unmodifiableList(adapters);
+                loadedPlugins.put(plugin.id, isolated);
+                return ActivationResult.success();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return activationFailure("Isolated registration interrupted.");
+            } catch (Exception failure) {
+                return activationFailure("Isolated registration failed; no trusted fallback was used.");
+            }
+        }
         ActivationPreparation preparation = prepareArchiveForActivation(
-                appContext, file, appContext.getClassLoader());
+                appContext, file, appContext.getClassLoader(), admittedArchiveSha256);
         if (!preparation.isPrepared()) {
             Log.e("OrbitCS3", "CS3 DEX compatibility preparation failed for "
                     + plugin.id + "; activation is blocked", preparation.failure);
@@ -1065,24 +1170,27 @@ public final class CS3PluginRuntime {
             return activationFailure("Activation is blocked. This Orbit build does not include required CS3 host APIs: "
                     + join(missing, ", "));
         }
-        LoadedPlugin existing = loadedPlugins.get(plugin.id);
-        if (existing != null) {
-            return existing.cleanupPending
-                    ? activationFailure("The prior plugin registration transaction is still awaiting cleanup.")
-                    : ActivationResult.success();
+        try {
+            if (!admittedArchiveSha256.equals(sha256(file))) {
+                return activationFailure("Installed CS3 package changed before class loading.");
+            }
+        } catch (IOException | RuntimeException verificationFailure) {
+            return activationFailure("Installed CS3 package could not be reverified.");
         }
 
         PathClassLoader loader = null;
         Object instance = null;
         OrbitCs3HostServices.LoadTransaction transaction = null;
         AssetManager pluginAssets = null;
+        boolean packageCodeEntered = false;
         try {
             loader = new PathClassLoader(codeArchive.getAbsolutePath(), appContext.getClassLoader());
             Class<?> basePlugin = Class.forName(BASE_PLUGIN, false, appContext.getClassLoader());
             Class<?> pluginClass = loader.loadClass(plugin.pluginClassName);
-            if (!basePlugin.isAssignableFrom(pluginClass)) {
-                return activationFailure("The manifest class does not extend the CS3 BasePlugin API.");
+            if (pluginClass.getClassLoader() != loader || !basePlugin.isAssignableFrom(pluginClass)) {
+                return activationFailure("The manifest class is not owned by the admitted CS3 archive or does not extend BasePlugin.");
             }
+            packageCodeEntered = true;
             instance = pluginClass.getDeclaredConstructor().newInstance();
             Method setFilename = basePlugin.getMethod("setFilename", String.class);
             setFilename.invoke(instance, file.getAbsolutePath());
@@ -1098,12 +1206,36 @@ public final class CS3PluginRuntime {
                 Method load = basePlugin.getMethod("load");
                 load.invoke(instance);
             }
+            // Publish the exact archive handle before the transaction notifies registry listeners.
+            // Only committed registrations are exposed by the host registry.
+            LoadedPlugin loaded = new LoadedPlugin(instance, loader, file, transaction, pluginAssets);
+            loaded.archiveSha256 = admittedArchiveSha256;
+            loadedPlugins.put(plugin.id, loaded);
             transaction.commit();
-            loadedPlugins.put(plugin.id, new LoadedPlugin(instance, loader, file, transaction, pluginAssets));
+            Log.i("OrbitCS3Provenance", "activated archive_sha256=" + admittedArchiveSha256
+                    + " version=" + plugin.version + " normalized=" + !file.equals(codeArchive));
             return ActivationResult.success();
         } catch (Throwable error) {
-            if (instance != null) try { invokeBeforeUnload(instance); } catch (Throwable ignored) { }
-            if (transaction != null) try { transaction.rollback(); } catch (Throwable ignored) { }
+            if (packageCodeEntered) {
+                LoadedPlugin retained = loadedPlugins.get(plugin.id);
+                if (retained == null) {
+                    retained = new LoadedPlugin(instance, loader, file, transaction, pluginAssets, plugin.id);
+                    retained.archiveSha256 = admittedArchiveSha256;
+                    loadedPlugins.put(plugin.id, retained);
+                }
+                retained.cleanupPending = true;
+                if (instance == null) {
+                    retained.beforeUnloadInvoked = true;
+                    retained.beforeUnloadFailure = "Plugin construction entered package code but produced no unloadable instance.";
+                }
+                // A partially initialized plugin must go through the same quiescence and
+                // rollback boundary as an ordinary unload. Never forget an unconfirmed handle.
+                cleanupPluginRegistrations(plugin.id);
+            } else if (pluginAssets != null) {
+                closePluginAssets(pluginAssets);
+            }
+            if (error instanceof VirtualMachineError) throw (VirtualMachineError) error;
+            if (error instanceof ThreadDeath) throw (ThreadDeath) error;
             return activationFailure("CS3 plugin load failed: " + rootMessage(error));
         }
     }
@@ -1113,12 +1245,29 @@ public final class CS3PluginRuntime {
         return ActivationResult.failure(message);
     }
 
+    public java.util.List<com.auras.orbit.providers.MediaProvider> isolatedProviders(String profileId) {
+        if (profileId == null || !profileId.equals(activeProfileId)) return java.util.Collections.emptyList();
+        java.util.ArrayList<com.auras.orbit.providers.MediaProvider> result = new java.util.ArrayList<>();
+        for (LoadedPlugin loaded : loadedPlugins.values()) {
+            if (loaded.isolated && !loaded.cleanupPending) {
+                for (com.auras.orbit.providers.MediaProvider provider : loaded.isolatedProviders)
+                    if (profileId.equals(provider.profileScopeId()) && provider.isRegistrationCurrent()) result.add(provider);
+            }
+        }
+        return java.util.Collections.unmodifiableList(result);
+    }
+
     static ActivationPreparation prepareArchiveForActivation(
             Context context, File sourceArchive, ClassLoader hostLoader) {
+        return prepareArchiveForActivation(context, sourceArchive, hostLoader, null);
+    }
+
+    private static ActivationPreparation prepareArchiveForActivation(
+            Context context, File sourceArchive, ClassLoader hostLoader, String expectedSha256) {
         try {
             return new ActivationPreparation(
                     Cs3JobDefaultImplsNormalizer.prepareForClassLoading(
-                            context, sourceArchive, hostLoader), null);
+                            context, sourceArchive, hostLoader, expectedSha256), null);
         } catch (IOException | RuntimeException failure) {
             return new ActivationPreparation(null, failure);
         }
@@ -1226,8 +1375,10 @@ public final class CS3PluginRuntime {
                 }
             }
             if (loaded.beforeUnloadFailure != null) lifecycleFailure = loaded.beforeUnloadFailure;
-            try { loaded.transaction.rollback(); }
-            catch (Throwable ignored) { }
+            if (loaded.transaction != null) {
+                try { loaded.transaction.rollback(); }
+                catch (Throwable ignored) { }
+            }
         }
         if (services.hasOutstandingRegistrations(pluginId)) {
             try { services.unloadPlugin(pluginId); }
@@ -1242,7 +1393,10 @@ public final class CS3PluginRuntime {
                         "Provider cleanup could not be reopened after rollback; retry cleanup: "
                                 + rootMessage(barrierFailure));
             }
-            if (loaded != null) loadedPlugins.remove(pluginId, loaded);
+            if (loaded != null) {
+                loadedPlugins.remove(pluginId, loaded);
+                closePluginAssets(loaded.assets);
+            }
             completeCleanupProfileState(pluginId);
             if (lifecycleFailure != null) services.getExtensionManager().recordActivationError(
                     pluginId, "Plugin beforeUnload callback failed during cleanup: " + lifecycleFailure);
@@ -1415,7 +1569,7 @@ public final class CS3PluginRuntime {
                 break;
             }
             CloudStreamExtensionManager.InstalledPlugin plugin = extensionManager.getInstalledPlugin(id);
-            ActivationResult result = activate(plugin);
+            ActivationResult result = activate(plugin, profileId);
             if (!result.success) {
                 if (!extensionManager.isStorageRecoveryReady()) {
                     storageRecoveryDeferred = true;
@@ -1532,6 +1686,12 @@ public final class CS3PluginRuntime {
         return loadedPlugins.containsKey(pluginId);
     }
 
+    /** Digest captured at class admission, not a later mutable installed-index value. */
+    public String getLoadedArchiveSha256(String pluginId) {
+        LoadedPlugin loaded = pluginId == null ? null : loadedPlugins.get(pluginId);
+        return loaded == null || loaded.cleanupPending ? "" : loaded.archiveSha256;
+    }
+
     /** Static ZIP/DEX inventory only. It never creates or resolves a plugin class. */
     public Cs3DexCapabilityPreflight.Result preflightCompatibility(
             CloudStreamExtensionManager.InstalledPlugin plugin) {
@@ -1539,9 +1699,15 @@ public final class CS3PluginRuntime {
             return Cs3DexCapabilityPreflight.inspect(null, appContext.getClassLoader());
         }
         try {
+            if (plugin.sha256 == null || !plugin.sha256.matches("[0-9a-fA-F]{64}")) {
+                return Cs3DexCapabilityPreflight.Result.failure("CS3 archive digest is unavailable");
+            }
+            if (!OrbitCs3HostServices.get().getExtensionManager().isManagedInstalledArchive(plugin)) {
+                return Cs3DexCapabilityPreflight.Result.failure("CS3 archive is outside its managed storage path");
+            }
             File sourceArchive = new File(plugin.filePath);
             File codeArchive = Cs3JobDefaultImplsNormalizer.prepareForClassLoading(
-                    appContext, sourceArchive, appContext.getClassLoader());
+                    appContext, sourceArchive, appContext.getClassLoader(), plugin.sha256);
             return inspectPreparedArchive(plugin, codeArchive);
         } catch (IOException | RuntimeException normalizationFailure) {
             return Cs3DexCapabilityPreflight.Result.failure(
@@ -1594,25 +1760,37 @@ public final class CS3PluginRuntime {
     private AssetManager attachResources(Object plugin, File file, ClassLoader loader) throws Exception {
         Class<?> assetManagerClass = Class.forName("android.content.res.AssetManager");
         AssetManager assets = (AssetManager) assetManagerClass.getDeclaredConstructor().newInstance();
-        Method addAssetPath = assetManagerClass.getMethod("addAssetPath", String.class);
-        Object cookie = addAssetPath.invoke(assets, file.getAbsolutePath());
-        if (!(cookie instanceof Integer) || ((Integer) cookie) == 0) {
-            throw new IllegalStateException("Could not attach plugin resources.");
+        boolean attached = false;
+        try {
+            Method addAssetPath = assetManagerClass.getMethod("addAssetPath", String.class);
+            Object cookie = addAssetPath.invoke(assets, file.getAbsolutePath());
+            if (!(cookie instanceof Integer) || ((Integer) cookie) == 0) {
+                throw new IllegalStateException("Could not attach plugin resources.");
+            }
+            Class<?> pluginClass = Class.forName(ANDROID_PLUGIN, false, appContext.getClassLoader());
+            if (!pluginClass.isAssignableFrom(plugin.getClass())) {
+                throw new IllegalStateException("Resource-bearing package does not use the Android Plugin API.");
+            }
+            Resources resources = createPluginResources(assets);
+            pluginClass.getMethod("setResources", Resources.class).invoke(plugin, resources);
+            attached = true;
+            return assets;
+        } finally {
+            if (!attached) closePluginAssets(assets);
         }
-        Class<?> pluginClass = Class.forName(ANDROID_PLUGIN, false, appContext.getClassLoader());
-        if (!pluginClass.isAssignableFrom(plugin.getClass())) {
-            throw new IllegalStateException("Resource-bearing package does not use the Android Plugin API.");
-        }
-        Resources resources = createPluginResources(assets);
-        pluginClass.getMethod("setResources", Resources.class).invoke(plugin, resources);
-        return assets;
+    }
+
+    private static void closePluginAssets(AssetManager assets) {
+        if (assets == null) return;
+        try { assets.close(); }
+        catch (RuntimeException failure) { Log.w("OrbitCS3", "Plugin resource release failed"); }
     }
 
     /** Refreshes plugin Resources wrappers after Orbit receives a configuration change. */
     public void refreshPluginResources() {
         synchronized (lifecycleLock) {
             for (LoadedPlugin loaded : loadedPlugins.values()) {
-                if (loaded.assets == null) continue;
+                if (loaded.assets == null || loaded.cleanupPending || loaded.instance == null) continue;
                 try {
                     Resources next = createPluginResources(loaded.assets);
                     Method setter = Class.forName(ANDROID_PLUGIN, false, appContext.getClassLoader())
@@ -1818,14 +1996,18 @@ public final class CS3PluginRuntime {
     }
 
     private static final class LoadedPlugin {
+        volatile boolean isolated;
+        volatile java.util.List<com.auras.orbit.providers.MediaProvider> isolatedProviders =
+                java.util.Collections.emptyList();
         final Object instance;
         final PathClassLoader loader;
         final File file;
         final OrbitCs3HostServices.LoadTransaction transaction;
         final AssetManager assets;
         final String pluginId;
+        volatile String archiveSha256 = "";
         boolean beforeUnloadInvoked;
-        boolean cleanupPending;
+        volatile boolean cleanupPending;
         String beforeUnloadFailure;
         LoadedPlugin(Object instance, PathClassLoader loader, File file,
                      OrbitCs3HostServices.LoadTransaction transaction, AssetManager assets) {

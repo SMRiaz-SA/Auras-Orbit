@@ -43,6 +43,15 @@ public final class TvHomeIntegrationInstrumentationTest {
         } while(SystemClock.elapsedRealtime()<end);
         assertEquals(uri.toString(),count,published(c,uri).size());
     }
+    private long channelId(Context c){
+        try(Cursor rows=c.getContentResolver().query(CHANNEL,
+                new String[]{"_id","package_name","internal_provider_id"},null,null,null)){
+            assertNotNull(rows);
+            while(rows.moveToNext())if(c.getPackageName().equals(rows.getString(1))
+                    &&"orbit_tv_channel".equals(rows.getString(2)))return rows.getLong(0);
+        }
+        throw new AssertionError("Owned channel missing");
+    }
     private void awaitChannelLogo(Context c) throws Exception {
         long end=SystemClock.elapsedRealtime()+15000;
         do {
@@ -99,6 +108,18 @@ public final class TvHomeIntegrationInstrumentationTest {
         assertEquals(ref,TvHomeArtwork.reference("alpha","provider",ref));
         assertEquals("",TvHomeArtwork.reference("beta","provider",ref));
     }
+    @Test public void distinctTitleArtworkSurvivesComposition(){
+        for(int color:new int[]{0xffcc2020,0xff20cc20,0xff2020cc,0xffccaa20}){
+            android.graphics.Bitmap input=android.graphics.Bitmap.createBitmap(640,360,android.graphics.Bitmap.Config.ARGB_8888);
+            input.eraseColor(color);
+            android.graphics.Bitmap card=TvHomeArtwork.compose(input,null,"Distinct fixture","");
+            try{
+                assertEquals(1280,card.getWidth());assertEquals(720,card.getHeight());
+                assertEquals(color,card.getPixel(640,80));
+            }finally{card.recycle();input.recycle();}
+        }
+    }
+
     private void awaitArtwork(Context c,Uri uri,int count) throws Exception {
         long end=SystemClock.elapsedRealtime()+20000;
         do {
@@ -161,6 +182,31 @@ public final class TvHomeIntegrationInstrumentationTest {
             TvHomeIntegration.captureFeatured(c,p.id,featured);
             awaitCount(c,CHANNEL,1); awaitCount(c,PREVIEW,8); awaitArtwork(c,WATCH,5); awaitArtwork(c,PREVIEW,8);
             awaitChannelLogo(c);
+            long channelId=channelId(c);
+            android.net.Uri channelUri=android.content.ContentUris.withAppendedId(CHANNEL,channelId);
+            try(Cursor row=c.getContentResolver().query(channelUri,
+                    new String[]{"input_id","app_link_icon_uri","type","package_name"},null,null,null)){
+                assertNotNull(row); assertTrue(row.moveToFirst());
+                assertEquals(android.media.tv.TvContract.buildInputId(new android.content.ComponentName(c,
+                        com.auras.orbit.ui.OrbitShellActivity.class)),row.getString(0));
+                assertEquals("android.resource://"+c.getPackageName()+"/"+c.getApplicationInfo().icon,row.getString(1));
+                assertEquals(android.media.tv.TvContract.Channels.TYPE_PREVIEW,row.getString(2));
+                assertEquals(c.getPackageName(),row.getString(3));
+            }
+            try(Cursor rows=c.getContentResolver().query(WATCH,
+                    new String[]{"package_name","watch_next_type","duration_millis",
+                        "last_playback_position_millis","last_engagement_time_utc_millis","poster_art_uri","thumbnail_uri"},null,null,null)){
+                assertNotNull(rows);
+                int checked=0;
+                while(rows.moveToNext()){
+                    if(!c.getPackageName().equals(rows.getString(0)))continue;
+                    assertEquals(0,rows.getInt(1));assertEquals(3600000,rows.getInt(2));
+                    assertEquals(900000,rows.getInt(3));assertTrue(rows.getLong(4)>0L);
+                    assertEquals(rows.getString(5),rows.getString(6));
+                    checked++;
+                }
+                assertEquals(5,checked);
+            }
             android.content.ComponentName boot=new android.content.ComponentName(c,TvHomeBootReceiver.class);
             assertEquals(android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
                     c.getPackageManager().getComponentEnabledSetting(boot));
@@ -171,7 +217,7 @@ public final class TvHomeIntegrationInstrumentationTest {
             TvHomeIntegration.schedule(c);
             SystemClock.sleep(1200);
             assertEquals(watch,published(c,WATCH));
-            assertEquals(1,published(c,CHANNEL).size());
+            assertEquals(channelId,channelId(c));
             assertEquals(8,published(c,PREVIEW).size());
             // Stale keys must not be accepted when the active profile has changed.
             LocalProfileStore.Profile second=profiles.createProfile("TV Home isolation fixture");

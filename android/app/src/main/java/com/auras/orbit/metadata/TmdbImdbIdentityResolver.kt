@@ -25,7 +25,20 @@ class TmdbImdbIdentityResolver internal constructor(
         imdbId: String,
         kind: String,
         cancellation: TmdbLookupCancellation?,
-    ): Int? {
+    ): Int? = exactTmdbId(findCandidates(imdbId, kind, cancellation), kind)
+
+    /** True = one matching typed work, false = a conflicting typed work, null = no proof. */
+    @Throws(IOException::class)
+    fun compare(imdbId: String, kind: String, expectedId: Int): Boolean? {
+        require(expectedId > 0) { "A positive expected title ID is required" }
+        val candidate = findCandidates(imdbId, kind, null).singleOrNull() ?: return null
+        val id = candidate.id?.takeIf { it > 0 } ?: return null
+        if (candidate.kind != MOVIE && candidate.kind != SERIES) return null
+        return candidate.kind == kind && id == expectedId
+    }
+
+    private fun findCandidates(imdbId: String, kind: String,
+                               cancellation: TmdbLookupCancellation?): List<TmdbExternalIdCandidate> {
         require(IMDB_ID.matches(imdbId) && (kind == MOVIE || kind == SERIES)) {
             "A validated IMDb ID and movie or TV kind are required"
         }
@@ -37,7 +50,7 @@ class TmdbImdbIdentityResolver internal constructor(
         if (response.statusCode !in 200..299) {
             throw TmdbImdbIdentityFailure.HttpStatus(response.statusCode)
         }
-        return exactTmdbId(response.candidates, kind)
+        return response.candidates
     }
 
     private fun exactTmdbId(candidates: List<TmdbExternalIdCandidate>, kind: String): Int? {

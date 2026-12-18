@@ -239,24 +239,15 @@ object StremioAddonManager {
         title: String? = null,
         onLink: (ExtractorLink) -> Unit,
     ) = withContext(Dispatchers.IO) {
-        var cleanImdb = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
-        if (cleanImdb == null && !title.isNullOrBlank()) {
-            cleanImdb = resolveImdbId(title, isSeries = (season != null && season > 0))
-        }
-        if (cleanImdb == null) {
-            AppLogger.d(TAG, "Skipping Stremio stream query: No verified IMDb ID (title='$title')")
-            return@withContext
-        }
-
-        val isSeries = (season != null && season > 0) || (episode != null && episode > 0)
-        val requestType = if (isSeries) "series" else "movie"
-        val requestVideoId = if (isSeries) {
-            "$cleanImdb:${season ?: 1}:${episode ?: 1}"
-        } else {
-            cleanImdb
-        }
+        val request = StremioPlaybackIdentity.fromCoordinates(imdbId, season, episode)
+            ?: return@withContext
+        val requestType = request.type
+        val requestVideoId = request.videoId
         queryStreamsById(requestType, requestVideoId, onLink)
     }
+
+    internal suspend fun streamByExactIdentity(identity: StremioPlaybackIdentity, onLink: (ExtractorLink) -> Unit) =
+        withContext(Dispatchers.IO) { queryStreamsById(identity.type, identity.videoId, onLink) }
 
     /**
      * Queries installed Stremio stream addons for the exact protocol video ID.
@@ -293,7 +284,7 @@ object StremioAddonManager {
                             type = requestType,
                             id = requestVideoId,
                         )
-                        AppLogger.d(TAG, "Querying stream addon '${addon.name}': $streamUrl")
+                        AppLogger.d(TAG, "Querying stream addon '${addon.name}'")
                         val response = app.get(streamUrl, timeout = 4500L)
                         val responseText = readBoundedResponseText(response.body.byteStream())
                         val parsed = mapper.readValue(responseText, StremioStreamResponse::class.java)
@@ -417,28 +408,34 @@ object StremioAddonManager {
         season: Int?,
         episode: Int?,
         imdbId: String? = null,
+        year: Int? = null,
     ): List<Map<String, Any?>> = withContext(Dispatchers.IO) {
         val activeAddons = getEnabledSubtitleAddons()
         if (activeAddons.isEmpty()) return@withContext emptyList()
 
-        // Resolve IMDb ID via active metadata addons if needed
-        var resolvedImdb = imdbId?.takeIf { it.startsWith("tt") }
-        if (resolvedImdb == null && query.isNotBlank()) {
-            resolvedImdb = resolveImdbId(query, isSeries = (season != null && season > 0))
+        val supplied = imdbId?.takeIf { it.isNotBlank() }
+        val explicit = StremioPlaybackIdentity.fromPayload(query)
+        // Subtitle search is explicitly user-directed. Permit a bounded unique exact-title
+        // match, but never pick the first fuzzy result or invent missing episode coordinates.
+        val candidate = supplied ?: explicit?.imdbId ?: run {
+            if (query.isBlank() || query.length > 256) return@withContext emptyList()
+            val type = if (season != null || episode != null) "series" else "movie"
+            com.lagradost.cloudstream3.desktop.metadata.stremio.StremioAddonClient.search(query.trim(), type)
+                .orEmpty().filter { meta ->
+                    meta.name?.trim()?.equals(query.trim(), ignoreCase = true) == true &&
+                        (meta.type == null || meta.type.equals(type, ignoreCase = true)) &&
+                        (year == null || meta.releaseInfo?.take(4)?.toIntOrNull() == year)
+                }.mapNotNull { it.id?.takeIf { id -> id.matches(Regex("tt[0-9]+")) } }
+                .distinct().singleOrNull()
         }
-
-        if (resolvedImdb == null) {
-            AppLogger.d(TAG, "Cannot query Stremio subtitle addons: No valid IMDb ID for '$query'")
-            return@withContext emptyList()
-        }
-
-        val isSeries = (season != null && season > 0) || (episode != null && episode > 0)
-        val requestType = if (isSeries) "series" else "movie"
-        val requestVideoId = if (isSeries) {
-            "$resolvedImdb:${season ?: 1}:${episode ?: 1}"
-        } else {
-            resolvedImdb
-        }
+        val request = StremioPlaybackIdentity.fromCoordinates(
+            candidate,
+            season ?: explicit?.season,
+            episode ?: explicit?.episode,
+        )
+            ?: return@withContext emptyList()
+        val requestType = request.type
+        val requestVideoId = request.videoId
         val requestAddons = activeAddons.filter { addon ->
             supportsRequest(addon, "subtitles", requestType, requestVideoId)
         }
@@ -454,7 +451,7 @@ object StremioAddonManager {
                         type = requestType,
                         id = requestVideoId,
                     )
-                    AppLogger.d(TAG, "Querying subtitle addon '${addon.name}': $subUrl")
+                    AppLogger.d(TAG, "Querying subtitle addon '${addon.name}'")
                     val response = app.get(subUrl, timeout = 6000L)
                     val responseText = readBoundedResponseText(response.body.byteStream())
                     val parsed = mapper.readValue(responseText, StremioSubtitleResponse::class.java)
@@ -510,15 +507,6 @@ object StremioAddonManager {
         allResults.addAll(results)
         AppLogger.i(TAG, "Aggregated ${allResults.size} subtitles across ${requestAddons.size} Stremio addons")
         return@withContext allResults
-    }
-
-    private suspend fun resolveImdbId(query: String, isSeries: Boolean): String? {
-        val type = if (isSeries) "series" else "movie"
-        val id = com.lagradost.cloudstream3.desktop.metadata.stremio.StremioAddonClient
-            .search(query.trim(), type)
-            ?.firstNotNullOfOrNull { meta -> meta.id?.takeIf { it.startsWith("tt", ignoreCase = true) } }
-        if (id != null) AppLogger.d(TAG, "Resolved '$query' -> $id via Stremio catalog search")
-        return id
     }
 
     private fun readBoundedResponseText(input: InputStream): String = input.use { stream ->

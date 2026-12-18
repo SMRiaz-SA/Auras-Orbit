@@ -10,6 +10,21 @@ import kotlin.test.assertTrue
 
 class StremioTransportTest {
     @Test
+    fun exactPlaybackIdentityDoesNotGuessMissingCoordinates() {
+        assertEquals("movie", StremioPlaybackIdentity.fromPayload("tt1234567")?.type)
+        assertEquals("tt1234567:0:2", StremioPlaybackIdentity.fromPayload("tt1234567:0:2")?.videoId)
+        assertEquals("series", StremioPlaybackIdentity.fromCoordinates("tt1234567", 1, 5)?.type)
+        assertNull(StremioPlaybackIdentity.fromPayload("tt1234567:broken:2"))
+        assertNull(StremioPlaybackIdentity.fromPayload("tt1234567:1"))
+        assertNull(StremioPlaybackIdentity.fromPayload("tt1234567:1:2:extra"))
+        assertNull(StremioPlaybackIdentity.fromCoordinates("tt1234567", 1, null))
+        assertNull(StremioPlaybackIdentity.fromCoordinates("tt1234567", null, 2))
+        assertNull(StremioPlaybackIdentity.fromCoordinates("tt1234567", -1, 2))
+        assertNull(StremioPlaybackIdentity.fromCoordinates("tt1234567", 1, 0))
+        assertNull(StremioPlaybackIdentity.fromCoordinates("tt-not-an-id", null, null))
+    }
+
+    @Test
     fun catalogExtrasUseOneProtocolSegmentAndPreserveManifestConfiguration() {
         val url = StremioTransport.buildCatalogUrl(
             manifestOrBaseUrl = "https://catalog.example/manifest.json?token=abc%20123&profile=tv",

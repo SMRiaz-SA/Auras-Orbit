@@ -28,6 +28,7 @@ import com.lagradost.cloudstream3.desktop.profile.Profile
 import com.lagradost.cloudstream3.desktop.profile.ProfileAvatar
 import com.lagradost.cloudstream3.desktop.profile.ProfilePalette
 import com.lagradost.cloudstream3.desktop.ui.components.CloudstreamCustomDialog
+import com.lagradost.common.net.readBoundedBytes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -386,25 +387,34 @@ fun ProfileEditDialog(
                                 if (trimmedCustom != null && (trimmedCustom.startsWith("http://", ignoreCase = true) || trimmedCustom.startsWith("https://", ignoreCase = true))) {
                                     isSaving = true
                                     scope.launch(Dispatchers.IO) {
-                                        var finalPath = trimmedCustom
+                                        var finalPath: String? = profile?.customAvatarPath
                                         try {
                                             val avatarDir = File(com.lagradost.common.platform.PlatformPaths.appDataDir, "profiles/avatars").also { it.mkdirs() }
                                             val client = okhttp3.OkHttpClient.Builder()
                                                 .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
                                                 .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                                                .callTimeout(25, java.util.concurrent.TimeUnit.SECONDS)
+                                                .followSslRedirects(false)
                                                 .build()
                                             val req = okhttp3.Request.Builder().url(trimmedCustom).header("User-Agent", "Mozilla/5.0").build()
-                                            val resp = client.newCall(req).execute()
-                                            val bytes = resp.body.bytes()
-                                            resp.close()
+                                            val bytes = client.newCall(req).execute().use { response ->
+                                                check(response.isSuccessful) { "Image server returned HTTP ${response.code}" }
+                                                response.body.byteStream().readBoundedBytes(AvatarImageBudget.MAX_BYTES)
+                                            }
                                             if (bytes.isNotEmpty()) {
-                                                val isGif = GifCropper.isGif(bytes) || GifCropper.isGif(trimmedCustom)
+                                                AvatarImageBudget.decodeFirstFrame(bytes).flush()
+                                                val isGif = GifCropper.isGif(bytes)
                                                 val ext = if (isGif) "gif" else "png"
-                                                val cachedFile = File(avatarDir, "cached_avatar_${System.currentTimeMillis()}.$ext")
+                                                val cachedFile = File(avatarDir, "cached_avatar_${java.util.UUID.randomUUID()}.$ext")
                                                 cachedFile.writeBytes(bytes)
                                                 finalPath = cachedFile.absolutePath
                                             }
-                                        } catch (_: Exception) {}
+                                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                            throw cancelled
+                                        } catch (_: Exception) {
+                                            // Do not persist an unvalidated remote image URL after a failed download.
+                                            finalPath = profile?.customAvatarPath
+                                        }
 
                                         withContext(Dispatchers.Main) {
                                             onSave(

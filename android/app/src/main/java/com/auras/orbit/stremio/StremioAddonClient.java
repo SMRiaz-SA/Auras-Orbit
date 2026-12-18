@@ -147,7 +147,7 @@ public final class StremioAddonClient {
                 cleanArgs);
         long[] publicExpiry = {0L};
         JsonObject root = requireObject(requestJson(url, allowLargeHomeSkip
-                ? value -> publicExpiry[0] = value : null), "catalog response");
+                ? value -> publicExpiry[0] = value : null, true), "catalog response");
         List<StremioModels.MetaPreview> metas = new ArrayList<>();
         JsonArray items = requiredArray(root, "metas");
         if (items.size() > MAX_LIST_ITEMS) throw new IOException("The catalog response contains too many entries.");
@@ -375,10 +375,10 @@ public final class StremioAddonClient {
     }
 
     private JsonElement requestJson(String rawUrl) throws IOException {
-        return requestJson(rawUrl, null);
+        return requestJson(rawUrl, null, false);
     }
 
-    private JsonElement requestJson(String rawUrl, java.util.function.LongConsumer cacheExpiry)
+    private JsonElement requestJson(String rawUrl, java.util.function.LongConsumer cacheExpiry, boolean catalogue)
             throws IOException {
         URI uri = parseUri(rawUrl);
         validateHttpUri(uri);
@@ -387,7 +387,8 @@ public final class StremioAddonClient {
                 .header("Accept", "application/json")
                 .header("User-Agent", "AurasOrbit/1.0")
                 .build();
-        try (Response response = httpClient.newCall(request).execute()) {
+        try (Response response = catalogue ? new CatalogHttpTransport().execute(httpClient, uri)
+                : httpClient.newCall(request).execute()) {
             int status = response.code();
             if (status < 200 || status >= 300) {
                 throw new IOException("The Stremio add-on returned HTTP " + status + ".");

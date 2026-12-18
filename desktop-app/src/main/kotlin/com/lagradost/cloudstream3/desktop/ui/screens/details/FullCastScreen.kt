@@ -312,7 +312,7 @@ fun FullCastScreen(
                             .fillMaxWidth()
                             .weight(1f),
                     ) {
-                        items(uiState.filteredMembers, key = { it.actor.name + (it.roleString ?: "") + (it.voiceActor?.name ?: "") }) { actor ->
+                        items(uiState.filteredMembers) { actor ->
                             FullCastCard(
                                 actor = actor,
                                 provider = provider,
@@ -320,7 +320,7 @@ fun FullCastScreen(
                                 onInvertToggle = { invertedMap[actor] = !(invertedMap[actor] ?: false) },
                                 onClick = {
                                     val searchName = actor.voiceActor?.name?.takeIf { it.isNotBlank() } ?: actor.actor.name
-                                    onNavigate(Config.Person(name = searchName, image = actor.actor.image, tmdbId = null))
+                                    onNavigate(Config.Person(name = searchName, image = actor.actor.image, tmdbId = com.lagradost.cloudstream3.desktop.ui.screens.details.TmdbCastIdentity.personId(actor)))
                                 },
                             )
                         }

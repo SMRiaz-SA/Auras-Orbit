@@ -60,6 +60,7 @@ public final class Cs3JobDefaultImplsNormalizer {
     private static final String JOB_CLASS = "kotlinx.coroutines.Job";
     private static final long MAX_PACKAGE_BYTES = 512L * 1024L * 1024L;
     private static final int MAX_DEX_ENTRIES = 16;
+    private static final int MAX_ZIP_ENTRIES = 16_384;
     private static final int MAX_DEX_ENTRY_BYTES = 96 * 1024 * 1024;
     private static final int MAX_TOTAL_DEX_BYTES = 192 * 1024 * 1024;
     private static final String CACHE_VERSION = "cs3-job-defaultimpls-v1-";
@@ -73,6 +74,11 @@ public final class Cs3JobDefaultImplsNormalizer {
      */
     public static File prepareForClassLoading(Context context, File sourceArchive,
                                               ClassLoader hostLoader) throws IOException {
+        return prepareForClassLoading(context, sourceArchive, hostLoader, null);
+    }
+
+    static File prepareForClassLoading(Context context, File sourceArchive,
+                                       ClassLoader hostLoader, String expectedSha256) throws IOException {
         if (context == null || sourceArchive == null || !sourceArchive.isFile()) {
             throw new IOException("CS3 archive is unavailable");
         }
@@ -81,12 +87,20 @@ public final class Cs3JobDefaultImplsNormalizer {
             throw new IOException("CS3 archive exceeds the compatibility preparation limit");
         }
         String sourceDigest = sha256(sourceArchive);
+        if (expectedSha256 != null && !expectedSha256.equalsIgnoreCase(sourceDigest)) {
+            throw new IOException("CS3 source digest changed before normalization");
+        }
         LinkedHashMap<String, byte[]> preparedDex = new LinkedHashMap<>();
         int totalDexBytes = 0;
+        int totalNormalizedBytes = 0;
+        int entryCount = 0;
         int rewrittenReferences = 0;
         try (ZipFile zip = new ZipFile(sourceArchive)) {
             Enumeration<? extends ZipEntry> entries = zip.entries();
             while (entries.hasMoreElements()) {
+                if (++entryCount > MAX_ZIP_ENTRIES) {
+                    throw new IOException("CS3 archive exceeds the entry count limit");
+                }
                 ZipEntry entry = entries.nextElement();
                 String name = entry.getName();
                 if (!isDexName(name)) continue;
@@ -96,6 +110,9 @@ public final class Cs3JobDefaultImplsNormalizer {
                 long declaredSize = entry.getSize();
                 if (declaredSize < 112 || declaredSize > MAX_DEX_ENTRY_BYTES) {
                     throw new IOException("CS3 DEX entry has an invalid or excessive size");
+                }
+                if (declaredSize > MAX_TOTAL_DEX_BYTES - totalDexBytes) {
+                    throw new IOException("CS3 DEX data exceeds the compatibility preparation limit");
                 }
                 byte[] originalDex;
                 try (InputStream input = zip.getInputStream(entry)) {
@@ -109,6 +126,7 @@ public final class Cs3JobDefaultImplsNormalizer {
                     throw new IOException("CS3 DEX data exceeds the compatibility preparation limit");
                 }
                 NormalizedDex normalized = normalizeDexBytes(originalDex, hostLoader);
+                totalNormalizedBytes = checkedNormalizedTotal(totalNormalizedBytes, normalized.bytes.length);
                 preparedDex.put(name, normalized.bytes);
                 rewrittenReferences += normalized.rewrittenReferences;
             }
@@ -137,12 +155,34 @@ public final class Cs3JobDefaultImplsNormalizer {
         }
         File destination = new File(cacheDirectory,
                 CACHE_VERSION + sourceDigest + ".zip");
-        if (isVerifiedCache(destination, preparedDex)) return destination;
+        if (!destination.getCanonicalFile().equals(destination.getAbsoluteFile())) {
+            throw new IOException("CS3 compatibility cache destination is redirected");
+        }
+        if (isVerifiedCache(destination, preparedDex)) {
+            requireReadOnly(destination);
+            return destination;
+        }
         writeCacheAtomically(cacheDirectory, destination, preparedDex);
         if (!isVerifiedCache(destination, preparedDex)) {
             throw new IOException("CS3 compatibility cache failed post-write validation");
         }
+        requireReadOnly(destination);
         return destination;
+    }
+
+    static int checkedNormalizedTotal(int current, int added) throws IOException {
+        if (current < 0 || added < 0 || current > MAX_TOTAL_DEX_BYTES
+                || added > MAX_TOTAL_DEX_BYTES - current) {
+            throw new IOException("Normalized CS3 DEX data exceeds the compatibility limit");
+        }
+        return current + added;
+    }
+
+    private static void requireReadOnly(File file) throws IOException {
+        if (file.canWrite() && !file.setReadOnly()) {
+            throw new IOException("Could not mark normalized CS3 archive read-only");
+        }
+        if (file.canWrite()) throw new IOException("Normalized CS3 archive remains writable");
     }
 
     /** Testable byte-level transform; it never reads or loads a plugin archive. */
@@ -311,8 +351,10 @@ public final class Cs3JobDefaultImplsNormalizer {
             try (InputStream input = new FileInputStream(file)) {
                 byte[] buffer = new byte[64 * 1024];
                 int read;
+                long total = 0L;
                 while ((read = input.read(buffer)) != -1) {
-                    if (read == 0) throw new IOException("Input stream made no progress.");
+                    if (read == 0 || read > MAX_PACKAGE_BYTES - total) throw new IOException("CS3 archive exceeded its digest read limit");
+                    total += read;
                     digest.update(buffer, 0, read);
                 }
             }
@@ -363,6 +405,7 @@ public final class Cs3JobDefaultImplsNormalizer {
                 zipOutput.finish();
                 fileOutput.getFD().sync();
             }
+            requireReadOnly(temporary);
             if (!temporary.renameTo(destination)) {
                 throw new IOException("Could not atomically commit CS3 compatibility cache");
             }

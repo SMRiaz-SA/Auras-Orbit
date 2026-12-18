@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.desktop.repo
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -41,6 +42,15 @@ internal object PluginMutationLock {
 
 /** A candidate must bootstrap successfully before any active artifact or worker is touched. */
 internal object PluginCandidateTransaction {
+    private suspend fun <T> runStage(name: String, operation: suspend () -> T): T =
+        try {
+            operation()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            throw IllegalStateException("Plugin $name failed: ${failure.message ?: failure.javaClass.simpleName}", failure)
+        }
+
     suspend fun install(
         destination: File,
         current: () -> File?,
@@ -52,6 +62,7 @@ internal object PluginCandidateTransaction {
         activate: (File) -> Unit,
         afterActivation: (File) -> Unit = {},
         checkpoint: (String) -> Unit = {},
+        expectedInternalName: String? = null,
     ): File? = PluginMutationLock.own(rollbackRoot) {
         // Do not start a new mutation over unresolved rollback evidence.
         PluginRecoveryJournal.requireNoPendingRecovery(rollbackRoot)
@@ -71,11 +82,14 @@ internal object PluginCandidateTransaction {
         val stage = Files.createTempDirectory(stagingRoot.toPath(), ".orbit-candidate-").toFile()
         try {
             val candidate = stage.resolve(target.name)
-            val downloaded = download(candidate, stage) ?: return@own null
+            val downloaded = runStage("download and conversion") { download(candidate, stage) } ?: return@own null
             require(downloaded.canonicalFile == candidate.canonicalFile && candidate.isFile)
+            if (expectedInternalName != null) {
+                runStage("identity validation") { PluginFileUtils.requireCandidateIdentity(candidate, expectedInternalName) }
+            }
             val originalHash = PluginFileUtils.sha256(candidate)
             val profile = stage.resolve("validation-profile").apply { check(mkdir()) }
-            validate(candidate, profile)
+            runStage("worker bootstrap") { validate(candidate, profile) }
             check(PluginFileUtils.sha256(candidate) == originalHash) { "Candidate changed during validation" }
             check(snapshot() == before) { "Installed plugin changed during validation" }
 
@@ -103,8 +117,10 @@ internal object PluginCandidateTransaction {
                 old?.let(unload)
                 if (old != target) unload(target)
                 target.parentFile.mkdirs()
+                val promotedDestinations = promotion.map { it.second }.toSet()
                 artifacts.forEachIndexed { index, file ->
-                    Files.deleteIfExists(file.toPath())
+                    // Keep existing destinations intact until their atomic replacement.
+                    if (file !in promotedDestinations) Files.deleteIfExists(file.toPath())
                     checkpoint("delete-$index")
                 }
                 promotion.forEachIndexed { index, (source, dest) ->
@@ -118,8 +134,10 @@ internal object PluginCandidateTransaction {
                     check(PluginFileUtils.sha256(dest) == hashes.getValue(source)) { "Promoted artifact mismatch" }
                     checkpoint("promote-$index")
                 }
-                activate(target)
-                afterActivation(target)
+                runStage("activation") {
+                    activate(target)
+                    afterActivation(target)
+                }
                 target
             }
         } finally {

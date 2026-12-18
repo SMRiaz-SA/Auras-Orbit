@@ -13,6 +13,30 @@ import org.junit.Test;
 
 /** Regression coverage for provider-wide link retention without an arbitrary count ceiling. */
 public final class ProviderLinkResultUnboundedTest {
+    @org.junit.Test public void explicitNonMediaResponsesAreDistinguishedFromManifests() {
+        org.junit.Assert.assertTrue(ProviderMediaTypeMapper.isExplicitNonMediaResponse("text/HTML; charset=UTF-8"));
+        org.junit.Assert.assertTrue(ProviderMediaTypeMapper.isExplicitNonMediaResponse("application/problem+json"));
+        org.junit.Assert.assertFalse(ProviderMediaTypeMapper.isExplicitNonMediaResponse("application/dash+xml"));
+        org.junit.Assert.assertFalse(ProviderMediaTypeMapper.isExplicitNonMediaResponse("application/octet-stream"));
+        org.junit.Assert.assertFalse(ProviderMediaTypeMapper.isExplicitNonMediaResponse("text/plain"));
+        org.junit.Assert.assertFalse(ProviderMediaTypeMapper.isExplicitNonMediaResponse(null));
+    }
+
+    @Test public void subtitleSnapshotReadsReportedSizeOnlyOnce() {
+        java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+        ProviderSubtitleCandidate subtitle = new ProviderSubtitleCandidate("sub", "en",
+                "https://media.example/sub.vtt", Collections.emptyMap());
+        List<ProviderSubtitleCandidate> changing = new java.util.AbstractList<ProviderSubtitleCandidate>() {
+            @Override public int size() {
+                return reads.incrementAndGet() == 1 ? 1 : ProviderLinkResult.MAX_SUBTITLES + 1;
+            }
+            @Override public ProviderSubtitleCandidate get(int index) { return subtitle; }
+        };
+        ProviderLinkResult result = new ProviderLinkResult(false, Collections.emptyList(), changing, "");
+        assertEquals(1, reads.get());
+        assertEquals(1, result.subtitles.size());
+    }
+
     @Test public void retainsEveryCandidateBeyondFormer4096Ceiling() {
         List<ProviderLinkCandidate> candidates = new ArrayList<>();
         for (int index = 0; index < 4_200; index++) {

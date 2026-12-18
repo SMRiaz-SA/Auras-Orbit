@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.desktop.AppConfig
 import com.lagradost.cloudstream3.desktop.player.ytdl.DesktopYtDlpBinary
 import com.lagradost.cloudstream3.desktop.torrent.DesktopTorrServerBinary
 import com.lagradost.common.logging.AppLogger
+import com.lagradost.common.net.readBoundedBytes
 import com.lagradost.common.storage.DesktopDataStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +22,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.awt.Desktop
 import java.net.URI
+import java.util.concurrent.TimeUnit
 
 enum class UpdateType {
     APP_CLIENT,
@@ -56,7 +58,9 @@ object UnifiedUpdateManager {
     const val DEFAULT_YTDL_VERSION = "2025.01.26"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val client = OkHttpClient()
+    private val client = OkHttpClient.Builder()
+        .callTimeout(20, TimeUnit.SECONDS)
+        .build()
     private val mapper = jacksonObjectMapper()
 
     private val _availableUpdates = MutableStateFlow<List<PendingUpdate>>(emptyList())
@@ -147,7 +151,7 @@ object UnifiedUpdateManager {
             client.newCall(req).execute().use { response ->
                 check(response.isSuccessful) { "Update service returned HTTP ${response.code}" }
                 if (response.isSuccessful) {
-                    val body = response.body.string()
+                    val body = response.body.byteStream().readBoundedBytes(8 * 1024 * 1024)
                     val release = mapper.readValue<GitHubApiRelease>(body)
                     val remoteTag = release.tag_name
                     val installedTag = getTorrServerInstalledVersion()
@@ -190,7 +194,7 @@ object UnifiedUpdateManager {
             client.newCall(req).execute().use { response ->
                 check(response.isSuccessful) { "Update service returned HTTP ${response.code}" }
                 if (response.isSuccessful) {
-                    val body = response.body.string()
+                    val body = response.body.byteStream().readBoundedBytes(8 * 1024 * 1024)
                     val release = mapper.readValue<GitHubApiRelease>(body)
                     val remoteTag = release.tag_name.removePrefix("v")
                     val installedTag = getYtDlpInstalledVersion().removePrefix("v")

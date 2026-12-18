@@ -106,6 +106,7 @@ internal class Cs3MediaProviderAdapter(
 
     override fun descriptor(): ProviderDescriptor = descriptor
     override fun owningPluginId(): String = pluginId
+    override fun registeredPluginArchiveSha256(): String = pluginArchiveSha256
     override fun profileScopeId(): String = profileId
     override fun linkResolutionTimeoutMs(): Long =
         api.loadLinksTimeoutMs ?: MediaProvider.DEFAULT_LINK_RESOLUTION_TIMEOUT_MS
@@ -289,6 +290,29 @@ internal class Cs3MediaProviderAdapter(
         }
     }
 
+    override fun searchPage(request: SearchRequest): ProviderSearchPage {
+        checkCurrent()
+        if (!descriptor.titleSearch) unsupported("Title search")
+        if (searchPageMethod) {
+            val response: SearchResponseList = awaitSuspend {
+                api.search(request.query, request.page)
+            } ?: return ProviderSearchPage(null, -1)
+            checkCurrent()
+            val items = response.items
+            if (items.size > MAX_SEARCH_CONVERSION) return ProviderSearchPage(null, -1)
+            val mapped = items.mapNotNull(::toMediaItem)
+            val next = if (response.hasNext) request.page + 1 else 0
+            return ProviderSearchPage(mapped, next, items.size - mapped.size)
+        }
+        if (!searchMethod || request.page != 1) return ProviderSearchPage(null, -1)
+        val items: List<SearchResponse> = awaitSuspend { api.search(request.query) }
+            ?: return ProviderSearchPage(null, -1)
+        checkCurrent()
+        if (items.size > MAX_SEARCH_CONVERSION) return ProviderSearchPage(null, -1)
+        val mapped = items.mapNotNull(::toMediaItem)
+        return ProviderSearchPage(mapped, 0, items.size - mapped.size)
+    }
+
     override fun search(request: SearchRequest): List<MediaItem> {
         checkCurrent()
         if (!descriptor.titleSearch) unsupported("Title search")
@@ -355,6 +379,22 @@ internal class Cs3MediaProviderAdapter(
                 else -> false
             }
         }
+    }
+
+    /** Ask the declared CS3 sync contract for its own load URL, never synthesize provider JSON. */
+    override fun loadDetailsByExternalIdentity(target: PlaybackTargetIdentity): MediaItem? {
+        checkCurrent()
+        if (!descriptor.details || target.verifiedImdbId.isBlank()) return null
+        val namespace = com.lagradost.cloudstream3.syncproviders.SyncIdName.Imdb
+        if (!api.supportedSyncNames.contains(namespace)) return null
+        val url = awaitSuspend {
+            kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<String?> { continuation ->
+                api.getLoadUrl(namespace, target.verifiedImdbId, continuation)
+            }
+        }
+            ?.takeIf { it.isNotBlank() && it.length <= 16_384 } ?: return null
+        checkCurrent()
+        return loadDetails(url)
     }
 
     override fun loadDetails(providerItemId: String): MediaItem {
@@ -527,6 +567,8 @@ internal class Cs3MediaProviderAdapter(
         val rejectedSubtitleCallbacks = AtomicInteger()
         val progressChanges = AtomicInteger()
         val lastProgressPublicationMs = AtomicLong(0L)
+        val callbackLock = Any()
+        var callbacksOpen = true
         fun countRejectedSubtitleCallback(): Boolean {
             while (true) {
                 val current = rejectedSubtitleCallbacks.get()
@@ -564,11 +606,13 @@ internal class Cs3MediaProviderAdapter(
                 // A playback observer must not interrupt provider callbacks.
             }
         }
-        val returned = awaitSuspend {
+        val returned = try { awaitSuspend {
             api.loadLinks(
                 providerItemId,
                 isCasting,
-                { subtitle: SubtitleFile ->
+                subtitleCallback@{ subtitle: SubtitleFile ->
+                    synchronized(callbackLock) {
+                    if (!callbacksOpen) return@subtitleCallback
                     checkCurrent()
                     // Both raw action metadata and player candidates share the same
                     // validated, bounded admission. Do not copy raw plugin headers
@@ -609,8 +653,12 @@ internal class Cs3MediaProviderAdapter(
                         }
                     }
                     if (candidate != null || shouldPublishRejectedCount) publishProgress()
+                    Unit
+                    }
                 },
                 linkCallback@{ link: ExtractorLink ->
+                    synchronized(callbackLock) {
+                    if (!callbacksOpen) return@linkCallback
                     checkCurrent()
                     // Retain hook-bearing and DRM callbacks separately. Deduplicate only exact
                     // bounded ordinary requests, including quality and request metadata.
@@ -618,12 +666,19 @@ internal class Cs3MediaProviderAdapter(
                         if (link !is DrmExtractorLink && !videoInterceptorMethod
                             && !(extractorVerifierJobMethod && link.extractorData != null)
                             && link.headers.size <= 64 && link.audioTracks.size <= 128) {
-                            val key = listOf(link.url,link.referer,link.type,link.quality,link.name,
-                                link.source,link.extractorData,HashMap(link.headers),
-                                link.audioTracks.map { listOf(it.url,HashMap(it.headers.orEmpty())) })
-                            if (admittedRawLinks.contains(key)) return@linkCallback
+                            val key = try {
+                                val audioCount = link.audioTracks.size
+                                require(audioCount in 0..128)
+                                listOf(link.url,link.referer,link.type,link.quality,link.name,
+                                    link.source,link.extractorData,ProviderHeaderBudget.immutableSnapshot(link.headers),
+                                    List(audioCount) { index ->
+                                        val audio = link.audioTracks[index]
+                                        listOf(audio.url, ProviderHeaderBudget.immutableSnapshot(audio.headers))
+                                    })
+                            } catch (_: RuntimeException) { null }
+                            if (key != null && admittedRawLinks.contains(key)) return@linkCallback
                             if (!reserveProviderLinkMetadata(link, retainedLinkMetadata)) false
-                            else { admittedRawLinks.add(key); rawLinks.add(link); true }
+                            else { if (key != null) admittedRawLinks.add(key); rawLinks.add(link); true }
                         } else if (!reserveProviderLinkMetadata(link, retainedLinkMetadata)) false
                         else { rawLinks.add(link); true }
                     }
@@ -682,8 +737,13 @@ internal class Cs3MediaProviderAdapter(
                         } else false
                     }
                     if (accepted) publishProgress(firstAccepted)
+                    Unit
+                    }
                 },
             )
+        } } finally {
+            // No asynchronous callback may mutate the extraction after the final snapshot.
+            synchronized(callbackLock) { callbacksOpen = false }
         }
         checkCurrent()
         val linkSnapshot = synchronized(links) { ArrayList(links) }

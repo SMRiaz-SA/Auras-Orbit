@@ -97,12 +97,16 @@ object NativePlayerBridge {
     external fun shutdownWebView2Warmup()
 
     fun loadPlayerUiResource(path: String): String {
+        NativePlayerBridge::class.java.getResourceAsStream(path)?.use {
+            return it.readBytes().toString(Charsets.UTF_8)
+        }
+        if (System.getProperty("compose.application.resources.dir") != null) return ""
         val devFile = java.io.File("desktop-app/src/main/resources$path")
         if (devFile.exists()) {
             val content = runCatching { devFile.readText(Charsets.UTF_8) }.getOrNull()
             if (!content.isNullOrEmpty()) return content
         }
-        return NativePlayerBridge::class.java.getResourceAsStream(path)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
+        return ""
     }
 
     /**
@@ -117,7 +121,7 @@ object NativePlayerBridge {
                 AppLogger.i("Starting NativePlayerBridge warmup...")
                 val webView2DataDir = java.io.File(System.getProperty("java.io.tmpdir"), "CloudStreamWebView2")
                 webView2DataDir.mkdirs()
-                val tempFile = java.io.File(webView2DataDir, "cloudstream_controls.html")
+                val tempFile = java.io.File(webView2DataDir, "cloudstream_controls_warmup.html")
 
                 val htmlTemplate = loadPlayerUiResource("/player-ui/player.html")
                 val cssContent = loadPlayerUiResource("/player-ui/player.css")
@@ -174,6 +178,9 @@ object NativePlayerBridge {
      * Stops the direct C++ sync timer before destroying the mpv handle to prevent dangling pointer crashes.
      */
     external fun stopMpvSync()
+
+    /** Detach only this engine; a delayed teardown cannot stop a newer engine's sync. */
+    external fun stopMpvSyncForHandle(mpvHandle: Long)
 
     /**
      * Opens the WebView devtools.

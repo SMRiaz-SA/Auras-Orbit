@@ -365,6 +365,8 @@ public final class MediaItem {
         public final long airDateEpochMillis;
         /** Dub/Sub/Original grouping for anime; empty for standard TV-series responses. */
         public final String variant;
+        /** Stremio canonical namespace evidence only; never a provider-local playback token. */
+        public final String canonicalStremioVideoId;
         /** Opaque CS3 Episode.data value; consumers must not persist or display it. */
         public final String providerData;
 
@@ -372,6 +374,15 @@ public final class MediaItem {
                            String posterUrl, String overview, int runtimeSeconds,
                            String score, long airDateEpochMillis, String variant,
                            String providerData) {
+            this(stableId,title,season,number,posterUrl,overview,runtimeSeconds,score,
+                    airDateEpochMillis,variant,providerData,"");
+        }
+        public EpisodeItem(String stableId,String title,int season,int number,String posterUrl,
+                String overview,int runtimeSeconds,String score,long airDateEpochMillis,String variant,
+                String providerData,String canonicalStremioVideoId){
+            this.canonicalStremioVideoId=canonicalStremioVideoId!=null
+                    &&canonicalStremioVideoId.matches("tt[0-9]{7,8}:[1-9][0-9]{0,2}:[1-9][0-9]{0,3}")
+                    ?canonicalStremioVideoId:"";
             this.stableId = requireText(stableId, "stable episode id");
             this.title = bounded(title, 240);
             this.season = season >= -1 ? season : -1;

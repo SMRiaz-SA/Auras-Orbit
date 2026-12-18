@@ -15,9 +15,10 @@
     <string name="player_speed_value">Speed %1$s</string>
     <string name="player_skip_loading_count">Skip Loading (%1$d)</string>
     <string name="player_initial_seek_time" translatable="false">0:00</string>
+    <string name="player_discovery_providers">Providers</string>
     <plurals name="player_tv_discovery_links_found">
-        <item quantity="one">%d link found  •  scanning provider</item>
-        <item quantity="other">%d links found  •  scanning provider</item>
+        <item quantity="one">%d link found</item>
+        <item quantity="other">%d links found</item>
     </plurals>
     <plurals name="player_tv_discovery_scanning">
         <item quantity="one">Scanning…  •  %d link</item>

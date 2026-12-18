@@ -30,6 +30,7 @@ public final class ProviderCoordinatorProgressiveLinksTest {
                 MediaProvider.class.getClassLoader(), new Class<?>[]{MediaProvider.class},
                 (proxy, method, args) -> {
                     if ("descriptor".equals(method.getName())) return descriptor;
+                    if ("supportsSharedLinkExtraction".equals(method.getName())) return false;
                     if ("resolveLinks".equals(method.getName())) {
                         if (args != null && args.length == 3) {
                             ((MediaProvider.LinkProgressListener) args[2]).onProgress(partial);

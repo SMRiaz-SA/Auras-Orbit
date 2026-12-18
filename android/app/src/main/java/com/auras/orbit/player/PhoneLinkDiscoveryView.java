@@ -23,7 +23,7 @@ final class PhoneLinkDiscoveryView extends FrameLayout {
     private static final int MUTED = 0xffa2acb2, TEAL = 0xff55ceb8;
     final ImageView backdrop, poster;
     final Button primary, back;
-    private final TextView count, qualities;
+    private final TextView count, qualities, providerStatus;
     private final boolean loading;
 
     PhoneLinkDiscoveryView(Context context, PlaybackRequest.MediaMetadata media,
@@ -99,7 +99,7 @@ final class PhoneLinkDiscoveryView extends FrameLayout {
         heading.addView(label(loading ? status : "Links unavailable", 18, WHITE, true),
                 new LinearLayout.LayoutParams(0, -2, 1));
         info.addView(heading, new LinearLayout.LayoutParams(-1, -2));
-        count = label(loading ? "0 playable links found" : status, 14, loading ? TEAL : MUTED, true);
+        count = label(loading ? getResources().getQuantityString(R.plurals.player_tv_discovery_links_found,0,0) : status, 14, loading ? TEAL : MUTED, true);
         count.setTag("player_discovery_count");
         count.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         info.addView(count, spaced(3));
@@ -112,7 +112,7 @@ final class PhoneLinkDiscoveryView extends FrameLayout {
             pp.topMargin = dp(5);
             info.addView(progress, pp);
         }
-        TextView providerStatus = label(provider + (loading ? " · Scanning…" : " · No playable links"),
+        providerStatus = label(provider + (loading ? " · Scanning…" : " · No playable links"),
                 13, MUTED, false);
         providerStatus.setTag("player_discovery_provider_status");
         providerStatus.setMaxLines(2);
@@ -137,10 +137,20 @@ final class PhoneLinkDiscoveryView extends FrameLayout {
         page.addView(actions, new LinearLayout.LayoutParams(-1, dp(48)));
     }
 
+    void updateProviderStatus(String status) {
+        if (loading && !status.contentEquals(providerStatus.getText())) providerStatus.setText(status);
+    }
+
+    void updateProviders(PlaybackDiscoveryPresentation presentation) {
+        providerStatus.setMaxLines(Integer.MAX_VALUE);
+        String text=presentation.compact(presentation.rows.size());
+        if(!text.contentEquals(providerStatus.getText()))providerStatus.setText(text);
+    }
+
     void updateSources(List<PlaybackRequest.Source> sources) {
         if (!loading) return;
         int n = sources.size();
-        String value = n + (n == 1 ? " playable link found" : " playable links found");
+        String value = getResources().getQuantityString(R.plurals.player_tv_discovery_links_found,n,n);
         if (!value.contentEquals(count.getText())) count.setText(value);
         LinkedHashSet<String> labels = new LinkedHashSet<>();
         boolean subtitles = false, audio = false;

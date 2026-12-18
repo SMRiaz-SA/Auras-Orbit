@@ -176,6 +176,9 @@ public final class OrbitApplication extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        // Isolated worker must never initialize the ordinary profile, databases, host services or keys.
+        if (android.os.Process.myUid() != getApplicationInfo().uid
+                || com.auras.orbit.extensions.IsolatedPluginRegistration.isWorkerProcess(getPackageName())) return;
         OrbitStartupDiagnostics.Section startupSection = OrbitStartupDiagnostics.beginSection(
                 OrbitStartupDiagnostics.SectionStage.APPLICATION_INITIALIZATION);
         try {
@@ -247,6 +250,7 @@ public final class OrbitApplication extends Application {
             hostServices.setProviderLifecycleListener(cs3ProviderRegistry::onPluginProviderChange);
             jellyfinClient = new JellyfinClient();
             jellyfinCredentialStore = new JellyfinCredentialStore(this);
+            com.auras.orbit.downloads.DownloadFolderSelection.reconcilePending(this);
             downloadQueueManager = new DownloadQueueManager(this);
             downloadQueueManager.setProviderHookRestorer(cs3ProviderRegistry::restoreVerifierOnlyHooks);
             com.auras.orbit.tvhome.TvHomeIntegration.schedule(this);
@@ -737,6 +741,33 @@ public final class OrbitApplication extends Application {
             });
         } catch (RuntimeException ignored) {
             if (callback != null) mainHandler.post(() -> callback.accept(false));
+        }
+    }
+
+    /**
+     * Independent title-identity comparison for an explicitly selected filmography candidate.
+     * Null means unavailable/unverified, false means a known conflicting typed catalogue ID.
+     * Does not save a link, override user metadata decisions, or grant playback authority.
+     */
+    public void verifyFilmographyIdentity(String imdbId, String kind, int expectedId,
+            Consumer<Boolean> callback) {
+        if (callback == null) return;
+        if (expectedId <= 0 || imdbId == null || !imdbId.matches("tt[0-9]{7,8}")
+                || !("MOVIE".equals(kind) || "SERIES".equals(kind))) {
+            mainHandler.post(() -> callback.accept(null));
+            return;
+        }
+        try {
+            metadataCatalogWorker.execute(() -> {
+                Boolean match = null;
+                try {
+                    match = tmdbImdbIdentityResolver.compare(imdbId, kind, expectedId);
+                } catch (Exception | LinkageError unavailable) { /* No identity proof. */ }
+                final Boolean result = match;
+                mainHandler.post(() -> callback.accept(result));
+            });
+        } catch (RuntimeException rejected) {
+            mainHandler.post(() -> callback.accept(null));
         }
     }
 
@@ -1284,6 +1315,10 @@ public final class OrbitApplication extends Application {
 
     public DownloadQueueManager getDownloadQueueManager() {
         return downloadQueueManager;
+    }
+
+    public TmdbTitleMetadataRepository getTmdbTitleMetadataRepository() {
+        return tmdbTitleMetadataRepository;
     }
 
     public ProviderOperationCoordinator getProviderOperationCoordinator() {

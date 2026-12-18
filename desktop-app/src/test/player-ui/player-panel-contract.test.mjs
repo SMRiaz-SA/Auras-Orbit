@@ -61,3 +61,18 @@ test('a single native video track uses actual resolution metadata over its heigh
     assert.match(playerJs,
         /const rawName = nativeVideoTracks\.length === 1 && meta\.resolution\s*\?\s*formatResolutionLabel\(meta\.resolution\)\s*:\s*\(t\.name \|\|/);
 });
+
+// Test the actual production encoder, rather than a duplicate implementation.
+test('untrusted inline event arguments survive HTML parsing as literal strings', () => {
+    const source = playerJs.match(/const escapeHtml = \\(str\\) => \\{[\\s\\S]*?\\n    \\};/)[0];
+    const inline = playerJs.match(/const inlineString = [^\\n]+;/)[0];
+    const encode = new Function(source + '\\n' + inline + '\\nreturn inlineString;')();
+    const decodeAttribute = value => value.replace(/&(quot|#39|lt|gt|amp);/g, (_, key) => ({quot: '"', '#39': "'", lt: '<', gt: '>', amp: '&'})[key]);
+    for (const input of ["O'Brien", 'a"b<&>', 'x\\\\y', 'line\\nnext', 'https://example.invalid/a?x=1&y=2', '🧪']) {
+        const encoded = encode(input);
+        assert.doesNotMatch(encoded, /["'<>]/);
+        assert.equal(JSON.parse(decodeAttribute(encoded)), input);
+    }
+    assert.doesNotMatch(playerJs, /onclick="[^\\n]*'\\$\\{t\\.(?:url|id)\\}'/);
+    assert.doesNotMatch(playerJs, /src="\\$\\{(?:ep\\.posterUrl|actor\\.image)\\}"/);
+});

@@ -1,4 +1,6 @@
 #include "../include/player_bridge_common.h"
+#include "../ControlsUrlPolicy.h"
+#include <cmath>
 
 // WebView2 globals
 ICoreWebView2Controller* g_webviewController = nullptr;
@@ -6,10 +8,13 @@ ICoreWebView2*           g_webview           = nullptr;
 bool                     g_webviewReady      = false;
 std::atomic<bool>        g_uiReady{false};
 std::wstring             g_pendingUrl        = L"";
+static std::wstring      g_activeUiUrl       = L"";
 std::mutex               g_pendingUrlMutex;
 
 std::thread             g_uiThread;
-DWORD                   g_uiThreadId = 0;
+std::atomic<DWORD>      g_uiThreadId{0};
+std::atomic<bool>       g_uiThreadExited{true};
+std::atomic<bool>       g_cancelUiStartup{false};
 std::mutex              g_initMutex;
 std::condition_variable g_initCv;
 bool                    g_initComplete = false;
@@ -17,11 +22,38 @@ bool                    g_initComplete = false;
 extern HWND g_hostHwnd;
 extern HWND g_containerHwnd;
 extern HWND g_messageHwnd;
+extern UINT_PTR g_syncTimer;
+void publishUiTaskWindow(HWND window);
+HWND retireUiTaskWindow();
 
 typedef HRESULT(STDAPICALLTYPE *CreateCoreWebView2EnvironmentWithOptionsFunc)(
     PCWSTR browserExecutableFolder, PCWSTR userDataFolder,
     ICoreWebView2EnvironmentOptions* environmentOptions,
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler* environmentCreatedHandler);
+
+class TrustedUiNavigationHandler : public ICoreWebView2NavigationStartingEventHandler {
+    std::atomic<ULONG> refs{1};
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_ICoreWebView2NavigationStartingEventHandler) {
+            *out = this; AddRef(); return S_OK;
+        }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { auto n = --refs; if (!n) delete this; return n; }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) override {
+        PWSTR uri = nullptr;
+        bool allowed = false;
+        if (args && SUCCEEDED(args->get_Uri(&uri)) && uri) {
+            allowed = auras::isTrustedUiUrl(uri, g_activeUiUrl);
+            CoTaskMemFree(uri);
+        }
+        if (args) args->put_Cancel(allowed ? FALSE : TRUE);
+        return S_OK;
+    }
+};
 
 class WebMessageReceivedHandler : public ICoreWebView2WebMessageReceivedEventHandler {
     ULONG m_refCount = 1;
@@ -40,10 +72,19 @@ public:
     }
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
                                      ICoreWebView2WebMessageReceivedEventArgs* args) override {
+        if (!args || sender != g_webview) return S_OK;
+        PWSTR source = nullptr;
+        bool allowed = false;
+        if (SUCCEEDED(args->get_Source(&source)) && source) {
+            allowed = auras::isTrustedUiUrl(source, g_activeUiUrl);
+            CoTaskMemFree(source);
+        }
+        if (!allowed) return S_OK;
         PWSTR messageJson = nullptr;
         if (SUCCEEDED(args->get_WebMessageAsJson(&messageJson)) && messageJson) {
             std::wstring wjson(messageJson);
             CoTaskMemFree(messageJson);
+            if (wjson.size() > 65536) return S_OK;
 
             auto extractStr = [&](const std::wstring& key) -> std::wstring {
                 std::wstring needle = L"\"" + key + L"\":\"";
@@ -80,6 +121,7 @@ public:
                     std::wstring wval = extractNum(L"value");
                     if (!wval.empty()) {
                         double ms = _wtof(wval.c_str());
+                        if (!std::isfinite(ms) || std::abs(ms) > 31536000000.0) return S_OK;
                         double sec = ms / 1000.0;
                         char buf[64];
                         if (evType == L"seekTo") {
@@ -360,7 +402,7 @@ public:
         std::cout << "[NativeBridge] ControllerCompleted, HRESULT=0x"
                   << std::hex << result << std::dec << std::endl;
 
-        if (FAILED(result) || controller == nullptr) {
+        if (FAILED(result) || controller == nullptr || !g_containerHwnd || !IsWindow(g_containerHwnd)) {
             std::cerr << "[NativeBridge] WebView2 controller creation FAILED!" << std::endl;
             return S_OK;
         }
@@ -377,9 +419,14 @@ public:
             controller2->Release();
         }
 
-        g_webviewController->get_CoreWebView2(&g_webview);
+        if (FAILED(g_webviewController->get_CoreWebView2(&g_webview)) || !g_webview) {
+            g_webviewController->Close();
+            g_webviewController->Release();
+            g_webviewController = nullptr;
+            return S_OK;
+        }
 
-        RECT bounds;
+        RECT bounds = {};
         GetClientRect(g_containerHwnd, &bounds);
         g_webviewController->put_Bounds(bounds);
 
@@ -391,14 +438,38 @@ public:
             settings->Release();
         }
 
-        EventRegistrationToken token;
-        g_webview->add_WebMessageReceived(new WebMessageReceivedHandler(), &token);
+        EventRegistrationToken token = {};
+        auto* messageHandler = new WebMessageReceivedHandler();
+        HRESULT messageResult = g_webview->add_WebMessageReceived(messageHandler, &token);
+        messageHandler->Release();
 
-        EventRegistrationToken accelToken;
-        g_webviewController->add_AcceleratorKeyPressed(new AcceleratorKeyPressedHandler(), &accelToken);
+        EventRegistrationToken navigationToken = {};
+        auto* navigationHandler = new TrustedUiNavigationHandler();
+        HRESULT navigationResult = g_webview->add_NavigationStarting(navigationHandler, &navigationToken);
+        navigationHandler->Release();
 
-        EventRegistrationToken fsToken;
-        g_webview->add_ContainsFullScreenElementChanged(new FullScreenChangedHandler(), &fsToken);
+        EventRegistrationToken accelToken = {};
+        auto* acceleratorHandler = new AcceleratorKeyPressedHandler();
+        HRESULT accelResult = g_webviewController->add_AcceleratorKeyPressed(acceleratorHandler, &accelToken);
+        acceleratorHandler->Release();
+
+        EventRegistrationToken fsToken = {};
+        auto* fullscreenHandler = new FullScreenChangedHandler();
+        HRESULT fsResult = g_webview->add_ContainsFullScreenElementChanged(fullscreenHandler, &fsToken);
+        fullscreenHandler->Release();
+
+        if (FAILED(messageResult) || FAILED(navigationResult) || FAILED(accelResult) || FAILED(fsResult)) {
+            if (SUCCEEDED(messageResult)) g_webview->remove_WebMessageReceived(token);
+            if (SUCCEEDED(navigationResult)) g_webview->remove_NavigationStarting(navigationToken);
+            if (SUCCEEDED(accelResult)) g_webviewController->remove_AcceleratorKeyPressed(accelToken);
+            if (SUCCEEDED(fsResult)) g_webview->remove_ContainsFullScreenElementChanged(fsToken);
+            g_webviewController->Close();
+            g_webview->Release();
+            g_webview = nullptr;
+            g_webviewController->Release();
+            g_webviewController = nullptr;
+            return S_OK;
+        }
 
         g_webviewReady = true;
         LOG_TO_FILE("[NativeBridge] WebView2 Initialized Successfully!");
@@ -439,8 +510,11 @@ public:
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Environment* env) override {
         std::cout << "[NativeBridge] EnvironmentCompleted, HRESULT=0x"
                   << std::hex << result << std::dec << std::endl;
-        if (env) {
-            env->CreateCoreWebView2Controller(g_containerHwnd, new ControllerCompletedHandler());
+        if (SUCCEEDED(result) && env && g_containerHwnd && IsWindow(g_containerHwnd)) {
+            auto* handler = new ControllerCompletedHandler();
+            HRESULT hr = env->CreateCoreWebView2Controller(g_containerHwnd, handler);
+            handler->Release();
+            if (FAILED(hr)) LOG_TO_FILE("[NativeBridge] Controller creation request failed");
         }
         return S_OK;
     }
@@ -636,7 +710,13 @@ LRESULT CALLBACK MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 }
 
 void runNativeUiThread(HWND hostHwnd, int width, int height) {
-    g_uiThreadId = GetCurrentThreadId();
+    struct ExitSignal {
+        ~ExitSignal() {
+            g_uiThreadId.store(0);
+            g_uiThreadExited.store(true);
+        }
+    } exitSignal;
+    g_uiThreadId.store(GetCurrentThreadId());
 
     HRESULT oleResult = OleInitialize(nullptr);
     if (FAILED(oleResult)) {
@@ -658,10 +738,10 @@ void runNativeUiThread(HWND hostHwnd, int width, int height) {
     wcMsg.lpszClassName = L"CloudStreamMessageWindow";
     RegisterClassW(&wcMsg);
 
-    g_messageHwnd = CreateWindowExW(
+    publishUiTaskWindow(CreateWindowExW(
         0, L"CloudStreamMessageWindow", L"",
         0, 0, 0, 0, 0,
-        HWND_MESSAGE, nullptr, hInstance, nullptr);
+        HWND_MESSAGE, nullptr, hInstance, nullptr));
 
     LONG_PTR hostStyle = GetWindowLongPtrW(hostHwnd, GWL_STYLE);
     SetWindowLongPtrW(hostHwnd, GWL_STYLE, hostStyle | WS_CLIPCHILDREN | WS_CLIPSIBLINGS);
@@ -702,19 +782,43 @@ void runNativeUiThread(HWND hostHwnd, int width, int height) {
         }
     }
 
-    auto createEnvFunc = (CreateCoreWebView2EnvironmentWithOptionsFunc)
-        GetProcAddress(hLoader, "CreateCoreWebView2EnvironmentWithOptions");
+    auto createEnvFunc = hLoader ? (CreateCoreWebView2EnvironmentWithOptionsFunc)
+        GetProcAddress(hLoader, "CreateCoreWebView2EnvironmentWithOptions") : nullptr;
 
-    wchar_t tempPath[MAX_PATH];
-    GetTempPathW(MAX_PATH, tempPath);
-    std::wstring userData = std::wstring(tempPath) + L"CloudStreamWebView2";
+    wchar_t tempPath[MAX_PATH] = {};
+    const DWORD tempLength = GetTempPathW(MAX_PATH, tempPath);
+    const bool validTempPath = tempLength > 0 && tempLength < MAX_PATH;
+    std::wstring userData = validTempPath ? std::wstring(tempPath) + L"CloudStreamWebView2" : L"";
 
     SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-        L"--allow-file-access-from-files --disable-web-security "
-        L"--allow-running-insecure-content --default-background-color=00000000");
+        L"--default-background-color=00000000");
 
-    HRESULT hr = createEnvFunc(nullptr, userData.c_str(), nullptr, new EnvironmentCompletedHandler());
+    auto* environmentHandler = new EnvironmentCompletedHandler();
+    HRESULT hr = (!g_cancelUiStartup.load() && SUCCEEDED(oleResult) && createEnvFunc && validTempPath && g_containerHwnd && g_messageHwnd)
+        ? createEnvFunc(nullptr, userData.c_str(), nullptr, environmentHandler)
+        : E_FAIL;
+    environmentHandler->Release();
     LOG_TO_FILE("[NativeBridge] CreateEnvironment hr=0x" << std::hex << hr << std::dec);
+
+    if (FAILED(hr)) {
+        const HWND messageWindow = retireUiTaskWindow();
+        if (g_containerHwnd) {
+            DestroyWindow(g_containerHwnd);
+            g_containerHwnd = nullptr;
+        }
+        if (messageWindow) DestroyWindow(messageWindow);
+        g_syncTimer = 0;
+        g_uiThreadId = 0;
+        g_webviewReady = false;
+        g_uiReady = false;
+        if (SUCCEEDED(oleResult)) OleUninitialize();
+        {
+            std::lock_guard<std::mutex> lock(g_initMutex);
+            g_initComplete = true;
+        }
+        g_initCv.notify_one();
+        return;
+    }
 
     {
         std::lock_guard<std::mutex> lock(g_initMutex);
@@ -722,14 +826,16 @@ void runNativeUiThread(HWND hostHwnd, int width, int height) {
     }
     g_initCv.notify_one();
 
-    SetTimer(g_messageHwnd, 1, 500, nullptr);
+    if (g_messageHwnd) SetTimer(g_messageHwnd, 1, 500, nullptr);
 
     MSG msg = {};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!g_cancelUiStartup.load() && g_messageHwnd && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    // No task from a retired surface may survive into the next player.
+    const HWND messageWindow = retireUiTaskWindow();
     if (g_webviewController) {
         g_webviewController->Close();
         g_webviewController->Release();
@@ -743,12 +849,11 @@ void runNativeUiThread(HWND hostHwnd, int width, int height) {
         DestroyWindow(g_containerHwnd);
         g_containerHwnd = nullptr;
     }
-    if (g_messageHwnd) {
-        DestroyWindow(g_messageHwnd);
-        g_messageHwnd = nullptr;
-    }
+    if (messageWindow) DestroyWindow(messageWindow);
+    g_syncTimer = 0;
     g_webviewReady = false;
     g_uiReady = false;
+    g_activeUiUrl.clear();
 
     if (SUCCEEDED(oleResult)) {
         OleUninitialize();
@@ -757,11 +862,10 @@ void runNativeUiThread(HWND hostHwnd, int width, int height) {
 
 // WebView2 Warmup Logic
 std::mutex gWebView2WarmupMutex;
-std::condition_variable gWebView2WarmupCv;
 std::thread gWebView2WarmupThread;
-DWORD gWebView2WarmupThreadId = 0;
+HANDLE gWebView2WarmupStopEvent = nullptr;
+std::atomic<bool> gWebView2WarmupFinished{true};
 std::wstring g_warmupControlsUrl;
-bool gWebView2WarmupStarted = false;
 
 ICoreWebView2Environment* g_warmupEnv = nullptr;
 ICoreWebView2Controller* g_warmupCtrl = nullptr;
@@ -781,13 +885,14 @@ public:
         if (--m_cRef == 0) { delete this; return 0; } return m_cRef;
     }
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT res, ICoreWebView2Controller* ctrl) override {
+        if (WaitForSingleObject(gWebView2WarmupStopEvent, 0) == WAIT_OBJECT_0) return S_OK;
         if (SUCCEEDED(res) && ctrl) {
             g_warmupCtrl = ctrl;
             g_warmupCtrl->AddRef();
             g_warmupCtrl->put_IsVisible(FALSE);
             g_warmupCtrl->get_CoreWebView2(&g_warmupWebView);
             if (g_warmupWebView && !g_warmupControlsUrl.empty()) {
-                LOG_TO_FILE("[NativeBridge] Prewarming WebView2 with URL: " << std::string(g_warmupControlsUrl.begin(), g_warmupControlsUrl.end()));
+                LOG_TO_FILE("[NativeBridge] Prewarming WebView2 controls page");
                 g_warmupWebView->Navigate(g_warmupControlsUrl.c_str());
             }
         } else {
@@ -811,10 +916,14 @@ public:
         if (--m_refCount == 0) { delete this; return 0; } return m_refCount;
     }
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT result, ICoreWebView2Environment* env) override {
+        if (WaitForSingleObject(gWebView2WarmupStopEvent, 0) == WAIT_OBJECT_0) return S_OK;
         if (SUCCEEDED(result) && env) {
             g_warmupEnv = env;
             g_warmupEnv->AddRef();
-            g_warmupEnv->CreateCoreWebView2Controller(HWND_MESSAGE, new WarmupCtrlHandler());
+            auto* handler = new WarmupCtrlHandler();
+            HRESULT created = g_warmupEnv->CreateCoreWebView2Controller(HWND_MESSAGE, handler);
+            handler->Release();
+            if (FAILED(created)) PostQuitMessage(0);
         } else {
             PostQuitMessage(0);
         }
@@ -822,18 +931,15 @@ public:
     }
 };
 
-void runWebView2WarmupThread(std::wstring controlsUrl) {
-    g_warmupControlsUrl = controlsUrl;
-    {
-        std::lock_guard<std::mutex> lock(gWebView2WarmupMutex);
-        gWebView2WarmupThreadId = GetCurrentThreadId();
-    }
-    gWebView2WarmupCv.notify_all();
-
-    bool didOleInitialize = false;
+void runWebView2WarmupThread(std::wstring controlsUrl, HANDLE stopEvent) {
+    struct FinishGuard {
+        ~FinishGuard() { g_warmupControlsUrl.clear(); gWebView2WarmupFinished.store(true); }
+    } finishGuard;
+    if (WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return;
+    g_warmupControlsUrl = std::move(controlsUrl);
     HRESULT oleResult = OleInitialize(nullptr);
-    didOleInitialize = SUCCEEDED(oleResult);
     if (FAILED(oleResult)) return;
+    struct OleGuard { ~OleGuard() { OleUninitialize(); } } oleGuard;
 
     HMODULE hLoader = GetModuleHandleW(L"WebView2Loader.dll");
     if (!hLoader) {
@@ -854,64 +960,77 @@ void runWebView2WarmupThread(std::wstring controlsUrl) {
     }
     if (!hLoader) return;
 
-    auto createEnvFunc = (CreateCoreWebView2EnvironmentWithOptionsFunc)
-        GetProcAddress(hLoader, "CreateCoreWebView2EnvironmentWithOptions");
+    auto createEnvFunc = hLoader ? (CreateCoreWebView2EnvironmentWithOptionsFunc)
+        GetProcAddress(hLoader, "CreateCoreWebView2EnvironmentWithOptions") : nullptr;
     if (!createEnvFunc) return;
 
-    wchar_t tempPath[MAX_PATH];
-    GetTempPathW(MAX_PATH, tempPath);
+    wchar_t tempPath[MAX_PATH] = {};
+    DWORD tempLength = GetTempPathW(MAX_PATH, tempPath);
+    if (tempLength == 0 || tempLength >= MAX_PATH) return;
     std::wstring userData = std::wstring(tempPath) + L"CloudStreamWebView2";
 
     SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-        L"--allow-file-access-from-files --disable-web-security "
-        L"--allow-running-insecure-content --default-background-color=00000000");
+        L"--default-background-color=00000000");
 
-    createEnvFunc(nullptr, userData.c_str(), nullptr, new WarmupEnvHandler());
+    if (WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) return;
+    auto* handler = new WarmupEnvHandler();
+    HRESULT created = createEnvFunc(nullptr, userData.c_str(), nullptr, handler);
+    handler->Release();
 
-    MSG msg = {};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    // An event can be signalled even before this thread creates a Windows message queue.
+    // Do not depend on PostThreadMessage(WM_QUIT) racing queue creation.
+    bool running = SUCCEEDED(created);
+    while (running) {
+        DWORD result = MsgWaitForMultipleObjects(1, &stopEvent, FALSE, INFINITE, QS_ALLINPUT);
+        if (result != WAIT_OBJECT_0 + 1) break;
+        MSG msg = {};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT || WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
+                running = false;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 
+    // Suppress any late completion during COM shutdown.
+    SetEvent(stopEvent);
     if (g_warmupWebView) { g_warmupWebView->Release(); g_warmupWebView = nullptr; }
     if (g_warmupCtrl) { g_warmupCtrl->Close(); g_warmupCtrl->Release(); g_warmupCtrl = nullptr; }
     if (g_warmupEnv) { g_warmupEnv->Release(); g_warmupEnv = nullptr; }
 
-    if (didOleInitialize) OleUninitialize();
+    g_warmupControlsUrl.clear();
 }
 
 void startWebView2Warmup(std::wstring controlsUrl) {
     std::lock_guard<std::mutex> lock(gWebView2WarmupMutex);
-    if (!gWebView2WarmupStarted) {
-        gWebView2WarmupStarted = true;
-        gWebView2WarmupThread = std::thread(runWebView2WarmupThread, controlsUrl);
+    if (gWebView2WarmupThread.joinable()) {
+        if (!gWebView2WarmupFinished.load()) return;
+        gWebView2WarmupThread.join();
+        CloseHandle(gWebView2WarmupStopEvent);
+        gWebView2WarmupStopEvent = nullptr;
+    }
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!event) return;
+    gWebView2WarmupStopEvent = event;
+    gWebView2WarmupFinished.store(false);
+    try {
+        gWebView2WarmupThread = std::thread(runWebView2WarmupThread, controlsUrl, event);
+    } catch (...) {
+        gWebView2WarmupFinished.store(true);
+        CloseHandle(event);
+        gWebView2WarmupStopEvent = nullptr;
     }
 }
 
 void stopWebView2Warmup() {
-    std::thread threadToJoin;
-    DWORD threadId = 0;
-    {
-        std::unique_lock<std::mutex> lock(gWebView2WarmupMutex);
-        if (!gWebView2WarmupStarted) return;
-        gWebView2WarmupCv.wait_for(lock, std::chrono::seconds(1), []() { return gWebView2WarmupThreadId != 0; });
-        threadId = gWebView2WarmupThreadId;
-    }
-    if (threadId != 0) {
-        PostThreadMessageW(threadId, WM_QUIT, 0, 0);
-    }
-    {
-        std::lock_guard<std::mutex> lock(gWebView2WarmupMutex);
-        if (gWebView2WarmupThread.joinable()) {
-            threadToJoin = std::move(gWebView2WarmupThread);
-        }
-        gWebView2WarmupStarted = false;
-        gWebView2WarmupThreadId = 0;
-    }
-    if (threadToJoin.joinable()) {
-        threadToJoin.join();
-    }
+    // Serialize start and stop through join so no second worker can use the first one's COM globals.
+    std::lock_guard<std::mutex> lock(gWebView2WarmupMutex);
+    if (gWebView2WarmupStopEvent) SetEvent(gWebView2WarmupStopEvent);
+    if (gWebView2WarmupThread.joinable()) gWebView2WarmupThread.join();
+    if (gWebView2WarmupStopEvent) CloseHandle(gWebView2WarmupStopEvent);
+    gWebView2WarmupStopEvent = nullptr;
 }
 
 extern "C" {
@@ -963,7 +1082,9 @@ JNIEXPORT void JNICALL Java_com_lagradost_cloudstream3_desktop_player_webview_Na
 JNIEXPORT void JNICALL Java_com_lagradost_cloudstream3_desktop_player_webview_NativePlayerBridge_executeScript(
     JNIEnv* env, jobject thiz, jstring script)
 {
+    if (!script) return;
     const jchar* chars = env->GetStringChars(script, NULL);
+    if (!chars) return;
     std::wstring wscript = std::wstring((wchar_t*)chars, env->GetStringLength(script));
     env->ReleaseStringChars(script, chars);
 
@@ -977,11 +1098,20 @@ JNIEXPORT void JNICALL Java_com_lagradost_cloudstream3_desktop_player_webview_Na
 JNIEXPORT void JNICALL Java_com_lagradost_cloudstream3_desktop_player_webview_NativePlayerBridge_loadUrl(
     JNIEnv* env, jobject thiz, jstring url)
 {
+    if (!url) return;
     const jchar* chars = env->GetStringChars(url, NULL);
+    if (!chars) return;
     std::wstring wurl = std::wstring((wchar_t*)chars, env->GetStringLength(url));
     env->ReleaseStringChars(url, chars);
 
     postUiTask([wurl]() {
+        const auto controls = auras::normalizeControlsUrl(wurl);
+        const auto trailer = auras::normalizeLocalTrailerUrl(wurl);
+        if (controls.empty() && trailer.empty()) {
+            LOG_TO_FILE("[NativeBridge] Rejected unsupported WebView URL");
+            return;
+        }
+        g_activeUiUrl = controls.empty() ? trailer : controls;
         if (g_webview) {
             g_webview->Navigate(wurl.c_str());
         } else {
@@ -1004,7 +1134,9 @@ JNIEXPORT void JNICALL Java_com_lagradost_cloudstream3_desktop_player_webview_Na
 JNIEXPORT void JNICALL Java_com_lagradost_cloudstream3_desktop_player_webview_NativePlayerBridge_postMessage(
     JNIEnv* env, jobject thiz, jstring message)
 {
+    if (!message) return;
     const jchar* chars = env->GetStringChars(message, NULL);
+    if (!chars) return;
     std::wstring wmessage = std::wstring((wchar_t*)chars, env->GetStringLength(message));
     env->ReleaseStringChars(message, chars);
 
@@ -1021,6 +1153,7 @@ JNIEXPORT void JNICALL Java_com_lagradost_cloudstream3_desktop_player_webview_Na
     std::wstring urlW = L"";
     if (controlsUrl) {
         const jchar* chars = env->GetStringChars(controlsUrl, NULL);
+        if (!chars) return;
         urlW = std::wstring((wchar_t*)chars, env->GetStringLength(controlsUrl));
         env->ReleaseStringChars(controlsUrl, chars);
     }

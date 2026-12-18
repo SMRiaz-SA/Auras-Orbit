@@ -299,7 +299,7 @@ public final class OrbitShellActivity extends Activity implements
             new BoundedTaskExecutor("orbit-saved-artwork", 1, 16);
     private static final BoundedTaskExecutor PROVIDER_ARTWORK_MAINTENANCE_EXECUTOR =
             new BoundedTaskExecutor("orbit-artwork-maintenance", 1, 32);
-    private static final ExecutorService ACTOR_METADATA_EXECUTOR = new ThreadPoolExecutor(
+    private static final ThreadPoolExecutor ACTOR_METADATA_EXECUTOR = new ThreadPoolExecutor(
             2, 2, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(12),
             new ThreadFactory() {
                 @Override public Thread newThread(Runnable task) {
@@ -613,7 +613,7 @@ public final class OrbitShellActivity extends Activity implements
     private int stremioOperationGeneration;
     private int stremioProviderGeneration;
     private List<StremioAddonRegistry.InstalledAddon> stremioInstalledAddons = Collections.emptyList();
-    private List<MediaProvider> stremioProviders = Collections.emptyList();
+    private volatile List<MediaProvider> stremioProviders = Collections.emptyList();
     private String stremioProviderConfigurationFingerprint =
             StremioProviderConfigurationFingerprint.EMPTY_FINGERPRINT;
     private final Map<String, Map<String, MediaProvider>> stremioProvidersByProfileId = new HashMap<>();
@@ -755,6 +755,17 @@ public final class OrbitShellActivity extends Activity implements
     private ExecutorService downloadActionExecutor;
     private List<DownloadRecord> downloadRecords = Collections.emptyList();
     private DownloadRequest pendingDownloadRequest;
+    private long downloadFolderProbeGeneration;
+    private android.os.CancellationSignal downloadFolderProbeSignal;
+    private Runnable downloadFolderProbeTimeout;
+    private final Handler downloadFolderProbeHandler = new Handler(Looper.getMainLooper());
+    private static final ExecutorService DOWNLOAD_FOLDER_PROBE_EXECUTOR = new ThreadPoolExecutor(
+            1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+            new java.util.concurrent.ArrayBlockingQueue<>(1), task -> {
+                Thread thread = new Thread(task, "orbit-download-folder-probe");
+                thread.setDaemon(true);
+                return thread;
+            }, new ThreadPoolExecutor.AbortPolicy());
     private final Handler downloadUiHandler = new Handler(Looper.getMainLooper());
     private String downloadUiFocusTag;
     private int downloadUiScrollY;
@@ -930,6 +941,7 @@ public final class OrbitShellActivity extends Activity implements
             new HomeFeaturedMetadataCache();
     private final Map<HomeFeaturedMetadataPrefetchKey, HomeFeaturedMetadataPrefetch>
             homeFeaturedMetadataPrefetches = new LinkedHashMap<>();
+    private final Set<HomeFeaturedMetadataPrefetchKey> nativeFeaturedMetadataAttempts = new HashSet<>();
     private final Map<String, OrbitApplication.ProviderCatalogCardDisplay>
             providerCatalogCardRecords = new HashMap<>();
     private final Set<String> providerCatalogCardChecks = new HashSet<>();
@@ -950,6 +962,8 @@ public final class OrbitShellActivity extends Activity implements
     private String titleSearchBatchKey;
     private long titleSearchRequestGeneration;
     private ProviderBatch<?> homeContinueResumeBatch;
+    private boolean directContinueResumePending;
+    private String directContinueResumeFocusTag;
     private int homeContinueResumeGeneration;
     private boolean homeContinueResumeSearchStarted;
     private ProviderBatch<com.auras.orbit.providers.MediaItem> providerDetailsBatch;
@@ -1034,6 +1048,22 @@ public final class OrbitShellActivity extends Activity implements
     private String providerSeasonDownloadStatus;
     private boolean providerSeasonDownloadNeedsRefresh;
     private int providerDetailsGeneration;
+    private java.lang.ref.WeakReference<ImageView> discoveryHeroView;
+    private com.auras.orbit.providers.MediaItem discoveryArtworkItem;
+    private int discoveryArtworkGeneration;
+    private String discoveryArtworkProfile, discoveryPosterUrl, discoveryHeroUrl;
+
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
+    private OrbitPlayerActivity.DiscoveryArtwork snapshotDiscoveryArtwork(
+            com.auras.orbit.providers.MediaItem item) {
+        if (discoveryArtworkItem != item || discoveryArtworkGeneration != providerDetailsGeneration
+                || !TextUtils.equals(discoveryArtworkProfile, providerDetailsProfileId)) return null;
+        ImageView image = discoveryHeroView == null ? null : discoveryHeroView.get();
+        android.graphics.drawable.Drawable drawable = image == null ? null : image.getDrawable();
+        Bitmap bitmap = drawable instanceof android.graphics.drawable.BitmapDrawable
+                ? ((android.graphics.drawable.BitmapDrawable) drawable).getBitmap() : null;
+        return new OrbitPlayerActivity.DiscoveryArtwork(discoveryPosterUrl, discoveryHeroUrl, bitmap);
+    }
     /** Details generation whose LIVE payload was freshly loaded for this open session, or -1. */
     private int providerDetailsLiveFreshGeneration = -1;
     // Keep all TMDB credits reachable without rendering thousands of Android views at once.
@@ -1043,10 +1073,13 @@ public final class OrbitShellActivity extends Activity implements
     private int providerActorFilmographyIndex = -1;
     private String providerActorReturnFocusTag;
     private ProviderBatch<List<AttributedSearchHit>> providerActorCreditSearchBatch;
+    private ProviderBatch<com.auras.orbit.providers.MediaItem> providerActorCreditDetailsBatch;
     private int providerActorCreditSearchGeneration;
     private AlertDialog providerActorCreditDialog;
     private ActorMetadataRepository actorMetadataRepository = new TmdbActorMetadataRepository();
     private int providerActorMetadataGeneration;
+    private int providerActorMetadataCatalogId;
+    private java.util.concurrent.Future<?> providerActorMetadataTask;
     private boolean providerActorMetadataLoading;
     private boolean providerActorMetadataNoMatch;
     private ActorMetadata providerActorMetadata;
@@ -1513,7 +1546,16 @@ public final class OrbitShellActivity extends Activity implements
         observeProviderMetadata();
         LocalLibraryStore.addResumeArtworkListener(continueArtworkListener);
         if (downloadQueueManager != null) downloadQueueManager.addListener(downloadQueueListener);
-        if (providerUiWasStopped) {
+        if (directContinueResumePending) {
+            directContinueResumePending = false;
+            String focusTag = directContinueResumeFocusTag;
+            directContinueResumeFocusTag = null;
+            providerUiWasStopped = false;
+            if (profileConfirmed) {
+                pendingFocusTag = focusTag;
+                render();
+            }
+        } else if (providerUiWasStopped) {
             providerUiWasStopped = false;
             if (profileConfirmed) render();
         } else if (!TextUtils.isEmpty(torrentPlaybackReturnFocusTag)) {
@@ -1553,7 +1595,7 @@ public final class OrbitShellActivity extends Activity implements
     @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     protected void onResume() {
         super.onResume();
-        if (isTelevision) com.auras.orbit.tvhome.TvHomeIntegration.schedule(this);
+        if (isTelevision) com.auras.orbit.tvhome.TvHomeIntegration.shellForeground(this,true);
         startMetaFrameObservation();
         int requestedReturnOrientation = OrbitPlayerActivity.consumeShellReturnOrientation();
         if (isTelevision || requestedReturnOrientation == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) return;
@@ -1631,6 +1673,11 @@ public final class OrbitShellActivity extends Activity implements
         });
     }
 
+    @Override protected void onPause() {
+        if (isTelevision) com.auras.orbit.tvhome.TvHomeIntegration.shellForeground(this,false);
+        super.onPause();
+    }
+
     @Override protected void onStop() {
         stopMetaFrameObservation();
         providerUiHandler.removeCallbacks(metaBufferTick);
@@ -1680,11 +1727,17 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     @Override protected void onDestroy() {
+        cancelDownloadFolderProbe();
+        if (pendingDownloadRequest != null && pendingDownloadRequest.providerHooks != null) {
+            pendingDownloadRequest.providerHooks.close();
+        }
+        pendingDownloadRequest = null;
         stopMetaFrameObservation();
         for (TvSaveCueRequest token : tvSaveCueBindings.values()) token.cancel();
         tvSaveCueBindings.clear();
         finishProfileConfirmToHomeTrace();
         cancelProviderActorCreditSearch();
+        invalidateProviderActorMetadataLookup();
         dismissProviderActorCreditDialog();
         if (archiveRecoveryScreenActive) {
             torrentFileExecutor.shutdownNow();
@@ -2205,6 +2258,7 @@ public final class OrbitShellActivity extends Activity implements
         if (route == ShellRoute.LIBRARY) key.append('|').append(libraryView)
                 .append('|').append(librarySummary(profile.id));
         if (route == ShellRoute.DOWNLOADS) key.append('|').append(showingDownloadQueue);
+        if (isTelevision) key.append('|').append(televisionTitleBackTag());
         return key.toString();
     }
 
@@ -3832,11 +3886,78 @@ public final class OrbitShellActivity extends Activity implements
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
+    /** Title navigation is fixed shell chrome; actor filmographies retain their own Back action. */
+    private String televisionTitleBackTag() {
+        if (shellState == null) return null;
+        ShellRoute route = shellState.getRoute();
+        if (providerTitleDetailsOpen && providerDetailsRoute == route) {
+            return providerActorFilmographyIndex < 0 ? "provider_details_back" : null;
+        }
+        if (selectedSavedTitleId != null && (route == ShellRoute.HOME
+                || (route == ShellRoute.LIBRARY && "My Lists".equals(libraryView)))) {
+            return "saved_title_back";
+        }
+        if (route == ShellRoute.LIBRARY && "My Media".equals(libraryView)
+                && jellyfinDetailsItem != null) return "jellyfin_details_back";
+        return null;
+    }
+
+    private String providerTitleBackLabel() {
+        return providerDetailsRoute == ShellRoute.SEARCH ? "‹  Back to Search"
+                : providerDetailsRoute == ShellRoute.LIBRARY ? "‹  Back to Library"
+                : "‹  Back to Home";
+    }
+
+    private String savedTitleBackLabel() {
+        return shellState != null && shellState.getRoute() == ShellRoute.HOME
+                ? "‹  Back to Home" : "‹  Back to My Lists";
+    }
+
+    private int televisionHeaderActionHeightDp() {
+        return isCompactTelevision() ? 25 : 29;
+    }
+
+    private void addTelevisionTitleBack(LinearLayout header, String tag) {
+        final String label;
+        final Runnable action;
+        if ("provider_details_back".equals(tag)) {
+            label = providerTitleBackLabel();
+            action = () -> closeProviderTitleDetails(true);
+        } else if ("saved_title_back".equals(tag)) {
+            label = savedTitleBackLabel();
+            action = this::closeSavedTitleDetails;
+        } else {
+            label = "‹  Back to My Media";
+            action = this::closeJellyfinDetails;
+        }
+        Button back = actionButton(label, false, action);
+        back.setTag(tag);
+        back.setTextColor(textColor);
+        back.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        back.setSingleLine(true);
+        back.setIncludeFontPadding(false);
+        back.setMinimumWidth(0);
+        back.setPadding(dp(9), 0, dp(9), 0);
+        View underline = createFocusUnderline();
+        addFocusLift(back, 1.04f, underline);
+        FrameLayout control = new FrameLayout(this);
+        control.addView(back, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        control.addView(underline, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(3), Gravity.BOTTOM));
+        header.addView(control, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(televisionHeaderActionHeightDp())));
+    }
+
     private LinearLayout createTelevisionHeader(Profile profile) {
         LinearLayout header = new LinearLayout(this);
+        header.setTag("television_shell_header");
         header.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout heading = column();
-        if (shellState.getRoute() == ShellRoute.LIBRARY) {
+        String titleBackTag = televisionTitleBackTag();
+        if (titleBackTag != null) {
+            addTelevisionTitleBack(header, titleBackTag);
+        } else if (shellState.getRoute() == ShellRoute.LIBRARY) {
             LinearLayout titleLine = new LinearLayout(this);
             titleLine.setGravity(Gravity.CENTER_VERTICAL);
             titleLine.addView(text("My Library", televisionHeaderTitleSizeSp(), textColor,
@@ -3917,7 +4038,7 @@ public final class OrbitShellActivity extends Activity implements
                 homeSearchOpen ? "Clear search and return Home"
                         : "Open quick search for the first selected Home provider",
                 this::toggleHomeQuickSearch, searchUnderline);
-        int sourceButtonSize = television ? (isCompactTelevision() ? 25 : 29) : 31;
+        int sourceButtonSize = television ? televisionHeaderActionHeightDp() : 31;
         int searchButtonWidth = television && isCompactTelevision() ? 23 : 30;
         if (television) {
             FrameLayout searchControl = new FrameLayout(this);
@@ -4388,6 +4509,8 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private String televisionRouteEntryFocusTag() {
+        String titleBackTag = televisionTitleBackTag();
+        if (titleBackTag != null) return titleBackTag;
         if (providerTitleDetailsOpen) return providerActorFilmographyIndex >= 0
                 ? "provider_actor_back" : "provider_details_back";
         switch (shellState.getRoute()) {
@@ -4728,6 +4851,9 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void publishTvHomeFeatured(String profileId,List<ProviderRailItem> featuredItems) {
+        // Keep the published entry available until the launcher intent has been resolved.
+        // Home may render an empty feed while providers are being restored.
+        if (tvHomePendingKey != null) return;
         if (!isTelevision || !com.auras.orbit.tvhome.TvHomeIntegration.enabled(this,profileId,true)) return;
         List<com.auras.orbit.tvhome.TvHomeIntegration.Featured> cards=new ArrayList<>();
         for(ProviderRailItem f:featuredItems) {
@@ -4747,8 +4873,15 @@ public final class OrbitShellActivity extends Activity implements
                     profileId,provider,f.item.stableId,f.item.detailUrl,f.item.kind,
                     com.auras.orbit.metadata.MetadataFieldPolicy.Field.POSTER,poster,
                     orbitApplication.getMetadataMode(profileId));
+            com.auras.orbit.providers.MediaItem backdropOwner=details!=null
+                    && !TextUtils.isEmpty(details.backgroundPosterUrl)?details:f.item;
+            com.auras.orbit.providers.MediaItem posterOwner=details!=null
+                    && !TextUtils.isEmpty(details.posterUrl)?details:f.item;
+            com.auras.orbit.providers.MediaItem logoOwner=details!=null
+                    && !TextUtils.isEmpty(details.logoUrl)?details:f.item;
             cards.add(new com.auras.orbit.tvhome.TvHomeIntegration.Featured(provider,f.item,
-                    back==null?backdrop:back.value,post==null?poster:post.value,logo));
+                    back==null?backdrop:back.value,post==null?poster:post.value,logo,
+                    backdropOwner,posterOwner,logoOwner));
         }
         com.auras.orbit.tvhome.TvHomeIntegration.captureFeatured(this,profileId,cards);
     }
@@ -5443,8 +5576,10 @@ public final class OrbitShellActivity extends Activity implements
                 || !isCurrentHomeFeaturedSelection(state.profileId, state.selectionKey,
                         state.uiGeneration)) return;
 
-        int firstIndex = state.selectedIndex;
-        int lastIndex = Math.min(state.items.size() - 1, firstIndex + 2);
+        boolean nativeCards=isTelevision && com.auras.orbit.tvhome.TvHomeIntegration.enabled(this,state.profileId,true);
+        int firstIndex = nativeCards?0:state.selectedIndex;
+        int lastIndex = nativeCards?Math.min(state.items.size()-1,MAX_HOME_FEATURED_ITEMS-1)
+                :Math.min(state.items.size() - 1, firstIndex + 2);
         HashSet<HomeFeaturedMetadataPrefetchKey> desired = new HashSet<>();
         // Keep a previously prefetched request for the selected item: the active detail load
         // below may have joined its single-flight call, so closing that waiter can interrupt
@@ -5467,9 +5602,10 @@ public final class OrbitShellActivity extends Activity implements
             }
         }
 
+        nativeFeaturedMetadataAttempts.retainAll(desired);
         if (providerOperationCoordinator == null) return;
-        int started = 0;
-        for (int index = firstIndex + 1; index <= lastIndex && started < 2; index++) {
+        int started = nativeCards?homeFeaturedMetadataPrefetches.size():0;
+        for (int index = nativeCards?firstIndex:firstIndex+1; index <= lastIndex && started < 2; index++) {
             ProviderRailItem candidate = state.items.get(index);
             if (candidate == null || candidate.provider == null || candidate.item == null
                     || !homeFeaturedDetailsNeeded(candidate.provider, candidate.item)
@@ -5477,7 +5613,8 @@ public final class OrbitShellActivity extends Activity implements
 
             HomeFeaturedMetadataPrefetchKey key = new HomeFeaturedMetadataPrefetchKey(
                     candidate.provider, state.profileId, candidate.item);
-            if (homeFeaturedMetadataPrefetches.containsKey(key)) continue;
+            if (homeFeaturedMetadataPrefetches.containsKey(key)
+                    || (nativeCards&&nativeFeaturedMetadataAttempts.contains(key))) continue;
             com.auras.orbit.providers.MediaItem cached = homeFeaturedMetadataCache.get(
                     candidate.provider, state.profileId,
                     candidate.item, SystemClock.elapsedRealtime());
@@ -5500,6 +5637,7 @@ public final class OrbitShellActivity extends Activity implements
                     candidate.provider, candidate.item, state.profileId, state.selectionKey,
                     state.uiGeneration);
             homeFeaturedMetadataPrefetches.put(key, request);
+            if(nativeCards)nativeFeaturedMetadataAttempts.add(key);
             started++;
             try {
                 request.batch = providerOperationCoordinator.loadBackgroundDetails(candidate.provider,
@@ -5521,15 +5659,22 @@ public final class OrbitShellActivity extends Activity implements
         if (outcome != null && outcome.status == ProviderOutcome.Status.LOADING) return;
         homeFeaturedMetadataPrefetches.remove(request.key);
         request.batch = null;
-        if (!isCurrentHomeFeaturedMetadataPrefetch(request)
-                || outcome == null || outcome.status != ProviderOutcome.Status.SUCCESS
+        if (!isCurrentHomeFeaturedMetadataPrefetch(request)) return;
+        if (outcome == null || outcome.status != ProviderOutcome.Status.SUCCESS
                 || outcome.value == null
-                || !homeFeaturedDetailsIdentityMatches(request.seed, outcome.value)) return;
+                || !homeFeaturedDetailsIdentityMatches(request.seed, outcome.value)) {
+            if(isTelevision&&com.auras.orbit.tvhome.TvHomeIntegration.enabled(this,request.profileId,true))
+                prefetchHomeFeaturedMetadata(homeFeaturedHeroViewState);
+            return;
+        }
 
         homeFeaturedMetadataCache.put(request.provider, request.profileId, request.seed,
                 outcome.value, SystemClock.elapsedRealtime());
-        if (isTelevision) publishTvHomeFeatured(request.profileId,
-                homeFeaturedItems(request.profileId,request.selectionKey));
+        if (isTelevision) {
+            publishTvHomeFeatured(request.profileId,homeFeaturedItems(request.profileId,request.selectionKey));
+            if(com.auras.orbit.tvhome.TvHomeIntegration.enabled(this,request.profileId,true))
+                prefetchHomeFeaturedMetadata(homeFeaturedHeroViewState);
+        }
         HomeFeaturedHeroViewState current = homeFeaturedHeroViewState;
         if (current != null && current.selectedIndex >= 0
                 && current.selectedIndex < current.items.size()) {
@@ -5574,6 +5719,7 @@ public final class OrbitShellActivity extends Activity implements
             if (request != null && request.batch != null) request.batch.close();
         }
         homeFeaturedMetadataPrefetches.clear();
+        nativeFeaturedMetadataAttempts.clear();
     }
 
     private void loadHomeFeaturedHeroDetails(ImageView backdrop, MediaProvider provider,
@@ -6467,6 +6613,25 @@ public final class OrbitShellActivity extends Activity implements
 
         @Override public ProviderDescriptor descriptor() { return descriptor; }
         @Override public String profileScopeId() { return profileId; }
+        @Override public boolean supportsSharedLinkExtraction() { return isRegistrationCurrent(); }
+        @Override public boolean isRegistrationCurrent() {
+            Profile active = profileStore == null ? null : profileStore.getActiveProfile();
+            return active != null && profileId.equals(active.id) && stremioProviders.contains(delegate);
+        }
+        @Override public com.auras.orbit.providers.MediaItem loadDetailsByExternalIdentity(
+                com.auras.orbit.providers.PlaybackTargetIdentity identity) throws Exception {
+            if (!isRegistrationCurrent()) throw new java.util.concurrent.CancellationException();
+            return delegate.loadDetailsByExternalIdentity(identity);
+        }
+        @Override public boolean canSupplyCanonicalEpisodeEvidence(
+                com.auras.orbit.providers.PlaybackTargetIdentity identity){
+            return isRegistrationCurrent()&&delegate.canSupplyCanonicalEpisodeEvidence(identity);
+        }
+        @Override public String canonicalPlaybackPayload(
+                com.auras.orbit.providers.PlaybackTargetIdentity identity) throws Exception {
+            if (!isRegistrationCurrent()) throw new java.util.concurrent.CancellationException();
+            return delegate.canonicalPlaybackPayload(identity);
+        }
         @Override public List<HomeSection> loadHome(HomeRequest request) throws Exception {
             return metaEnabled() ? delegate.loadHomePage(request, profileId).sections
                     : delegate.loadHome(request);
@@ -6479,13 +6644,29 @@ public final class OrbitShellActivity extends Activity implements
         }
         @Override public List<com.auras.orbit.providers.MediaItem> search(SearchRequest request)
                 throws Exception { return delegate.search(request); }
+        @Override public com.auras.orbit.providers.ProviderSearchPage searchPage(SearchRequest request)
+                throws Exception {
+            if (!isRegistrationCurrent()) throw new java.util.concurrent.CancellationException();
+            com.auras.orbit.providers.ProviderSearchPage page = delegate.searchPage(request);
+            if (!isRegistrationCurrent()) throw new java.util.concurrent.CancellationException();
+            return page;
+        }
         @Override public List<com.auras.orbit.providers.MediaItem> quickSearch(SearchRequest request)
                 throws Exception { return delegate.quickSearch(request); }
         @Override public com.auras.orbit.providers.MediaItem loadDetails(String providerItemId)
                 throws Exception { return delegate.loadDetails(providerItemId); }
         @Override public com.auras.orbit.providers.ProviderLinkResult resolveLinks(
                 String providerItemId, boolean isCasting) throws Exception {
-            return delegate.resolveLinks(providerItemId, isCasting);
+            return resolveLinks(providerItemId,isCasting,null);
+        }
+        @Override public com.auras.orbit.providers.ProviderLinkResult resolveLinks(
+                String providerItemId,boolean isCasting,MediaProvider.LinkProgressListener progress) throws Exception {
+            if(!isRegistrationCurrent())throw new java.util.concurrent.CancellationException();
+            com.auras.orbit.providers.ProviderLinkResult result=delegate.resolveLinks(providerItemId,isCasting,
+                    partial->{if(progress!=null&&isRegistrationCurrent()&&!Thread.currentThread().isInterrupted())
+                        progress.onProgress(partial);});
+            if(!isRegistrationCurrent())throw new java.util.concurrent.CancellationException();
+            return result;
         }
     }
 
@@ -7588,8 +7769,7 @@ public final class OrbitShellActivity extends Activity implements
     private boolean metaFullyDrawnReported;
 
     private void startMetaFrameObservation() {
-        if (!predictiveMetaEnabled() || android.os.Build.VERSION.SDK_INT < 24
-                || metaFrameListener != null) return;
+        if (!predictiveMetaEnabled() || metaFrameListener != null) return;
         android.view.Display display = getWindowManager().getDefaultDisplay();
         final long deadline = (long)(1_000_000_000.0 / Math.max(30.0, display.getRefreshRate()));
         metaFrameListener = (window, metrics, dropped) -> {
@@ -7604,7 +7784,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void stopMetaFrameObservation() {
-        if (android.os.Build.VERSION.SDK_INT >= 24 && metaFrameListener != null) {
+        if (metaFrameListener != null) {
             getWindow().removeOnFrameMetricsAvailableListener(metaFrameListener);
             metaFrameListener = null;
         }
@@ -11471,7 +11651,7 @@ public final class OrbitShellActivity extends Activity implements
         providerActorFilmographyIndex = -1;
         providerActorCreditPage = 0;
         providerActorReturnFocusTag = null;
-        providerActorMetadataGeneration++;
+        invalidateProviderActorMetadataLookup();
         providerActorMetadataLoading = false;
         providerActorMetadataNoMatch = false;
         providerActorMetadata = null;
@@ -11622,7 +11802,10 @@ public final class OrbitShellActivity extends Activity implements
                                     provider.descriptor().id, item, outcome.value);
                             MediaProvider registeredProvider = findProvider(
                                     profileId, provider.descriptor().id);
-                            if (registeredProvider == provider) {
+                            if (registeredProvider == provider || (registeredProvider != null
+                                    && provider instanceof Cs3MediaProviderAdapter
+                                    && provider.isRegistrationCurrent() && registeredProvider.isRegistrationCurrent()
+                                    && TextUtils.equals(provider.owningPluginId(), registeredProvider.owningPluginId()))) {
                                 providerDetailsMemoryCache.put(provider, profileId, item,
                                         outcome.value, SystemClock.elapsedRealtime());
                             }
@@ -11701,6 +11884,10 @@ public final class OrbitShellActivity extends Activity implements
                 && (providerDetailsItem.kind == MediaKind.LIVE
                 ? provider.descriptor().playback
                 : provider.descriptor().playback || provider.descriptor().downloads);
+        if (canOfferUnifiedPlayback(providerDetailsItem, providerDetailsSelectedEpisode) && !canResolveLinks) {
+            providerDetailsStatus = "Choose Play to find matching links from enabled providers.";
+            return;
+        }
         if (canResolveLinks) {
             providerDetailsStatus = providerDetailsItem.kind == MediaKind.LIVE
                     ? "Choose Play to check this live stream."
@@ -11741,6 +11928,32 @@ public final class OrbitShellActivity extends Activity implements
         return "Movie details are not supported by this provider.";
     }
 
+    private boolean canOfferUnifiedPlayback(com.auras.orbit.providers.MediaItem item,
+            com.auras.orbit.providers.MediaItem.EpisodeItem episode) {
+        return canOfferUnifiedPlayback(item, episode, null);
+    }
+
+    private boolean canOfferUnifiedPlayback(com.auras.orbit.providers.MediaItem item,
+            com.auras.orbit.providers.MediaItem.EpisodeItem episode, Boolean alternativeAvailable) {
+        if (item == null || providerDetailsProvider == null) return false;
+        if (item.kind == MediaKind.SERIES && (episode == null || !item.episodes.contains(episode))) return false;
+        if (providerDetailsProvider.descriptor().playback && providerDetailsProvider.descriptor().links
+                && hasProviderLinkPayload(item, episode)) return true;
+        if (item.kind != MediaKind.MOVIE && item.kind != MediaKind.SERIES) return false;
+        return alternativeAvailable != null ? alternativeAvailable : hasAlternativePlaybackProvider();
+    }
+
+    private boolean hasAlternativePlaybackProvider() {
+        if (providerDetailsProvider == null || providerDetailsProvider.descriptor() == null) return false;
+        String originalId = providerDetailsProvider.descriptor().id;
+        for (MediaProvider candidate : mediaProvidersForProfile(providerDetailsProfileId)) {
+            if (candidate.descriptor() != null && !TextUtils.equals(originalId, candidate.descriptor().id)
+                    && candidate.isRegistrationCurrent()
+                    && candidate.descriptor().playback && candidate.descriptor().links) return true;
+        }
+        return false;
+    }
+
     private boolean hasProviderLinkPayload(com.auras.orbit.providers.MediaItem item,
             com.auras.orbit.providers.MediaItem.EpisodeItem episode) {
         if (item == null) return false;
@@ -11758,8 +11971,7 @@ public final class OrbitShellActivity extends Activity implements
         boolean hasPayload = hasProviderLinkPayload(providerDetailsItem,
                 providerDetailsSelectedEpisode);
         if (providerDetailsItem.kind == MediaKind.MOVIE
-                && providerDetailsProvider.descriptor().playback
-                && providerDetailsProvider.descriptor().links && hasPayload) {
+                && canOfferUnifiedPlayback(providerDetailsItem, null)) {
             return "provider_details_play";
         }
         if (providerDetailsItem.kind == MediaKind.MOVIE
@@ -11770,9 +11982,8 @@ public final class OrbitShellActivity extends Activity implements
         if (providerDetailsItem.kind == MediaKind.LIVE && hasPayload
                 && providerDetailsProvider.descriptor().playback
                 && providerDetailsProvider.descriptor().links) return "provider_details_play";
-        if (providerDetailsItem.kind == MediaKind.SERIES && hasPayload
-                && providerDetailsProvider.descriptor().playback
-                && providerDetailsProvider.descriptor().links) return "provider_details_play";
+        if (providerDetailsItem.kind == MediaKind.SERIES
+                && canOfferUnifiedPlayback(providerDetailsItem, providerDetailsSelectedEpisode)) return "provider_details_play";
         if (providerDetailsItem.kind == MediaKind.SERIES
                 && !providerDetailsItem.episodes.isEmpty()) {
             return providerEpisodeFocusTag(providerDetailsSelectedEpisode);
@@ -11953,7 +12164,7 @@ public final class OrbitShellActivity extends Activity implements
         providerActorFilmographyIndex = -1;
         providerActorCreditPage = 0;
         providerActorReturnFocusTag = null;
-        providerActorMetadataGeneration++;
+        invalidateProviderActorMetadataLookup();
         providerActorMetadataLoading = false;
         providerActorMetadataNoMatch = false;
         providerActorMetadata = null;
@@ -12094,27 +12305,16 @@ public final class OrbitShellActivity extends Activity implements
                     providerDetailsProfileId, item.providerData);
         }
         if (item.kind == MediaKind.MOVIE && !forceRefresh && !providerMovieDownloadPending
-                && provider.descriptor().playback && provider.descriptor().links
+                && canOfferUnifiedPlayback(item, null)
                 && shouldStartOrbitPlayerBeforeLinkResolution(
                         profileStore == null ? null : profileStore.getActiveProfile())) {
-            if (providerDetailsLinksLoaded && tvHomeCover == null) {
-                if (!providerPlayableCandidates.isEmpty()) {
-                    chooseNativeProviderSource();
-                } else if (hasProviderVideoActions()) {
-                    showProviderVideoActionChooser();
-                } else {
-                    providerDetailsStatus = "No playable sources were returned for this title.";
-                    pendingFocusTag = "provider_details_play";
-                    renderProviderResultsPreservingViewport();
-                }
-                return;
-            }
             launchDeferredProviderMoviePlayback();
             return;
         }
         if (item.kind == MediaKind.SERIES) {
             providerEpisodeFocusSourceOnResult = true;
             if (!forceRefresh && providerDetailsLinksLoaded
+                    && !shouldStartOrbitPlayerBeforeLinkResolution(profileStore == null ? null : profileStore.getActiveProfile())
                     && (!providerPlayableCandidates.isEmpty() || hasProviderVideoActions())) {
                 if (openProviderWithConfiguredPlayer()) return;
                 pendingFocusTag = "provider_details_source_0";
@@ -12130,8 +12330,8 @@ public final class OrbitShellActivity extends Activity implements
                 renderProviderResultsPreservingViewport();
                 return;
             }
-            if (!forceRefresh && !providerMovieDownloadPending && provider.descriptor().playback
-                    && provider.descriptor().links
+            if (!forceRefresh && !providerMovieDownloadPending
+                    && canOfferUnifiedPlayback(item, providerDetailsSelectedEpisode)
                     && shouldStartOrbitPlayerBeforeLinkResolution(
                             profileStore == null ? null : profileStore.getActiveProfile())) {
                 launchDeferredProviderEpisodePlayback(providerDetailsSelectedEpisode);
@@ -12355,8 +12555,7 @@ public final class OrbitShellActivity extends Activity implements
         providerDetailsStartOver = false;
         if (requestDownload) providerEpisodeDownloadPendingId = episode.stableId;
         else providerEpisodeDownloadPendingId = null;
-        boolean playbackAvailable = provider.descriptor().playback
-                && provider.descriptor().links;
+        boolean playbackAvailable = canOfferUnifiedPlayback(parent, episode);
         Profile active = profileStore == null ? null : profileStore.getActiveProfile();
         boolean openOrbitPlayerDirectly = !requestDownload && playbackAvailable
                 && active != null && active.id.equals(providerDetailsProfileId)
@@ -12431,6 +12630,7 @@ public final class OrbitShellActivity extends Activity implements
         }
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void launchDeferredProviderEpisodePlayback(
             com.auras.orbit.providers.MediaItem.EpisodeItem episode) {
         MediaProvider provider = providerDetailsProvider;
@@ -12447,13 +12647,8 @@ public final class OrbitShellActivity extends Activity implements
             renderProviderResultsPreservingViewport();
             return;
         }
-        if (!provider.descriptor().playback || !provider.descriptor().links) {
-            hideTvHomeCover(); providerDetailsStatus = "Playback is no longer available from this provider.";
-            renderProviderResultsPreservingViewport();
-            return;
-        }
-        if (TextUtils.isEmpty(episode.providerData)) {
-            hideTvHomeCover(); providerDetailsStatus = "Link data is unavailable for this episode.";
+        if (!canOfferUnifiedPlayback(series, episode)) {
+            hideTvHomeCover(); providerDetailsStatus = "No enabled playback provider is available for this episode.";
             renderProviderResultsPreservingViewport();
             return;
         }
@@ -12493,6 +12688,7 @@ public final class OrbitShellActivity extends Activity implements
             final String profileId = providerDetailsProfileId;
             final ShellRoute route = providerDetailsRoute;
             final com.auras.orbit.providers.MediaItem.EpisodeItem selectedEpisode = episode;
+            final OrbitPlayerActivity.DiscoveryArtwork discoveryArtwork = snapshotDiscoveryArtwork(series);
             if (providerLinksBatch != null) providerLinksBatch.close();
             providerLinksBatch = null;
             providerDetailsLinksLoading = false;
@@ -12512,7 +12708,7 @@ public final class OrbitShellActivity extends Activity implements
                     media, episodeMetadata,
                     providerDetailsResumePositionMs(series, episode, startOver),
                     followingEpisodes, episodeCatalogue, detailsGeneration, route,
-                    selectedEpisode);
+                    selectedEpisode, discoveryArtwork);
         } catch (RuntimeException error) {
             hideTvHomeCover(); providerDetailsHandoffPending = false;
             providerDetailsHandoffFocusTag = null;
@@ -12531,13 +12727,16 @@ public final class OrbitShellActivity extends Activity implements
             List<com.auras.orbit.player.PlaybackRequest.QueueItem> followingEpisodes,
             List<com.auras.orbit.player.PlaybackRequest.EpisodeCatalogueItem> episodeCatalogue,
             int detailsGeneration, ShellRoute route,
-            com.auras.orbit.providers.MediaItem.EpisodeItem selectedEpisode) {
+            com.auras.orbit.providers.MediaItem.EpisodeItem selectedEpisode,
+            OrbitPlayerActivity.DiscoveryArtwork discoveryArtwork) {
         OrbitPlayerActivity.ProviderAvailabilityCheck availabilityCheck =
                 new DeferredEpisodeAvailabilityCheck(this, detailsGeneration, profileId,
                         route, provider, selectedEpisode);
-        startActivity(OrbitPlayerActivity.createDeferredProviderPlaybackIntent(this,
+        startActivity(OrbitPlayerActivity.createUnifiedProviderPlaybackIntent(this,
                 profileId, provider, providerItemId, media, episode, initialPositionMs,
-                followingEpisodes, episodeCatalogue, availabilityCheck));
+                followingEpisodes, episodeCatalogue, availabilityCheck,
+                com.auras.orbit.providers.PlaybackHandoffProviders.snapshot(profileId, provider,
+                        mediaProvidersForProfile(profileId)), providerDetailsItem, discoveryArtwork));
     }
 
     /** Builds a small ordered queue of later playable episodes without resolving their links. */
@@ -12568,6 +12767,7 @@ public final class OrbitShellActivity extends Activity implements
         }
 
         ArrayList<com.auras.orbit.player.PlaybackRequest.QueueItem> queue = new ArrayList<>();
+        boolean alternativeAvailable = hasAlternativePlaybackProvider();
         HashSet<String> includedIds = new HashSet<>();
         long serializedBytes = 0L;
         boolean afterSelected = false;
@@ -12587,9 +12787,9 @@ public final class OrbitShellActivity extends Activity implements
                 if (queue.size() >= com.auras.orbit.player.PlaybackRequest.MAX_QUEUE_ITEMS) {
                     return Collections.unmodifiableList(queue);
                 }
+                boolean alternativeOnly = episode.providerData.trim().isEmpty();
                 if (TextUtils.isEmpty(episode.stableId)
-                        || TextUtils.isEmpty(episode.providerData)
-                        || episode.providerData.trim().isEmpty()
+                        || (alternativeOnly && !canOfferUnifiedPlayback(series, episode, alternativeAvailable))
                         || episode.providerData.length()
                         > com.auras.orbit.player.PlaybackRequest.MAX_QUEUE_PROVIDER_DATA_CHARS) continue;
                 // Next means the next playable episode in sequence, even if already watched.
@@ -12610,7 +12810,7 @@ public final class OrbitShellActivity extends Activity implements
                     descriptor = new com.auras.orbit.player.PlaybackRequest.QueueItem(
                             "provider-episode-" + java.util.UUID.randomUUID(), providerId,
                             episode.providerData, sharedMedia, queuedEpisode,
-                            Collections.emptyList());
+                            Collections.emptyList(), alternativeOnly);
                     descriptorBytes = descriptor.serializedSizeBytes(sharedMedia);
                 } catch (RuntimeException malformedDescriptor) {
                     continue;
@@ -12669,6 +12869,7 @@ public final class OrbitShellActivity extends Activity implements
 
         ArrayList<com.auras.orbit.player.PlaybackRequest.EpisodeCatalogueItem> catalogue =
                 new ArrayList<>(episodeCount);
+        boolean alternativeAvailable = hasAlternativePlaybackProvider();
         HashSet<String> includedIds = new HashSet<>();
         try {
             for (ArrayList<com.auras.orbit.providers.MediaItem.EpisodeItem> season
@@ -12693,7 +12894,8 @@ public final class OrbitShellActivity extends Activity implements
                                     providerPlayerEpisodeAirDate(episode), episode.score,
                                     episode.overview, tmdbStillUrl, providerArtworkUrl);
                     catalogue.add(new com.auras.orbit.player.PlaybackRequest.EpisodeCatalogueItem(
-                            metadata, episode.providerData));
+                            metadata, episode.providerData, episode.providerData.trim().isEmpty()
+                                    && canOfferUnifiedPlayback(series, episode, alternativeAvailable)));
                 }
             }
         } catch (RuntimeException malformedCatalogue) {
@@ -12802,13 +13004,8 @@ public final class OrbitShellActivity extends Activity implements
             renderProviderResultsPreservingViewport();
             return;
         }
-        if (!provider.descriptor().playback || !provider.descriptor().links) {
-            hideTvHomeCover(); providerDetailsStatus = "Playback is no longer available from this provider.";
-            renderProviderResultsPreservingViewport();
-            return;
-        }
-        if (!hasProviderLinkPayload(movie, null)) {
-            hideTvHomeCover(); providerDetailsStatus = "Link data is unavailable for this title.";
+        if (!canOfferUnifiedPlayback(movie, null)) {
+            hideTvHomeCover(); providerDetailsStatus = "No enabled playback provider is available for this title.";
             renderProviderResultsPreservingViewport();
             return;
         }
@@ -12832,6 +13029,7 @@ public final class OrbitShellActivity extends Activity implements
             OrbitPlayerActivity.ProviderAvailabilityCheck availabilityCheck =
                     new DeferredMovieAvailabilityCheck(this, detailsGeneration, profileId,
                             route, provider, movie);
+            final OrbitPlayerActivity.DiscoveryArtwork discoveryArtwork = snapshotDiscoveryArtwork(movie);
             if (providerLinksBatch != null) providerLinksBatch.close();
             providerLinksBatch = null;
             providerDetailsLinksLoading = false;
@@ -12845,9 +13043,12 @@ public final class OrbitShellActivity extends Activity implements
             renderProviderResultsPreservingViewport();
             providerDetailsHandoffPending = true;
             providerDetailsHandoffFocusTag = "provider_details_play";
-            startActivity(OrbitPlayerActivity.createDeferredProviderPlaybackIntent(this,
+            startActivity(OrbitPlayerActivity.createUnifiedProviderPlaybackIntent(this,
                     profileId, provider, movie.providerData, media, episode,
-                    providerDetailsResumePositionMs(movie, null, startOver), availabilityCheck));
+                    providerDetailsResumePositionMs(movie, null, startOver), Collections.emptyList(),
+                    Collections.emptyList(), availabilityCheck,
+                    com.auras.orbit.providers.PlaybackHandoffProviders.snapshot(profileId, provider,
+                            mediaProvidersForProfile(profileId)), movie, discoveryArtwork));
         } catch (RuntimeException error) {
             hideTvHomeCover(); providerDetailsHandoffPending = false;
             providerDetailsHandoffFocusTag = null;
@@ -12950,21 +13151,9 @@ public final class OrbitShellActivity extends Activity implements
                     providerDetailsProfileId, episode.providerData);
         }
         boolean pendingDownload = episode.stableId.equals(providerEpisodeDownloadPendingId);
-        if (!forceRefresh && !pendingDownload && provider.descriptor().playback && provider.descriptor().links
+        if (!forceRefresh && !pendingDownload && canOfferUnifiedPlayback(parent, episode)
                 && shouldStartOrbitPlayerBeforeLinkResolution(
                         profileStore == null ? null : profileStore.getActiveProfile())) {
-            if (providerDetailsLinksLoaded && tvHomeCover == null) {
-                if (!providerPlayableCandidates.isEmpty()) {
-                    chooseNativeProviderSource();
-                } else if (hasProviderVideoActions()) {
-                    showProviderVideoActionChooser();
-                } else {
-                    providerDetailsStatus = "No playable sources were returned for this episode.";
-                    pendingFocusTag = providerEpisodeFocusTag(episode);
-                    renderProviderResultsPreservingViewport();
-                }
-                return;
-            }
             launchDeferredProviderEpisodePlayback(episode);
             return;
         }
@@ -13370,6 +13559,7 @@ public final class OrbitShellActivity extends Activity implements
                                 if (catalog != null && catalog.catalogId == link.id
                                         && link.kind.equals(catalog.kind)) {
                                     providerDetailsCatalog = catalog;
+                                    refreshActorLookupForResolvedCatalog();
                                     rememberProviderCatalogCard(profileId,
                                             provider.descriptor().id,
                                             providerDetailsSeedItem, catalog, snapshot);
@@ -13396,6 +13586,7 @@ public final class OrbitShellActivity extends Activity implements
                                         && metadataDetails.kind.name().equals(catalog.kind)) {
                                     providerDetailsCatalog = catalog;
                                     providerDetailsCatalogFromProviderId = true;
+                                    refreshActorLookupForResolvedCatalog();
                                     rememberProviderCatalogCard(profileId,
                                             provider.descriptor().id,
                                             providerDetailsSeedItem, catalog, snapshot);
@@ -13690,6 +13881,8 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void addProviderTitleDetailsPage(LinearLayout page, boolean television) {
+        discoveryHeroView = null;
+        discoveryArtworkItem = null;
         if (providerActorFilmographyIndex >= 0) {
             addProviderActorFilmographyPage(page, television);
             return;
@@ -13755,6 +13948,12 @@ public final class OrbitShellActivity extends Activity implements
         hero.addView(fallbackArt, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         ImageView heroArtwork = new ImageView(this);
+        discoveryHeroView = new java.lang.ref.WeakReference<>(heroArtwork);
+        discoveryArtworkItem = item;
+        discoveryArtworkGeneration = providerDetailsGeneration;
+        discoveryArtworkProfile = providerDetailsProfileId;
+        discoveryPosterUrl = posterUrl;
+        discoveryHeroUrl = heroArtworkUrl;
         heroArtwork.setScaleType(ImageView.ScaleType.CENTER_CROP);
         hero.addView(heroArtwork, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -13783,17 +13982,16 @@ public final class OrbitShellActivity extends Activity implements
         heroContent.setPadding(dp(heroHorizontalPadding), dp(television ? 12 : 9),
                 dp(heroHorizontalPadding), dp(television ? 12 : 8));
         heroContent.setMinimumHeight(dp(providerTitleHeroMinHeightDp(television)));
-        String backLabel = providerDetailsRoute == ShellRoute.SEARCH ? "‹  Back to Search"
-                : providerDetailsRoute == ShellRoute.LIBRARY ? "‹  Back to Library"
-                : "‹  Back to Home";
-        Button back = actionButton(backLabel, false,
-                () -> closeProviderTitleDetails(true));
-        back.setTag("provider_details_back");
-        back.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        styleProviderTitleDetailsBackButton(back, television);
-        heroContent.addView(back, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        addSpace(heroContent, television ? 12 : 13);
+        if (!television) {
+            Button back = actionButton(providerTitleBackLabel(), false,
+                    () -> closeProviderTitleDetails(true));
+            back.setTag("provider_details_back");
+            back.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            styleProviderTitleDetailsBackButton(back, false);
+            heroContent.addView(back, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            addSpace(heroContent, 13);
+        }
 
         String kindLabel = item.kind == MediaKind.MOVIE ? "MOVIE"
                 : item.kind == MediaKind.SERIES ? "SERIES"
@@ -13854,6 +14052,14 @@ public final class OrbitShellActivity extends Activity implements
             heroContent.addView(airingLine, fullWidth());
         }
 
+        if (television) {
+            // Expand only the space above the lower content group when artwork is taller.
+            View heroSpace = new View(this);
+            heroSpace.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            heroContent.addView(heroSpace, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        }
+
         String overview = displayedOverview.text;
         if (displayedOverview.provenance
                 == com.auras.orbit.metadata.MetadataDisplayProjection.Provenance.CATALOG) {
@@ -13906,7 +14112,8 @@ public final class OrbitShellActivity extends Activity implements
         FrameLayout.LayoutParams heroContentParams = new FrameLayout.LayoutParams(
                 heroCopyWidth == ViewGroup.LayoutParams.MATCH_PARENT
                         ? ViewGroup.LayoutParams.MATCH_PARENT : dp(heroCopyWidth),
-                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+                television ? heroArtworkHeightPx : ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
         hero.addView(heroContent, heroContentParams);
         page.addView(hero, fullWidth());
 
@@ -14641,7 +14848,7 @@ public final class OrbitShellActivity extends Activity implements
                 || item.kind == MediaKind.SERIES && episode != null;
         boolean hasLinks = canPlayCurrentItem && hasProviderLinkPayload(item, episode);
         ArrayList<ProviderContextAction> actions = new ArrayList<>();
-        if (descriptor != null && descriptor.playback && descriptor.links && hasLinks) {
+        if (descriptor != null && canOfferUnifiedPlayback(item, episode)) {
             actions.add(new ProviderContextAction("Play / choose source",
                     item.kind == MediaKind.SERIES
                             ? () -> selectProviderEpisode(episode, false) : this::loadProviderTitleLinks));
@@ -14671,7 +14878,7 @@ public final class OrbitShellActivity extends Activity implements
         com.auras.orbit.providers.ProviderDescriptor descriptor = provider.descriptor();
         boolean hasLinks = hasProviderLinkPayload(series, episode);
         ArrayList<ProviderContextAction> actions = new ArrayList<>();
-        if (descriptor != null && descriptor.playback && descriptor.links && hasLinks) {
+        if (descriptor != null && canOfferUnifiedPlayback(series, episode)) {
             actions.add(new ProviderContextAction("Play / choose source",
                     () -> selectProviderEpisode(episode, false)));
             if (!providerDetailsLinksLoading && providerLinksBatch == null) {
@@ -15185,8 +15392,7 @@ public final class OrbitShellActivity extends Activity implements
             providerEpisodeFocusSourceOnResult = false;
         }
         MediaProvider provider = providerDetailsProvider;
-        boolean canResolvePlayback = provider != null && provider.descriptor().playback
-                && provider.descriptor().links && !TextUtils.isEmpty(first.providerData);
+        boolean canResolvePlayback = canOfferUnifiedPlayback(providerDetailsItem, first);
         if (episodeChanged || !canResolvePlayback) {
             providerDetailsStatus = canResolvePlayback
                     ? "Choose Play or an episode to open Orbit Player."
@@ -15419,7 +15625,7 @@ public final class OrbitShellActivity extends Activity implements
             }
             if (!TextUtils.isEmpty(score)) metadata.add("Score " + score + "/10");
             if (!metadata.isEmpty()) {
-                if (television) addSpace(parent, 16);
+                if (television) addSpace(parent, 5);
                 addProviderMetadataStrip(parent, metadata, television);
             }
         }
@@ -15686,7 +15892,7 @@ public final class OrbitShellActivity extends Activity implements
         providerActorFilmographyIndex = -1;
         providerActorCreditPage = 0;
         providerActorReturnFocusTag = null;
-        providerActorMetadataGeneration++;
+        invalidateProviderActorMetadataLookup();
         providerActorMetadataLoading = false;
         providerActorMetadataNoMatch = false;
         providerActorMetadata = null;
@@ -15696,6 +15902,10 @@ public final class OrbitShellActivity extends Activity implements
 
     private void cancelProviderActorCreditSearch() {
         providerActorCreditSearchGeneration++;
+        if (providerActorCreditDetailsBatch != null) {
+            providerActorCreditDetailsBatch.close();
+            providerActorCreditDetailsBatch = null;
+        }
         if (providerActorCreditSearchBatch != null) {
             providerActorCreditSearchBatch.close();
             providerActorCreditSearchBatch = null;
@@ -15722,16 +15932,34 @@ public final class OrbitShellActivity extends Activity implements
         if (dialog != null && dialog.isShowing()) dialog.dismiss();
     }
 
+    private void invalidateProviderActorMetadataLookup() {
+        providerActorMetadataGeneration++;
+        java.util.concurrent.Future<?> old = providerActorMetadataTask;
+        providerActorMetadataTask = null;
+        if (old != null) {
+            // Remove obsolete queued work without interrupting a shared metadata owner.
+            // A running request may finish, but its generation cannot update this screen.
+            old.cancel(false);
+            if (old instanceof Runnable) ACTOR_METADATA_EXECUTOR.remove((Runnable) old);
+        }
+    }
+
     private void beginProviderActorMetadataLookup(
             com.auras.orbit.providers.MediaItem.CastMember actor,
             com.auras.orbit.providers.MediaItem item) {
-        providerActorMetadataGeneration++;
+        cancelProviderActorCreditSearch();
+        invalidateProviderActorMetadataLookup();
         final int lookupGeneration = providerActorMetadataGeneration;
         final int detailsGeneration = providerDetailsGeneration;
         final int uiGeneration = providerUiGeneration;
         final int actorIndex = providerActorFilmographyIndex;
         final String actorName = actor.name;
         final String contextTitle = item.title;
+        final com.auras.orbit.metadata.TitleCatalogRecord catalog = providerDetailsCatalog;
+        final com.auras.orbit.metadata.TitleCatalogRecord actorCatalog = catalog != null
+                && item.kind.name().equals(catalog.kind) ? catalog : null;
+        providerActorMetadataCatalogId = actorCatalog == null ? 0 : actorCatalog.catalogId;
+        final String actorRole = actor.role;
         final String stableTitleId = item.stableId;
         final String profileId = providerDetailsProfileId;
         final ShellRoute route = providerDetailsRoute;
@@ -15742,11 +15970,11 @@ public final class OrbitShellActivity extends Activity implements
         providerActorMetadata = null;
         providerActorMetadataError = null;
         try {
-            ACTOR_METADATA_EXECUTOR.execute(() -> {
+            providerActorMetadataTask = ACTOR_METADATA_EXECUTOR.submit(() -> {
                 ActorMetadata result = null;
                 Exception failure = null;
                 try {
-                    result = repository.load(actorName, contextTitle);
+                    result = repository.load(actorName, contextTitle, actorRole, actorCatalog);
                 } catch (Exception error) {
                     failure = error;
                 }
@@ -15757,9 +15985,11 @@ public final class OrbitShellActivity extends Activity implements
                     if (owner == null || !owner.isCurrentProviderActorMetadataLookup(
                             lookupGeneration, detailsGeneration, uiGeneration, profileId,
                             route, stableTitleId, actorIndex, actorName)) return;
+                    owner.providerActorMetadataTask = null;
                     owner.providerActorMetadataLoading = false;
                     owner.providerActorMetadataError = lookupFailure == null ? null
-                            : "TMDB could not load this actor right now.";
+                            : lookupFailure instanceof com.auras.orbit.metadata.ActorLookupFailure
+                                    ? lookupFailure.getMessage() : "TMDB could not load this actor right now.";
                     owner.providerActorMetadataNoMatch = lookupFailure == null && loaded == null;
                     owner.providerActorMetadata = lookupFailure == null ? loaded : null;
                     owner.renderProviderDetailsWithFocus("provider_actor_back");
@@ -15788,6 +16018,14 @@ public final class OrbitShellActivity extends Activity implements
                 || actorIndex < 0 || actorIndex >= currentItem.cast.size()) return false;
         com.auras.orbit.providers.MediaItem.CastMember currentActor = currentItem.cast.get(actorIndex);
         return currentActor != null && TextUtils.equals(actorName, currentActor.name);
+    }
+
+    private void refreshActorLookupForResolvedCatalog() {
+        if (providerActorFilmographyIndex < 0 || providerDetailsCatalog == null
+                || providerActorMetadataCatalogId == providerDetailsCatalog.catalogId) return;
+        // The original lookup may have started before the title identity arrived.
+        // Supersede it through the existing generation guard, without accepting its late result.
+        retryProviderActorMetadata();
     }
 
     private void retryProviderActorMetadata() {
@@ -16090,6 +16328,7 @@ public final class OrbitShellActivity extends Activity implements
         }
 
         final int searchGeneration = providerActorCreditSearchGeneration;
+        final int actorGeneration = providerActorMetadataGeneration;
         final int detailsGeneration = providerDetailsGeneration;
         final int uiGeneration = providerUiGeneration;
         final int actorIndex = providerActorFilmographyIndex;
@@ -16110,7 +16349,7 @@ public final class OrbitShellActivity extends Activity implements
                 new SearchRequest(credit.title, type, 1), 30000L, outcomes ->
                         providerUiHandler.post(() -> {
                     if (!isCurrentProviderActorMetadataLookup(
-                            providerActorMetadataGeneration, detailsGeneration, uiGeneration,
+                            actorGeneration, detailsGeneration, uiGeneration,
                             profileId, route, stableTitleId, actorIndex, actorName)
                             || searchGeneration != providerActorCreditSearchGeneration) return;
                     LinkedHashMap<String, AttributedSearchHit> uniqueMatches =
@@ -16132,8 +16371,7 @@ public final class OrbitShellActivity extends Activity implements
                                 if (uniqueMatches.size() < 30 && hit != null
                                         && matchesActorCredit(credit, hit.item)) {
                                     String duplicateKey = hit.provider.id + "|"
-                                            + normalizeCreditTitle(hit.item.title) + "|"
-                                            + normalizeCreditTitle(hit.item.year);
+                                            + hit.item.stableId + "|" + hit.item.detailUrl;
                                     uniqueMatches.putIfAbsent(duplicateKey, hit);
                                 }
                             }
@@ -16155,8 +16393,12 @@ public final class OrbitShellActivity extends Activity implements
                 : item.kind == MediaKind.MOVIE ? "Movie" : "", credit.mediaType)) return false;
         String actual = normalizeCreditTitle(item.title);
         String expected = normalizeCreditTitle(credit.title);
-        if (actual.equals(expected)) return true;
         String year = normalizeCreditTitle(credit.year);
+        String actualYear = normalizeCreditTitle(item.year);
+        if (!TextUtils.isEmpty(year) && !TextUtils.isEmpty(actualYear)
+                && !year.equals(actualYear)) return false;
+        if (expected.isEmpty()) return false;
+        if (actual.equals(expected)) return true;
         return !TextUtils.isEmpty(year) && actual.equals(expected + year);
     }
 
@@ -16185,10 +16427,8 @@ public final class OrbitShellActivity extends Activity implements
             showProviderActorCreditDialog(dialog);
             return;
         }
-        if (matches.size() == 1) {
-            openProviderActorCreditResult(matches.get(0), searchedProviders, television);
-            return;
-        }
+        // First-page results do not establish a unique external work identity.
+        // Keep even one plausible candidate subject to explicit selection.
         ArrayList<AttributedSearchHit> limited = new ArrayList<>(matches.subList(
                 0, Math.min(matches.size(), 30)));
         String[] labels = new String[limited.size()];
@@ -16203,11 +16443,111 @@ public final class OrbitShellActivity extends Activity implements
                 .setTitle("Choose a source for “" + credit.title + "”")
                 .setItems(labels, (dialog, which) -> {
                     if (which >= 0 && which < limited.size()) {
-                        openProviderActorCreditResult(
+                        verifyProviderActorCreditResult(credit,
                                 limited.get(which), searchedProviders, television);
                     }
                 }).setNegativeButton("Cancel", null).create();
         showProviderActorCreditDialog(picker);
+    }
+
+    private void verifyProviderActorCreditResult(ActorMetadata.Credit credit,
+            AttributedSearchHit hit, List<MediaProvider> searchedProviders, boolean television) {
+        if (credit == null || hit == null || hit.provider == null || hit.item == null
+                || providerActorMetadata == null || !providerActorMetadata.credits.contains(credit)) return;
+        final String profileId = providerDetailsProfileId;
+        final MediaProvider owner = findProvider(profileId, hit.provider.id);
+        MediaProvider searched = null;
+        for (MediaProvider candidate : searchedProviders) {
+            if (candidate != null && candidate.descriptor() != null
+                    && TextUtils.equals(candidate.descriptor().id, hit.provider.id)) {
+                searched = candidate;
+                break;
+            }
+        }
+        if (owner == null || searched == null || !isProviderAvailableForProfile(profileId, owner)
+                || !searched.isRegistrationCurrent() || !owner.isRegistrationCurrent()
+                || (isStremioProvider(searched) ? searched != owner
+                    : !TextUtils.equals(searched.owningPluginId(), owner.owningPluginId()))) {
+            Toast.makeText(this, "This provider changed. Search again.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        cancelProviderActorCreditSearch();
+        final int generation = providerActorCreditSearchGeneration;
+        final int actorGeneration = providerActorMetadataGeneration;
+        final int detailsGeneration = providerDetailsGeneration;
+        final int uiGeneration = providerUiGeneration;
+        final ShellRoute route = providerDetailsRoute;
+        final ActorMetadata person = providerActorMetadata;
+        final java.util.function.BooleanSupplier current = () ->
+                generation == providerActorCreditSearchGeneration
+                && actorGeneration == providerActorMetadataGeneration
+                && detailsGeneration == providerDetailsGeneration
+                && uiGeneration == providerUiGeneration && route != null
+                && providerDetailsRoute == route && shellState != null && shellState.getRoute() == route
+                && owner.isRegistrationCurrent()
+                && providerActorMetadata == person && providerActorFilmographyIndex >= 0
+                && providerTitleDetailsOpen && !isFinishing() && !isDestroyed()
+                && TextUtils.equals(profileId, providerDetailsProfileId)
+                && isProviderAvailableForProfile(profileId, owner);
+        AlertDialog checking = new AlertDialog.Builder(this)
+                .setTitle("Checking title identity")
+                .setMessage("Checking the selected provider listing against this filmography credit.")
+                .setNegativeButton("Cancel", (dialog, which) -> cancelProviderActorCreditSearch())
+                .create();
+        checking.setOnCancelListener(dialog -> cancelProviderActorCreditSearch());
+        showProviderActorCreditDialog(checking);
+        final java.util.function.Consumer<com.auras.orbit.providers.MediaItem> verify = details -> {
+            if (!current.getAsBoolean()) return;
+            if (details == null || !homeFeaturedDetailsIdentityMatches(hit.item, details)
+                    || details.kind != hit.item.kind || !matchesActorCredit(credit, details)
+                    || !owner.isLoadedDetailsContextCurrent(details)
+                    || (!TextUtils.isEmpty(hit.item.imdbId) && !TextUtils.isEmpty(details.imdbId)
+                        && !TextUtils.equals(hit.item.imdbId, details.imdbId))) {
+                dismissProviderActorCreditDialog();
+                Toast.makeText(this, "The provider listing could not be confirmed. Search again.",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            orbitApplication.verifyFilmographyIdentity(details.imdbId, details.kind.name(),
+                    credit.catalogId, match -> {
+                if (!current.getAsBoolean()) return;
+                dismissProviderActorCreditDialog();
+                if (Boolean.FALSE.equals(match)) {
+                    Toast.makeText(this, "This listing identifies a different title.",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                Runnable open = () -> {
+                    if (!current.getAsBoolean() || !owner.isLoadedDetailsContextCurrent(details)) return;
+                    providerDetailsMemoryCache.put(owner, profileId, hit.item, details,
+                            SystemClock.elapsedRealtime());
+                    openProviderActorCreditResult(hit, searchedProviders, television);
+                };
+                if (Boolean.TRUE.equals(match)) open.run();
+                else showProviderActorCreditDialog(new AlertDialog.Builder(this)
+                        .setTitle("Title identity not verified")
+                        .setMessage("The provider did not supply a verifiable matching external ID. Open this listing anyway?")
+                        .setPositiveButton("Open listing", (dialog, which) -> open.run())
+                        .setNegativeButton("Cancel", null).create());
+            });
+        };
+        try {
+            providerActorCreditDetailsBatch = providerOperationCoordinator.loadDetails(
+                    owner, hit.item.detailUrl, 30_000L, outcomes -> providerUiHandler.post(() -> {
+                if (!current.getAsBoolean()) return;
+                ProviderOutcome<com.auras.orbit.providers.MediaItem> outcome =
+                        outcomes == null || outcomes.isEmpty() ? null : outcomes.get(0);
+                if (outcome != null && outcome.status == ProviderOutcome.Status.LOADING) return;
+                if (providerActorCreditDetailsBatch != null) {
+                    providerActorCreditDetailsBatch.close();
+                    providerActorCreditDetailsBatch = null;
+                }
+                verify.accept(outcome != null && outcome.status == ProviderOutcome.Status.SUCCESS
+                        ? outcome.value : null);
+            }));
+        } catch (RuntimeException unavailable) {
+            verify.accept(null);
+        }
     }
 
     private void openProviderActorCreditResult(AttributedSearchHit hit,
@@ -17022,8 +17362,7 @@ public final class OrbitShellActivity extends Activity implements
         boolean canOfferPlayback = !providerDetailsLoading && providerDetailsItem != null
                 && (providerDetailsItem.kind == MediaKind.MOVIE || series || live)
                 && providerDetailsProvider != null
-                && providerDetailsProvider.descriptor().playback
-                && providerDetailsProvider.descriptor().links && hasLinkPayload;
+                && canOfferUnifiedPlayback(providerDetailsItem, selectedEpisode);
         boolean canOfferSeriesDownload = !providerDetailsLoading && series
                 && providerDetailsProvider != null && providerDetailsProvider.descriptor().downloads
                 && providerDetailsProvider.descriptor().links && hasLinkPayload;
@@ -17211,10 +17550,10 @@ public final class OrbitShellActivity extends Activity implements
                 || providerDetailsLoading) return;
         com.auras.orbit.providers.ProviderDescriptor descriptor = provider.descriptor();
         boolean series = expectedItem.kind == MediaKind.SERIES;
-        if (descriptor == null || !descriptor.playback || !descriptor.links
+        if (descriptor == null
                 || series && (episode == null || !expectedItem.episodes.contains(episode))
                 || !series && episode != null
-                || !hasProviderLinkPayload(expectedItem, series ? episode : null)) return;
+                || !canOfferUnifiedPlayback(expectedItem, series ? episode : null)) return;
         if (providerDetailsLinksLoading || providerLinksBatch != null) return;
         if (active == null || !TextUtils.equals(active.id, providerDetailsProfileId)) {
             providerDetailsStatus = "Link lookup is unavailable for the active profile.";
@@ -20136,13 +20475,13 @@ public final class OrbitShellActivity extends Activity implements
 
     private void addSavedTitleDetailsPage(LinearLayout page, Profile profile, boolean television) {
         addDivider(page);
-        String backLabel = shellState != null && shellState.getRoute() == ShellRoute.HOME
-                ? "‹  Back to Home" : "‹  Back to My Lists";
-        Button back = actionButton(backLabel, false, this::closeSavedTitleDetails);
-        back.setTag("saved_title_back");
-        back.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        page.addView(back, fullWidthHeight(television ? 48 : 44));
-        addSpace(page, 10);
+        if (!television) {
+            Button back = actionButton(savedTitleBackLabel(), false, this::closeSavedTitleDetails);
+            back.setTag("saved_title_back");
+            back.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            page.addView(back, fullWidthHeight(44));
+            addSpace(page, 10);
+        }
 
         SavedTitle title = libraryStore.getSavedTitle(profile.id, selectedSavedTitleId);
         if (title == null) {
@@ -21163,11 +21502,13 @@ public final class OrbitShellActivity extends Activity implements
         MediaItem item = jellyfinDetailsItem;
         if (item == null) return;
 
-        Button back = actionButton("‹  Back to My Media", false, this::closeJellyfinDetails);
-        back.setTag("jellyfin_details_back");
-        back.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        page.addView(back, fullWidthHeight(television ? 48 : 44));
-        addSpace(page, 10);
+        if (!television) {
+            Button back = actionButton("‹  Back to My Media", false, this::closeJellyfinDetails);
+            back.setTag("jellyfin_details_back");
+            back.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            page.addView(back, fullWidthHeight(44));
+            addSpace(page, 10);
+        }
 
         LinearLayout details = card();
         LinearLayout hero = new LinearLayout(this);
@@ -25108,6 +25449,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void chooseDownloadFolder() {
+        cancelDownloadFolderProbe();
         pendingFocusTag = "downloads_folder";
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
@@ -25128,8 +25470,7 @@ public final class OrbitShellActivity extends Activity implements
         if (requestCode == REQUEST_APP_INSTALL_PERMISSION) {
             OrbitAppUpdater.Update pending = pendingAppUpdatePermission;
             pendingAppUpdatePermission = null;
-            if (pending != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                    && getPackageManager().canRequestPackageInstalls()) {
+            if (pending != null && getPackageManager().canRequestPackageInstalls()) {
                 startAppUpdateDownload(pending);
             } else if (pending != null) {
                 appUpdateStatus = "Orbit still needs Android's install permission to apply this update.";
@@ -25190,6 +25531,7 @@ public final class OrbitShellActivity extends Activity implements
             return;
         } else if (resultCode != RESULT_OK || data == null) {
             if (requestCode == REQUEST_DOWNLOAD_FOLDER) {
+                cancelDownloadFolderProbe();
                 if (pendingDownloadRequest != null
                         && pendingDownloadRequest.providerHooks != null) {
                     pendingDownloadRequest.providerHooks.close();
@@ -25223,7 +25565,48 @@ public final class OrbitShellActivity extends Activity implements
         handleDownloadFolderSelection(treeUri, flags);
     }
 
+    private void cancelDownloadFolderProbe() {
+        downloadFolderProbeGeneration++;
+        if (downloadFolderProbeTimeout != null) {
+            downloadFolderProbeHandler.removeCallbacks(downloadFolderProbeTimeout);
+            downloadFolderProbeTimeout = null;
+        }
+        if (downloadFolderProbeSignal != null) {
+            downloadFolderProbeSignal.cancel();
+            downloadFolderProbeSignal = null;
+        }
+    }
+
     private void handleDownloadFolderSelection(Uri treeUri, int grantedFlags) {
+        cancelDownloadFolderProbe();
+        if (treeUri == null) {
+            finishDownloadFolderSelection(null, 0);
+            return;
+        }
+        final long generation = downloadFolderProbeGeneration;
+        final android.os.CancellationSignal signal = new android.os.CancellationSignal();
+        downloadFolderProbeSignal = signal;
+        final android.content.Context context = getApplicationContext();
+        downloadFolderProbeTimeout = () -> completeDownloadFolderProbe(generation, null, 0);
+        downloadFolderProbeHandler.postDelayed(downloadFolderProbeTimeout, 10_000L);
+        try {
+            DOWNLOAD_FOLDER_PROBE_EXECUTOR.execute(() -> {
+                boolean writable = DownloadFolderSelection.probeWritableFolder(context, treeUri, signal);
+                downloadFolderProbeHandler.post(() -> completeDownloadFolderProbe(generation,
+                        writable ? treeUri : null, writable ? grantedFlags : 0));
+            });
+        } catch (RuntimeException unavailable) {
+            completeDownloadFolderProbe(generation, null, 0);
+        }
+    }
+
+    private void completeDownloadFolderProbe(long generation, Uri treeUri, int grantedFlags) {
+        if (generation != downloadFolderProbeGeneration || isFinishing() || isDestroyed()) return;
+        cancelDownloadFolderProbe();
+        finishDownloadFolderSelection(treeUri, grantedFlags);
+    }
+
+    private void finishDownloadFolderSelection(Uri treeUri, int grantedFlags) {
         DownloadFolderSelection.acceptSelection(this, treeUri, grantedFlags,
                 new DownloadFolderSelection.PendingRequests() {
                     @Override public void clear() {
@@ -25299,7 +25682,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private String getDownloadFolderUri() {
-        return getSharedPreferences(DOWNLOADS_PREFS, MODE_PRIVATE).getString(DOWNLOAD_FOLDER_KEY, null);
+        return DownloadFolderSelection.selectedFolder(this);
     }
 
     private void showArchiveActions() {
@@ -25890,7 +26273,8 @@ public final class OrbitShellActivity extends Activity implements
                     boolean watch=com.auras.orbit.tvhome.TvHomeIntegration.enabled(this,profile.id,false);
                     boolean featured=com.auras.orbit.tvhome.TvHomeIntegration.enabled(this,profile.id,true);
                     settingsActionRow(page,"TV","Continue Watching on TV Home",
-                        "Share up to five recent titles with the television launcher.",
+                        "Share up to five recent titles with the television launcher. "
+                            + com.auras.orbit.tvhome.TvHomeIntegration.watchStatus(this,profile.id),
                         watch?"Disable":"Enable","settings_tv_home_watch",() -> {
                             com.auras.orbit.tvhome.TvHomeIntegration.setEnabled(this,profile.id,false,!watch); render();
                         });
@@ -26074,8 +26458,7 @@ public final class OrbitShellActivity extends Activity implements
 
     private void beginAppUpdateInstall(OrbitAppUpdater.Update update) {
         if (update == null || appUpdateInstallRunning) return;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                && !getPackageManager().canRequestPackageInstalls()) {
+        if (!getPackageManager().canRequestPackageInstalls()) {
             pendingAppUpdatePermission = update;
             new AlertDialog.Builder(this)
                     .setTitle("Allow app updates")
@@ -28654,6 +29037,14 @@ public final class OrbitShellActivity extends Activity implements
                 11, loaded ? accentColor : secondaryTextColor, true,
                 TelevisionTextRole.METADATA));
         addSpace(box, 8);
+        if (activeProfileId != null && !enabled && !loaded) {
+            Button isolation = extensionActionButton("Isolation settings", "Configure plugin isolation for this profile",
+                    false, () -> configurePluginIsolation(plugin, activeProfileId));
+            isolation.setTag("extension_isolation_" + safeExtensionTag(plugin.internalName));
+            isolation.setEnabled(!extensionOperationBusy);
+            box.addView(isolation, fullWidthHeight(48));
+            addSpace(box, 8);
+        }
         if (plugin.activationError != null && !plugin.activationError.trim().isEmpty()) {
             emptyState(box, "Activation issue", plugin.activationError);
             addSpace(box, 8);
@@ -29188,6 +29579,57 @@ public final class OrbitShellActivity extends Activity implements
                 : "extension_update_" + safeExtensionTag(update.internalName);
     }
 
+    private void configurePluginIsolation(CloudStreamExtensionManager.InstalledPlugin plugin, String profileId) {
+        if (plugin == null || profileId == null) return;
+        com.auras.orbit.extensions.IsolatedPluginPolicy policy =
+                new com.auras.orbit.extensions.IsolatedPluginPolicy(this);
+        android.widget.EditText origins = new android.widget.EditText(this);
+        origins.setHint("https://example.org");
+        origins.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        origins.setMinLines(3);
+        origins.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4096)});
+        origins.setText(android.text.TextUtils.join("\n", policy.grantedOrigins(plugin.id, profileId, plugin.sha256)));
+        new AlertDialog.Builder(this)
+                .setTitle("Plugin isolation for this profile")
+                .setMessage("Enter exact HTTPS origins to allow, one per line. Leave empty to deny all network access. "
+                        + "Isolated mode supports limited Home, search, details and direct HTTPS or HLS playback. "
+                        + "Each origin may receive requests from this plugin.")
+                .setView(origins)
+                .setNegativeButton("Cancel", null)
+                .setNeutralButton("Trusted mode", (dialog, which) -> new AlertDialog.Builder(this)
+                        .setTitle("Use trusted plugin mode?")
+                        .setMessage("Trusted plugins execute with Orbit's app permissions. Only continue if you trust this plugin.")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Use trusted mode", (confirm, button) ->
+                                savePluginIsolation(plugin, profileId, false, Collections.emptySet())).show())
+                .setPositiveButton("Use isolated mode", (dialog, which) -> {
+                    java.util.HashSet<String> grants = new java.util.HashSet<>();
+                    for (String line : origins.getText().toString().split("\\r?\\n")) {
+                        if (!line.trim().isEmpty()) grants.add(line.trim());
+                    }
+                    savePluginIsolation(plugin, profileId, true, grants);
+                }).show();
+    }
+
+    private void savePluginIsolation(CloudStreamExtensionManager.InstalledPlugin plugin, String profileId,
+            boolean required, Set<String> origins) {
+        Profile active = profileStore.getActiveProfile();
+        if (active == null || !profileId.equals(active.id) || pluginRuntime.isLoaded(plugin.id)
+                || extensionManager.isEnabledForProfile(profileId, plugin.id) || extensionOperationBusy) {
+            extensionOperationStatus = "Disable the plugin and return to the same profile before changing isolation.";
+        } else {
+            try {
+                boolean saved = new com.auras.orbit.extensions.IsolatedPluginPolicy(this)
+                        .configure(plugin.id, profileId, plugin.sha256, required, origins);
+                extensionOperationStatus = saved ? "Plugin isolation settings saved for this profile."
+                        : "Plugin isolation settings could not be saved.";
+            } catch (IllegalArgumentException invalid) {
+                extensionOperationStatus = "Enter at most 16 exact HTTPS origins without paths or credentials.";
+            }
+        }
+        render();
+    }
+
     private void requestPluginActivation(CloudStreamExtensionManager.InstalledPlugin plugin) {
         if (!requireExtensionStorageReady("Plugin activation")) return;
         List<String> missing = plugin.internalName.equalsIgnoreCase("MegaProvider")
@@ -29197,7 +29639,13 @@ public final class OrbitShellActivity extends Activity implements
             render();
             return;
         }
-        String warning = "This plugin executes inside Orbit with the app's permissions; Android does not sandbox dynamically loaded code.";
+        Profile active = profileStore.getActiveProfile();
+        boolean isolated = active != null && new com.auras.orbit.extensions.IsolatedPluginPolicy(this)
+                .required(plugin.id, active.id, plugin.sha256);
+        String warning = isolated
+                ? "This plugin will run in an isolated Android process with only the HTTPS origins you approved. "
+                    + "Browsing and direct playback are limited to the supported features and approved origins."
+                : "This plugin executes inside Orbit with the app's permissions; Android does not sandbox dynamically loaded code.";
         if (plugin.internalName.equalsIgnoreCase("MegaProvider")) {
             warning += "\n\nMegaProvider v2 adds all repositories each time the app opens. You can disable or uninstall it after one run to stop future additions.";
             if (!plugin.hashWasPublished) warning += "\n\nNo repository SHA-256 was published.";
@@ -31474,8 +31922,10 @@ public final class OrbitShellActivity extends Activity implements
                 .show();
     }
 
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private void resumeHomeContinueWatchingTitle(SavedTitle displayedTitle, String profileId) {
-        if (displayedTitle == null || !isCurrentProviderProfileScope(profileId)) return;
+        if (displayedTitle == null || directContinueResumePending || !isCurrentProviderProfileScope(profileId)) return;
+        OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage.CONTINUE_RESUME_SELECTED);
         SavedTitle progress = findContinueWatchingTitle(profileId, displayedTitle.stableId);
         if (progress == null) {
             showHomeResumeUnavailable(displayedTitle, profileId,
@@ -31506,6 +31956,32 @@ public final class OrbitShellActivity extends Activity implements
         cancelHomeContinueResumeResolution();
         homeContinueResumeSearchStarted = false;
         MediaKind kind = homeContinueWatchingMediaKind(progress);
+        if (provider.descriptor().details
+                && com.auras.orbit.player.ContinueResumeTarget.eligible(progress)
+                && shouldStartOrbitPlayerBeforeLinkResolution(profileStore.getActiveProfile())) {
+            try {
+                com.auras.orbit.providers.MediaItem seed =
+                        new com.auras.orbit.providers.MediaItem(progress.stableId, progress.title,
+                                kind, progress.detailUrl, progress.posterUrl, progress.year, progress.synopsis);
+                MediaProvider owner = providerDetailsMemoryCache.currentOwner(provider, profileId,
+                        seed, SystemClock.elapsedRealtime());
+                List<MediaProvider> providers = com.auras.orbit.providers.PlaybackHandoffProviders.snapshot(
+                        profileId, owner, mediaProvidersForProfile(profileId));
+                android.content.Intent intent = OrbitPlayerActivity.createContinueResumeIntent(this,
+                        profileId, owner, providers, progress, providerDetailsMemoryCache);
+                directContinueResumeFocusTag = homeContinueWatchingFocusTag(progress);
+                directContinueResumePending = true;
+                OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage.CONTINUE_RESUME_INTENT);
+                startActivity(intent);
+                return;
+            } catch (RuntimeException unavailable) {
+                directContinueResumePending = false;
+                directContinueResumeFocusTag = null;
+                showHomeResumeUnavailable(progress, profileId,
+                        "Orbit could not open the saved playback session.");
+                return;
+            }
+        }
         if (provider.descriptor().details && !TextUtils.isEmpty(progress.detailUrl)
                 && (kind == MediaKind.MOVIE || kind == MediaKind.SERIES)) {
             com.auras.orbit.providers.MediaItem savedReference =
@@ -31549,10 +32025,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private SavedTitle findContinueWatchingTitle(String profileId, String stableId) {
-        for (SavedTitle candidate : libraryStore.getContinueWatching(profileId, 200)) {
-            if (candidate != null && TextUtils.equals(candidate.stableId, stableId)) return candidate;
-        }
-        return null;
+        return libraryStore.getContinueWatchingTitle(profileId, stableId);
     }
 
     private void cancelHomeContinueResumeResolution() {
@@ -31750,10 +32223,6 @@ public final class OrbitShellActivity extends Activity implements
             providerDetailsStatus = "The provider listing no longer matches the saved progress. Search for the current listing to resume.";
             return false;
         }
-        if (!provider.descriptor().playback || !provider.descriptor().links) {
-            providerDetailsStatus = "This provider no longer supports playback. Search for another provider listing to continue.";
-            return false;
-        }
         SavedTitle latest = libraryStore.getPlaybackProgress(providerDetailsProfileId, progress.stableId);
         if (latest != null && TextUtils.equals(latest.sourceId, progress.sourceId)) {
             progress = reconcileProviderContinuation(provider, item, latest);
@@ -31768,8 +32237,8 @@ public final class OrbitShellActivity extends Activity implements
             return false;
         }
         if (item.kind == MediaKind.MOVIE) {
-            if (!hasProviderLinkPayload(item, null)) {
-                providerDetailsStatus = "The current movie listing has no provider playback payload. Search for another listing to resume.";
+            if (!canOfferUnifiedPlayback(item, null)) {
+                providerDetailsStatus = "No enabled provider can attempt playback for this movie.";
                 return false;
             }
             String artworkRef = providerTitleResumeArtworkReference(providerDetailsProfileId,
@@ -31794,8 +32263,8 @@ public final class OrbitShellActivity extends Activity implements
             providerDetailsStatus = "The saved episode is no longer in this provider listing. Choose an episode below or search for the title again.";
             return false;
         }
-        if (TextUtils.isEmpty(episode.providerData)) {
-            providerDetailsStatus = "The saved episode is present, but its playback payload is unavailable. Choose another episode or search for an updated listing.";
+        if (!canOfferUnifiedPlayback(item, episode)) {
+            providerDetailsStatus = "No enabled provider can attempt playback for this episode.";
             return false;
         }
         providerDetailsSelectedEpisode = episode;
@@ -31854,10 +32323,14 @@ public final class OrbitShellActivity extends Activity implements
             }
         }
         if (progress.resumeSeason >= 0 && progress.resumeEpisodeNumber >= 0) {
+            com.auras.orbit.providers.MediaItem.EpisodeItem unique = null;
             for (com.auras.orbit.providers.MediaItem.EpisodeItem episode : item.episodes) {
-                if (episode.season == progress.resumeSeason
-                        && episode.number == progress.resumeEpisodeNumber) return episode;
+                if (episode.season == progress.resumeSeason && episode.number == progress.resumeEpisodeNumber) {
+                    if (unique != null) return null;
+                    unique = episode;
+                }
             }
+            return unique;
         }
         return null;
     }

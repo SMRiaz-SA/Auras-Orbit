@@ -9,6 +9,7 @@ data class SettledEntry(
     val html: String,
     val userAgent: String,
     val timestamp: Long = System.currentTimeMillis(),
+    internal val createdNanos: Long = System.nanoTime(),
 )
 
 object SettledPageCache {
@@ -19,31 +20,32 @@ object SettledPageCache {
     private val cache = BoundedLruCache<String, SettledEntry>(16)
     private val cacheLock = Any()
 
-    private fun normalizeUrl(url: String): String {
-        val httpUrl = url.trim().toHttpUrlOrNull() ?: return url.trim().trimEnd('/')
-        val scheme = httpUrl.scheme.lowercase()
-        val host = httpUrl.host.lowercase()
-        val port = if ((scheme == "http" && httpUrl.port == 80) || (scheme == "https" && httpUrl.port == 443)) "" else ":${httpUrl.port}"
-        val encodedPath = httpUrl.encodedPath.trimEnd('/')
-        val query = httpUrl.encodedQuery?.let { "?$it" } ?: ""
-        return "$scheme://$host$port$encodedPath$query"
+    private fun normalizeUrl(url: String): String? {
+        // Preserve path separators, query and browser fragment: distinct routes must not
+        // consume one another's captured content. Never retain credentials in cache keys.
+        val httpUrl = url.trim().toHttpUrlOrNull() ?: return null
+        if (httpUrl.username.isNotEmpty() || httpUrl.password.isNotEmpty()) return null
+        return httpUrl.toString()
     }
+
+    private fun expired(entry: SettledEntry): Boolean =
+        System.nanoTime() - entry.createdNanos >= TTL_MS * 1_000_000L
 
     fun put(url: String, html: String, userAgent: String) {
         if (url.isBlank() || html.isBlank()) return
         if (html.length > MAX_CACHED_HTML_CHARS) {
-            AppLogger.d("$TAG: Skipping oversized settled page for $url (length=${html.length})")
+            AppLogger.d("$TAG: Skipping oversized settled page (length=${html.length})")
             return
         }
 
         // If the HTML looks like the browser's JSON viewer (<pre>{...}</pre>), do not cache it
         if (html.contains("<pre") && (html.contains("{\"") || html.contains("[{"))) {
-            AppLogger.d("$TAG: Skipping caching browser JSON-in-DOM viewer wrapper for: $url")
+            AppLogger.d("$TAG: Skipping caching browser JSON-in-DOM viewer wrapper")
             return
         }
 
-        val normalized = normalizeUrl(url)
-        AppLogger.d("$TAG: Caching settled HTML for $normalized (length=${html.length})")
+        val normalized = normalizeUrl(url) ?: return
+        AppLogger.d("$TAG: Caching settled HTML (length=${html.length})")
         synchronized(cacheLock) {
             cache[normalized] = SettledEntry(url = normalized, html = html, userAgent = userAgent)
         }
@@ -55,36 +57,37 @@ object SettledPageCache {
      * during clearance is used exactly once and does not poison subsequent requests.
      */
     fun consume(url: String): SettledEntry? {
-        val normalized = normalizeUrl(url)
+        val normalized = normalizeUrl(url) ?: return null
         val entry = synchronized(cacheLock) { cache.remove(normalized) } ?: return null
-        if (System.currentTimeMillis() - entry.timestamp > TTL_MS) {
-            AppLogger.d("$TAG: Cache entry EXPIRED for $normalized during consume")
+        if (expired(entry)) {
+            AppLogger.d("$TAG: Cache entry expired during consume")
             return null
         }
-        AppLogger.d("$TAG: Cache CONSUMED for $url (length=${entry.html.length})")
+        AppLogger.d("$TAG: Cache consumed (length=${entry.html.length})")
         return entry
     }
 
     fun get(url: String): SettledEntry? {
-        val normalized = normalizeUrl(url)
+        val normalized = normalizeUrl(url) ?: return null
         val entry = synchronized(cacheLock) {
             val cached = cache[normalized]
-            if (cached != null && System.currentTimeMillis() - cached.timestamp > TTL_MS) {
+            if (cached != null && expired(cached)) {
                 cache.remove(normalized)
                 null
             } else {
                 cached
             }
         } ?: run {
-            AppLogger.d("$TAG: Cache MISS for $url (cached entries=${cache.size()})")
+            AppLogger.d("$TAG: Cache miss (cached entries=${cache.size()})")
             return null
         }
-        AppLogger.d("$TAG: Cache HIT for $url -> matched ${entry.url} (length=${entry.html.length})")
+        AppLogger.d("$TAG: Cache hit (length=${entry.html.length})")
         return entry
     }
 
     fun remove(url: String) {
-        synchronized(cacheLock) { cache.remove(normalizeUrl(url)) }
+        val normalized = normalizeUrl(url) ?: return
+        synchronized(cacheLock) { cache.remove(normalized) }
     }
 
     fun clear() {

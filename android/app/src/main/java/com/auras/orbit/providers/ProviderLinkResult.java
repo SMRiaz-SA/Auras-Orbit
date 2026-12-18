@@ -60,11 +60,16 @@ public final class ProviderLinkResult {
     }
 
     private static <T> List<T> immutable(List<T> value, String category) {
+        return immutable(value, Integer.MAX_VALUE, category);
+    }
+
+    private static <T> List<T> immutable(List<T> value, int maximum, String category) {
         if (value == null) return Collections.emptyList();
         // Snapshot the callback's reported count and index only that many entries. Avoid
         // ArrayList(Collection), which may invoke a provider-controlled toArray().
         int count = value.size();
         if (count < 0) throw new IllegalArgumentException("Provider returned an invalid " + category + " count.");
+        if (count > maximum) throw new IllegalArgumentException("Provider returned too many " + category + ".");
         if (count == 0) return Collections.emptyList();
         ArrayList<T> copy = new ArrayList<>();
         // Avoid a provider-controlled toArray() implementation, too.
@@ -72,10 +77,4 @@ public final class ProviderLinkResult {
         return Collections.unmodifiableList(copy);
     }
 
-    private static <T> List<T> immutable(List<T> value, int maximum, String category) {
-        if (value != null && value.size() > maximum) {
-            throw new IllegalArgumentException("Provider returned too many " + category + ".");
-        }
-        return immutable(value, category);
-    }
 }

@@ -46,6 +46,7 @@ internal fun PersonProviderMatchDialog(
     credit: PersonMediaCredit,
     matches: List<ProviderMatch>,
     isSearching: Boolean,
+    isVerifying: Boolean = false,
     onDismissRequest: () -> Unit,
     onOpenDetails: (providerName: String, url: String, title: String, poster: String?) -> Unit,
 ) {
@@ -104,7 +105,7 @@ internal fun PersonProviderMatchDialog(
                                     color = MaterialTheme.colorScheme.primary,
                                 )
                                 Text(
-                                    text = "Searching extensions...",
+                                    text = if (isVerifying) "Checking title identity..." else "Searching extensions...",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.primary,

@@ -28,7 +28,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream3.desktop.ui.components.CloudstreamCustomDialog
+import com.lagradost.common.net.readBoundedBytes
 import com.lagradost.common.platform.PlatformPaths
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -41,7 +43,6 @@ import org.jetbrains.skia.Codec
 import org.jetbrains.skia.Data
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
-import java.io.ByteArrayInputStream
 import java.io.File
 import javax.imageio.ImageIO
 
@@ -49,8 +50,9 @@ private val cropperHttpClient by lazy {
     OkHttpClient.Builder()
         .connectTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+        .callTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
         .followRedirects(true)
-        .followSslRedirects(true)
+        .followSslRedirects(false)
         .build()
 }
 
@@ -79,6 +81,9 @@ fun AvatarCropperDialog(
             try {
                 isLoading = true
                 loadError = null
+                rawBytes = null
+                rawImage = null
+                isGifMedia = false
                 val bytes = if (imagePathOrUrl.startsWith("http://", ignoreCase = true) ||
                     imagePathOrUrl.startsWith("https://", ignoreCase = true)
                 ) {
@@ -86,26 +91,25 @@ fun AvatarCropperDialog(
                         .url(imagePathOrUrl)
                         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                         .build()
-                    val resp = cropperHttpClient.newCall(req).execute()
-                    val b = resp.body.bytes()
-                    resp.close()
-                    b
+                    cropperHttpClient.newCall(req).execute().use { response ->
+                        check(response.isSuccessful) { "Image server returned HTTP ${response.code}" }
+                        response.body.byteStream().readBoundedBytes(AvatarImageBudget.MAX_BYTES)
+                    }
                 } else {
                     val file = File(imagePathOrUrl)
-                    if (file.exists()) file.readBytes() else null
+                    if (file.isFile) file.inputStream().use { it.readBoundedBytes(AvatarImageBudget.MAX_BYTES) } else null
                 }
 
                 if (bytes != null && bytes.isNotEmpty()) {
-                    rawBytes = bytes
-                    isGifMedia = GifCropper.isGif(bytes) || GifCropper.isGif(imagePathOrUrl)
-                    val img = ImageIO.read(ByteArrayInputStream(bytes))
+                    val img = AvatarImageBudget.decodeFirstFrame(bytes)
                     rawImage = img
-                    if (img == null && !isGifMedia) {
-                        loadError = "Unable to decode image format."
-                    }
+                    isGifMedia = GifCropper.isGif(bytes)
+                    rawBytes = bytes
                 } else {
                     loadError = "Unable to load the selected image."
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (e: Exception) {
                 loadError = "Failed to load: ${e.localizedMessage ?: "Unknown error"}"
             } finally {
@@ -335,7 +339,7 @@ fun AvatarCropperDialog(
                         scope.launch(Dispatchers.IO) {
                             try {
                                 val avatarDir = File(PlatformPaths.appDataDir, "profiles/avatars").also { it.mkdirs() }
-                                val isGif = GifCropper.isGif(bytes) || isGifMedia
+                                val isGif = GifCropper.isGif(bytes)
 
                                 if (isGif) {
                                     val destFile = File(avatarDir, "avatar_${System.currentTimeMillis()}.gif")
@@ -351,7 +355,7 @@ fun AvatarCropperDialog(
                                         }
                                     }
                                 } else {
-                                    val img = rawImage ?: ImageIO.read(ByteArrayInputStream(bytes))
+                                    val img = rawImage ?: AvatarImageBudget.decodeFirstFrame(bytes)
                                     if (img != null) {
                                         val targetSize = 512
                                         val cropped = BufferedImage(targetSize, targetSize, BufferedImage.TYPE_INT_ARGB)
@@ -376,7 +380,7 @@ fun AvatarCropperDialog(
                                         g2d.dispose()
 
                                         val destFile = File(avatarDir, "avatar_${System.currentTimeMillis()}.png")
-                                        ImageIO.write(cropped, "png", destFile)
+                                        check(ImageIO.write(cropped, "png", destFile)) { "PNG writer unavailable" }
 
                                         withContext(Dispatchers.Main) {
                                             onCropCompleted(destFile.absolutePath)

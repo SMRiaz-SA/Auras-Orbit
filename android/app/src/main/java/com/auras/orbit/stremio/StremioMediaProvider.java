@@ -10,6 +10,7 @@ import com.auras.orbit.providers.HomeSection;
 import com.auras.orbit.providers.MediaItem;
 import com.auras.orbit.providers.MediaKind;
 import com.auras.orbit.providers.MediaProvider;
+import com.auras.orbit.providers.PlaybackTargetIdentity;
 import com.auras.orbit.providers.ProviderDescriptor;
 import com.auras.orbit.providers.ProviderLinkCandidate;
 import com.auras.orbit.providers.ProviderLinkResult;
@@ -28,6 +29,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -198,6 +200,38 @@ public final class StremioMediaProvider implements MediaProvider {
                 nextHomeCursor(catalog, response, skip));
     }
 
+    @Override public com.auras.orbit.providers.ProviderSearchPage searchPage(SearchRequest request) throws IOException {
+        if (request == null) return new com.auras.orbit.providers.ProviderSearchPage(null, -1);
+        int skip = pageSkip(request.page);
+        int nextSkip = pageSkip(request.page + 1);
+        if (skip < 0 || nextSkip < 0) return new com.auras.orbit.providers.ProviderSearchPage(null, -1);
+        ArrayList<MediaItem> items = new ArrayList<>();
+        boolean more = false;
+        CatalogCallBudget budget = new CatalogCallBudget();
+        for (StremioModels.CatalogDefinition catalog : manifest.catalogs) {
+            MediaKind kind = mediaKind(catalog.type);
+            if (!searchTypeMatches(request.type, kind) || !manifest.supports("catalog", catalog.type, catalog.id)
+                    || !declaresExtra(catalog, "search")) continue;
+            if (catalogArguments(catalog, request.query, 0, true) == null) continue;
+            Map<String,String> args = catalogArguments(catalog, request.query, skip, true);
+            if (args == null || !budget.tryStartCall())
+                return new com.auras.orbit.providers.ProviderSearchPage(null, -1);
+            StremioModels.CatalogResponse response = service.getCatalog(addon, manifest, catalog, args);
+            if (response == null || response.metas == null || response.metas.size() > MAX_ITEMS_PER_SECTION)
+                return new com.auras.orbit.providers.ProviderSearchPage(null, -1);
+            List<MediaItem> mapped = mapPreviews(response.metas, MAX_ITEMS_PER_SECTION);
+            if (mapped.size() != response.metas.size() || items.size() + mapped.size() > MAX_SEARCH_RESULTS)
+                return new com.auras.orbit.providers.ProviderSearchPage(null, -1);
+            items.addAll(mapped);
+            if (response.metas.size() == MAX_ITEMS_PER_SECTION) {
+                if (catalogArguments(catalog, request.query, nextSkip, true) == null)
+                    return new com.auras.orbit.providers.ProviderSearchPage(null, -1);
+                more = true;
+            }
+        }
+        return new com.auras.orbit.providers.ProviderSearchPage(items, more ? request.page + 1 : 0);
+    }
+
     @Override public List<MediaItem> search(SearchRequest request) throws IOException {
         if (request == null) throw new IllegalArgumentException("A Stremio search request is required.");
         if (!descriptor.titleSearch) return Collections.emptyList();
@@ -242,7 +276,7 @@ public final class StremioMediaProvider implements MediaProvider {
             throw lastFailure;
         }
         ArrayList<MediaItem> items = new ArrayList<>(results.values());
-        if (omittedCatalogsByBudget || reachedSearchResultLimit) {
+        if (omittedCatalogsByBudget || reachedSearchResultLimit || lastFailure!=null) {
             items.add(partialSearchMarker(request.type));
         }
         return Collections.unmodifiableList(items);
@@ -266,6 +300,29 @@ public final class StremioMediaProvider implements MediaProvider {
                 "Partial results", matchingKind, "", "", "", PARTIAL_SEARCH_MESSAGE);
     }
 
+    /** Installation-local canonical ID only for a verified movie namespace. */
+    @Override public String canonicalPlaybackPayload(
+            com.auras.orbit.providers.PlaybackTargetIdentity target) {
+        if (target == null || target.verifiedImdbId.isEmpty()) return "";
+        if(target.kind==MediaKind.MOVIE && manifest.supports("stream","movie",target.verifiedImdbId))
+            return makeToken("stream","movie",target.verifiedImdbId);
+        if(target.kind==MediaKind.SERIES && target.verifiedCanonicalEpisode
+                && !target.canonicalStremioVideoId.isEmpty()
+                && manifest.supports("stream","series",target.canonicalStremioVideoId))
+            return makeToken("video","series",target.canonicalStremioVideoId);
+        return "";
+    }
+
+    /** For series, resolve the installed add-on's own metadata and verify exact episodes;
+     * do not assume every provider's numbering is Stremio's canonical numbering. */
+    @Override public MediaItem loadDetailsByExternalIdentity(
+            com.auras.orbit.providers.PlaybackTargetIdentity target) throws IOException {
+        if (target == null || target.verifiedImdbId.isEmpty()) return null;
+        String type = target.kind == MediaKind.MOVIE ? "movie" : "series";
+        if (!manifest.supports("meta", type, target.verifiedImdbId)) return null;
+        return loadDetails(makeToken("meta", type, target.verifiedImdbId));
+    }
+
     @Override public MediaItem loadDetails(String providerItemId) throws IOException {
         ItemToken token = parseToken(providerItemId);
         if (!"meta".equals(token.role)) throw new IOException("This Stremio item is not a metadata identity.");
@@ -282,6 +339,11 @@ public final class StremioMediaProvider implements MediaProvider {
 
     @Override public ProviderLinkResult resolveLinks(String providerItemId, boolean isCasting)
             throws IOException {
+        return resolveLinks(providerItemId,isCasting,null);
+    }
+
+    @Override public ProviderLinkResult resolveLinks(String providerItemId,boolean isCasting,
+            MediaProvider.LinkProgressListener progress) throws IOException {
         // Stremio manifest resources do not provide a separate Orbit casting resolution contract.
         ItemToken token = parseToken(providerItemId);
         if ((("meta".equals(token.role) || "stream".equals(token.role))
@@ -292,14 +354,19 @@ public final class StremioMediaProvider implements MediaProvider {
         if (!manifest.supports("stream", token.type, token.id)) {
             throw new IOException("This Stremio add-on does not declare streams for this item.");
         }
-        StremioModels.StreamResponse response = service.getStreams(addon, manifest, token.type, token.id);
+        long started=System.nanoTime();
+        StremioModels.StreamResponse response;
+        try{response=service.getStreams(addon, manifest, token.type, token.id);}
+        finally{com.auras.orbit.providers.DiscoveryTiming.record(-1,0,"stremio-streams",System.nanoTime()-started);}
         ArrayList<ProviderLinkCandidate> links = new ArrayList<>();
         ArrayList<ProviderSubtitleCandidate> subtitles = new ArrayList<>();
         Set<String> subtitleIds = new HashSet<>();
         StremioModels.Stream subtitleContext = null;
+        String subtitleContextLink = "";
         boolean inlineSubtitleMetadataIncomplete = false;
         int streamIndex = 0;
         for (StremioModels.Stream stream : response.streams) {
+            if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
             int currentIndex = streamIndex++;
             inlineSubtitleMetadataIncomplete |= stream.inlineSubtitleMetadataIncomplete;
             if (stream.url == null) {
@@ -318,13 +385,18 @@ public final class StremioMediaProvider implements MediaProvider {
                 }
                 String directType = providerLinkType(source.mimeType, source.uri);
                 String linkName = firstNonBlank(stream.title, stream.name, stream.description);
-                links.add(new ProviderLinkCandidate(source.id,
+                // Callback-specific identity also distinguishes identical URLs with different inline subtitles.
+                String linkId = "stremio-direct-" + currentIndex;
+                links.add(new ProviderLinkCandidate(linkId,
                         safeDisplay(linkName, "Direct stream", 180), addon.name, source.uri,
                         "", quality(stream), directType, "", source.headers,
                         Collections.emptyList(), null, source.mimeType));
-                appendSubtitles(subtitles, subtitleIds, stream.subtitles, token.id);
+                appendSubtitles(subtitles, subtitleIds, stream.subtitles, token.id, linkId);
                 if (subtitleContext == null || (!hasSubtitleHints(subtitleContext)
-                        && hasSubtitleHints(stream))) subtitleContext = stream;
+                        && hasSubtitleHints(stream))) {
+                    subtitleContext = stream;
+                    subtitleContextLink = linkId;
+                }
             } catch (IOException | IllegalArgumentException ignored) {
                 String linkName = firstNonBlank(stream.title, stream.name, stream.description);
                 links.add(new ProviderLinkCandidate("stremio-result-" + currentIndex,
@@ -335,22 +407,31 @@ public final class StremioMediaProvider implements MediaProvider {
             }
         }
 
-        if (!links.isEmpty() && manifest.supports("subtitles", token.type, token.id)) {
+        // Publish immutable stream candidates before optional subtitle I/O.
+        if(progress!=null&&!links.isEmpty()&&!Thread.currentThread().isInterrupted()){
+            try{progress.onProgress(new ProviderLinkResult(false,links,subtitles,""));}
+            catch(RuntimeException ignored){/* Observer failure must not discard streams. */}
+        }
+        if (subtitleContext!=null && !Thread.currentThread().isInterrupted()
+                && manifest.supports("subtitles", token.type, token.id)) {
             StremioModels.BehaviorHints hints = subtitleContext == null
                     ? null : subtitleContext.behaviorHints;
             Long videoSize = subtitleContext != null && subtitleContext.behaviorHints != null
                     ? hints.videoSize : null;
             String filename = hints == null ? null : hints.filename;
             String videoHash = hints == null ? null : hints.videoHash;
+            long subtitlesStarted=System.nanoTime();
             try {
                 StremioModels.SubtitleResponse subtitleResponse = service.getSubtitles(addon, manifest,
                         token.type, token.id, videoHash, videoSize, filename);
-                appendSubtitles(subtitles, subtitleIds, subtitleResponse.subtitles, token.id);
+                appendSubtitles(subtitles, subtitleIds, subtitleResponse.subtitles, token.id,
+                        hasSubtitleHints(subtitleContext) ? subtitleContextLink : "");
             } catch (IOException ignored) {
                 // Subtitle lookup is optional; valid direct links remain available if it fails.
-            }
+            }finally{com.auras.orbit.providers.DiscoveryTiming.record(-1,0,"stremio-subtitles",System.nanoTime()-subtitlesStarted);}
         }
 
+        if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
         List<ProviderSubtitleCandidate> subtitleResult = subtitles.isEmpty()
                 ? Collections.emptyList() : Collections.unmodifiableList(subtitles);
         String diagnostic = links.isEmpty()
@@ -379,6 +460,13 @@ public final class StremioMediaProvider implements MediaProvider {
         if (kind == MediaKind.UNKNOWN) throw new IOException("Orbit supports Stremio movie and series metadata only.");
         ArrayList<MediaItem.EpisodeItem> episodes = new ArrayList<>();
         if (kind == MediaKind.SERIES && meta.videos != null) {
+            // An incomplete or duplicated namespace cannot prove a canonical episode.
+            Map<Long,Integer> coordinates = new HashMap<>();
+            boolean complete = meta.videos.size() <= MAX_EPISODES;
+            if (complete) for (StremioModels.Video video : meta.videos) {
+                long key = episodeCoordinate(video);
+                coordinates.put(key, coordinates.getOrDefault(key, 0) + 1);
+            }
             for (StremioModels.Video video : meta.videos) {
                 if (episodes.size() >= MAX_EPISODES) break;
                 String videoToken = manifest.supports("stream", meta.type, video.id)
@@ -388,7 +476,9 @@ public final class StremioMediaProvider implements MediaProvider {
                         safeDisplay(video.title, "Episode", 240),
                         boundedEpisodeNumber(video.season, 999),
                         boundedEpisodeNumber(video.episode, 9_999),
-                        video.thumbnail, video.overview, 0, "", 0L, "", videoToken));
+                        video.thumbnail, video.overview, 0, "", 0L, "", videoToken,
+                        complete && coordinates.getOrDefault(episodeCoordinate(video),0)==1
+                                ? canonicalVideoId(meta.id,video) : ""));
             }
         }
         String providerData = kind == MediaKind.MOVIE && manifest.supports("stream", meta.type, meta.id)
@@ -400,6 +490,24 @@ public final class StremioMediaProvider implements MediaProvider {
                 Collections.emptyMap(), meta.imdbRating, Collections.emptyList(),
                 Collections.emptyList(), episodes, null, Collections.emptyList(), null,
                 titleImdbId(meta.id), "");
+    }
+
+    private static long episodeCoordinate(StremioModels.Video video) {
+        int season=boundedEpisodeNumber(video.season,999), number=boundedEpisodeNumber(video.episode,9999);
+        return ((long)season << 32) | (number & 0xffffffffL);
+    }
+
+    private static String canonicalVideoId(String titleId,StremioModels.Video video){
+        String imdb=titleImdbId(titleId);
+        int season=boundedEpisodeNumber(video.season,999),number=boundedEpisodeNumber(video.episode,9999);
+        if(imdb.isEmpty()||season<=0||number<=0)return "";
+        String expected=imdb+":"+season+":"+number;
+        return expected.equals(video.id)?expected:"";
+    }
+
+    @Override public boolean canSupplyCanonicalEpisodeEvidence(PlaybackTargetIdentity target){
+        return target!=null&&target.kind==MediaKind.SERIES&&!target.verifiedImdbId.isEmpty()
+                &&manifest.supports("meta","series",target.verifiedImdbId);
     }
 
     // Only a complete title ID is evidence. Episode IDs and provider-prefixed IDs are opaque.
@@ -432,7 +540,8 @@ public final class StremioMediaProvider implements MediaProvider {
     }
 
     private void appendSubtitles(List<ProviderSubtitleCandidate> target, Set<String> seen,
-                                 List<StremioModels.Subtitle> values, String requestedVideoId) {
+                                 List<StremioModels.Subtitle> values, String requestedVideoId,
+                                 String ownerLinkId) {
         if (target.size() >= MAX_SUBTITLES || values == null || values.isEmpty()) return;
         for (StremioModels.Subtitle subtitle : values) {
             if (target.size() >= MAX_SUBTITLES) break;
@@ -445,11 +554,11 @@ public final class StremioMediaProvider implements MediaProvider {
             if (mimeType == null || extension != null
                     && !subtitleFormatMatches(extension, subtitle.format)) continue;
             String id = "stremio-subtitle-" + digest(addon.installationId + "\n"
-                    + (subtitle.id == null ? "" : subtitle.id) + "\n" + subtitle.url);
+                    + ownerLinkId + "\n" + (subtitle.id == null ? "" : subtitle.id) + "\n" + subtitle.url);
             if (!seen.add(id)) continue;
             try {
                 target.add(new ProviderSubtitleCandidate(id, safeDisplay(subtitle.lang, "", 64),
-                        subtitle.url, Collections.emptyMap(), mimeType));
+                        subtitle.url, Collections.emptyMap(), mimeType, ownerLinkId));
             } catch (IllegalArgumentException ignored) {
                 // Invalid optional subtitle metadata does not invalidate playable stream links.
             }

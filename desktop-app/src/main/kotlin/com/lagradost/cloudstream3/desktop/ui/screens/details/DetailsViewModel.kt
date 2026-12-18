@@ -33,8 +33,8 @@ class DetailsViewModel(
     val targetEpisodeId: String? = null,
     val targetEpisode: Int? = null,
     val playNextEpisode: Boolean = false,
-    cachedResponse: LoadResponse? = DetailsCache.get(url),
-    cachedUiState: DetailsUiState? = EnrichedDetailsCache.get(url),
+    cachedResponse: LoadResponse? = DetailsCache.get(provider, url),
+    cachedUiState: DetailsUiState? = EnrichedDetailsCache.get(provider, url),
     private val getWatchHistory: GetWatchHistory = AppContainerHolder.container.getWatchHistory,
     private val upsertWatchHistory: UpsertWatchHistory = AppContainerHolder.container.upsertWatchHistory,
     private val removeWatchHistory: RemoveWatchHistory = AppContainerHolder.container.removeWatchHistory,
@@ -70,6 +70,7 @@ class DetailsViewModel(
         },
     ),
 ) {
+    private val cacheProfile = ProfileManager.activeProfileId.toString()
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -256,16 +257,16 @@ class DetailsViewModel(
                     is EnrichmentUpdate.LogoLoaded -> {
                         updateState {
                             val newState = copy(enrichedLogoUrl = update.url)
-                            EnrichedDetailsCache.put(url, newState)
-                            newState.response?.url?.let { rUrl -> if (rUrl != url) EnrichedDetailsCache.put(rUrl, newState) }
+                            EnrichedDetailsCache.put(provider, url, newState, cacheProfile)
+                            newState.response?.url?.let { rUrl -> if (rUrl != url) EnrichedDetailsCache.put(provider, rUrl, newState, cacheProfile) }
                             newState
                         }
                     }
                     is EnrichmentUpdate.BackdropLoaded -> {
                         updateState {
                             val newState = copy(enrichedBackdropUrl = update.url)
-                            EnrichedDetailsCache.put(url, newState)
-                            newState.response?.url?.let { rUrl -> if (rUrl != url) EnrichedDetailsCache.put(rUrl, newState) }
+                            EnrichedDetailsCache.put(provider, url, newState, cacheProfile)
+                            newState.response?.url?.let { rUrl -> if (rUrl != url) EnrichedDetailsCache.put(provider, rUrl, newState, cacheProfile) }
                             newState
                         }
                     }
@@ -286,8 +287,8 @@ class DetailsViewModel(
                                 update.actors
                             }
                             val newState = copy(enrichedActors = resolvedActors)
-                            EnrichedDetailsCache.put(url, newState)
-                            newState.response?.url?.let { rUrl -> if (rUrl != url) EnrichedDetailsCache.put(rUrl, newState) }
+                            EnrichedDetailsCache.put(provider, url, newState, cacheProfile)
+                            newState.response?.url?.let { rUrl -> if (rUrl != url) EnrichedDetailsCache.put(provider, rUrl, newState, cacheProfile) }
                             newState
                         }
                     }
@@ -383,8 +384,8 @@ class DetailsViewModel(
                                     update.actors ?: enrichedActors
                                 },
                             )
-                            EnrichedDetailsCache.put(url, newState)
-                            newState.response?.url?.let { rUrl -> if (rUrl != url) EnrichedDetailsCache.put(rUrl, newState) }
+                            EnrichedDetailsCache.put(provider, url, newState, cacheProfile)
+                            newState.response?.url?.let { rUrl -> if (rUrl != url) EnrichedDetailsCache.put(provider, rUrl, newState, cacheProfile) }
                             newState
                         }
                     }
@@ -396,9 +397,9 @@ class DetailsViewModel(
                                 enrichmentPhase = com.lagradost.cloudstream3.desktop.ui.screens.details.contract.EnrichmentPhase.Complete,
                                 tmdbId = resolvedTmdbId ?: tmdbId,
                             )
-                            EnrichedDetailsCache.put(url, newState)
+                            EnrichedDetailsCache.put(provider, url, newState, cacheProfile)
                             newState.response?.url?.let {
-                                if (it != url) EnrichedDetailsCache.put(it, newState)
+                                if (it != url) EnrichedDetailsCache.put(provider, it, newState, cacheProfile)
                             }
                             newState
                         }
@@ -732,15 +733,15 @@ class DetailsViewModel(
 
     private fun retry() {
         updateState { copy(fetchFailed = false, isLoading = true) }
-        DetailsCache.remove(url)
+        DetailsCache.remove(provider, url, cacheProfile)
         loadDetails()
     }
 
     private fun refresh() {
-        DetailsCache.remove(url)
-        uiState.value.response?.url?.let { DetailsCache.remove(it) }
-        EnrichedDetailsCache.remove(url)
-        uiState.value.response?.url?.let { EnrichedDetailsCache.remove(it) }
+        DetailsCache.remove(provider, url, cacheProfile)
+        uiState.value.response?.url?.let { DetailsCache.remove(provider, it, cacheProfile) }
+        EnrichedDetailsCache.remove(provider, url, cacheProfile)
+        uiState.value.response?.url?.let { EnrichedDetailsCache.remove(provider, it, cacheProfile) }
         val titleToEvict = uiState.value.response?.name ?: uiState.value.preloadedName
         com.lagradost.cloudstream3.desktop.metadata.MetadataPipeline.clearCache(titleToEvict)
         com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showInfo("Refreshing details...")

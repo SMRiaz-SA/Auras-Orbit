@@ -95,25 +95,10 @@ fun TrailerPlayerDialog(
         if (trailer == null) return@CloudstreamCustomDialog
 
         val embedUrl = remember(trailer) { resolveTrailerEmbedUrl(trailer) }
+        val nativeSurface = remember(trailer) { com.lagradost.cloudstream3.desktop.player.webview.NativeSurfaceSession() }
 
-        DisposableEffect(trailer) {
-            NativePlayerBridge.setEventListener(object : NativePlayerBridge.NativePlayerEventListener {
-                override fun onPlayerEvent(type: String, value: String) {
-                    if (type == "close" || value.contains("\"close\"")) {
-                        onDismissRequest()
-                    }
-                }
-            })
-
-            onDispose {
-                NativePlayerBridge.setEventListener(null)
-                Thread({
-                    NativePlayerBridge.destroyWebView()
-                }, "cs3-trailer-dispose").apply {
-                    isDaemon = true
-                    start()
-                }
-            }
+        DisposableEffect(nativeSurface) {
+            onDispose { nativeSurface.retire() }
         }
 
         val canvas = remember(trailer) {
@@ -131,23 +116,65 @@ fun TrailerPlayerDialog(
                     paint(g)
                 }
 
+                private var retry: javax.swing.Timer? = null
+                private var attempts = 0
+
                 override fun addNotify() {
                     super.addNotify()
+                    attempts = 0
+                    openSurface()
+                }
+
+                private fun openSurface() {
+                    if (!isDisplayable) return
+                    if (!nativeSurface.canOpen()) {
+                        if (++attempts > 100) {
+                            com.lagradost.common.logging.AppLogger.w("Trailer surface still owned by previous session")
+                            return
+                        }
+                        retry?.stop()
+                        retry = javax.swing.Timer(50) { openSurface() }.apply {
+                            isRepeats = false
+                            start()
+                        }
+                        return
+                    }
+                    retry?.stop()
+                    retry = null
                     try {
                         val wid = com.sun.jna.Native.getComponentID(this)
                         val w = width.coerceAtLeast(1)
                         val h = height.coerceAtLeast(1)
-                        NativePlayerBridge.initWebView(wid, w, h)
-                        NativePlayerBridge.loadUrl(embedUrl)
+                        check(nativeSurface.open(wid, w, h) != 0L) {
+                            "Trailer surface could not be initialized"
+                        }
+                        nativeSurface.setEventListener(object : NativePlayerBridge.NativePlayerEventListener {
+                            override fun onPlayerEvent(type: String, value: String) {
+                                if (type == "close" || value.contains("\"close\"")) {
+                                    java.awt.EventQueue.invokeLater {
+                                        if (nativeSurface.isActive()) onDismissRequest()
+                                    }
+                                }
+                            }
+                        })
+                        nativeSurface.loadUrl(embedUrl)
                     } catch (e: Throwable) {
+                        nativeSurface.retire()
                         com.lagradost.common.logging.AppLogger.e("TrailerDialog: Failed to init WebView", e)
                     }
+                }
+
+                override fun removeNotify() {
+                    retry?.stop()
+                    retry = null
+                    nativeSurface.retire()
+                    super.removeNotify()
                 }
             }.apply {
                 addComponentListener(object : ComponentAdapter() {
                     override fun componentResized(e: ComponentEvent?) {
                         if (isDisplayable) {
-                            NativePlayerBridge.resizeWebView(width, height)
+                            nativeSurface.resizeWebView(width, height)
                         }
                     }
                 })

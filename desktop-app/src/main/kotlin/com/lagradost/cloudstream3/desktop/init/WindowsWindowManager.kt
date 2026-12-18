@@ -30,7 +30,7 @@ fun initWindowsEnvironment() {
         try {
             Kernel32.INSTANCE.SetEnvironmentVariableW(
                 com.sun.jna.WString("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"),
-                com.sun.jna.WString("--allow-file-access-from-files --disable-web-security --allow-running-insecure-content --default-background-color=00000000 --disk-cache-size=1 --disable-application-cache --aggressive-cache-discard"),
+                com.sun.jna.WString("--default-background-color=00000000 --disk-cache-size=1 --disable-application-cache --aggressive-cache-discard"),
             )
         } catch (e: Exception) {
             com.lagradost.common.logging.AppLogger.e("WindowsWindowManager", "initWindowsEnvironment failed", e)

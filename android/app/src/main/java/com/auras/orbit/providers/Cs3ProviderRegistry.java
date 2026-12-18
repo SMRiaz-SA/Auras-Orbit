@@ -105,6 +105,13 @@ public final class Cs3ProviderRegistry {
             byId.put(providerId, adapter);
             pluginEpochByProviderId.put(providerId, pluginEpoch);
         }
+        for (MediaProvider provider : pluginRuntime.isolatedProviders(profileId)) {
+            String pluginId = provider.owningPluginId();
+            if (!enabled.contains(pluginId) || isPluginCleanupInProgress(pluginId)
+                    || !isProfileSnapshotCurrent(profileId, profileEpoch) || !provider.isRegistrationCurrent()) continue;
+            byId.put(provider.descriptor().id, provider);
+            pluginEpochByProviderId.put(provider.descriptor().id, generationForPlugin(pluginId));
+        }
         if (byId.isEmpty() || !isProfileSnapshotCurrent(profileId, profileEpoch)) {
             return Collections.emptyList();
         }
@@ -285,7 +292,8 @@ public final class Cs3ProviderRegistry {
         CloudStreamExtensionManager.InstalledPlugin installed =
                 extensionManager.getInstalledPlugin(token.pluginId);
         if (installed == null || !isSha256(installed.sha256)
-                || !installed.sha256.equalsIgnoreCase(token.pluginArchiveSha256)) return null;
+                || !installed.sha256.equalsIgnoreCase(token.pluginArchiveSha256)
+                || !token.pluginArchiveSha256.equalsIgnoreCase(pluginRuntime.getLoadedArchiveSha256(token.pluginId))) return null;
 
         long profileEpoch = profileGeneration.get();
         long pluginEpoch = generationForPlugin(token.pluginId);
@@ -501,8 +509,7 @@ public final class Cs3ProviderRegistry {
     }
 
     private String pluginArchiveSha256(String pluginId) {
-        CloudStreamExtensionManager.InstalledPlugin installed = extensionManager.getInstalledPlugin(pluginId);
-        return installed == null || installed.sha256 == null ? "" : installed.sha256;
+        return pluginRuntime.getLoadedArchiveSha256(pluginId);
     }
 
     private static boolean isBlank(String value) {

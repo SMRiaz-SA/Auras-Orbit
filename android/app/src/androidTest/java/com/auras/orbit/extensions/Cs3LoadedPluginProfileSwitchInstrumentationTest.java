@@ -156,6 +156,9 @@ public final class Cs3LoadedPluginProfileSwitchInstrumentationTest {
         fakePlugin.registerExtractorAPI(fakeExtractor);
         transaction.commit();
         seedLoadedPluginHandle(fakePlugin, markerFile, transaction, pluginId);
+        assertEquals("the admitted digest belongs to the loaded runtime handle",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                runtime.getLoadedArchiveSha256(pluginId));
 
         Field barrierField = CS3PluginRuntime.class.getDeclaredField("pluginCleanupBarrier");
         barrierField.setAccessible(true);
@@ -292,6 +295,7 @@ public final class Cs3LoadedPluginProfileSwitchInstrumentationTest {
         assertFalse("the fake registration transaction was rolled back",
                 hostServices.hasOutstandingRegistrations(pluginId));
         assertFalse("the loaded-plugin handle was removed", runtime.isLoaded(pluginId));
+        assertEquals("unloaded archive digest is no longer available", "", runtime.getLoadedArchiveSha256(pluginId));
         assertFalse("the exact fake MainAPI identity was removed from APIHolder",
                 containsIdentity(APIHolder.INSTANCE.getAllProviders(), fakeProvider));
         assertFalse("the exact throwing MainAPI identity was removed from APIHolder",
@@ -463,6 +467,9 @@ public final class Cs3LoadedPluginProfileSwitchInstrumentationTest {
         constructor.setAccessible(true);
         // A null PathClassLoader is sufficient for this in-memory handle and owns no closeable DEX resources.
         Object loaded = constructor.newInstance(plugin, null, file, loadTransaction, null, id);
+        Field admittedDigest = loadedType.getDeclaredField("archiveSha256");
+        admittedDigest.setAccessible(true);
+        admittedDigest.set(loaded, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         Field loadedPluginsField = CS3PluginRuntime.class.getDeclaredField("loadedPlugins");
         loadedPluginsField.setAccessible(true);
         @SuppressWarnings("unchecked") Map<String, Object> loadedPlugins =

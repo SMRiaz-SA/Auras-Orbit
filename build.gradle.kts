@@ -16,6 +16,21 @@ val orbitDesktopJacksonAnnotationsVersion = libs.versions.desktopJacksonAnnotati
 val orbitDesktopJsonVersion = libs.versions.json.get()
 
 subprojects {
+    // The desktop app resolves these versions already. Keep the standalone
+    // library JVM runtime aligned without changing its Android compatibility.
+    if (project.name == "library") {
+        configurations.configureEach {
+            if (name.startsWith("jvm", ignoreCase = true)) {
+                resolutionStrategy.force(
+                    "com.fasterxml.jackson.module:jackson-module-kotlin:${orbitDesktopJacksonVersion}",
+                    "com.fasterxml.jackson.core:jackson-databind:${orbitDesktopJacksonVersion}",
+                    "com.fasterxml.jackson.core:jackson-core:${orbitDesktopJacksonVersion}",
+                    "com.fasterxml.jackson.core:jackson-annotations:${orbitDesktopJacksonAnnotationsVersion}",
+                    "org.json:json:${orbitDesktopJsonVersion}",
+                )
+            }
+        }
+    }
     // Only apply Spotless and desktop Java 21 targets to our custom modules, NEVER to the upstream android-reference
     if (project.name != "library") {
         configurations.configureEach {
