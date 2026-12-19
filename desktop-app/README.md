@@ -2,18 +2,17 @@
 
 Auras Orbit for Windows brings your chosen extensions into a desktop app for discovering titles, playing streams, and keeping a local library and watch progress.
 
-**Latest stable release:** [Windows downloads, version 1.0.0.32](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.32)<br>
+**Latest stable release:** [Windows downloads, version 1.0.0.33](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.33)<br>
 **Supported system:** Windows 10 or 11, 64-bit<br>
-**Downloads:** [Windows installer and portable ZIP](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.32)
+**Downloads:** [Windows installer and portable ZIP](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.33)
 
-**Version 1.0.0.32** introduces an explicit Windows plugin security choice. Isolated mode requires administrator provisioning. Compatibility mode grants extensions access to the current account.
+Version 1.0.0.33 removes the Windows plugin security prompt. Extensions run with the current account's permissions. Install only extensions you trust.
 
 ## Install and get started
 
-1. Download the Windows installer or portable ZIP from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.32).
+1. Download the Windows installer or portable ZIP from [GitHub Releases](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.33).
 2. Run the installer, or extract the portable ZIP and keep its folders together. Start **Auras-Orbit**.
-   On Windows, isolated plugin mode requires administrator provisioning. If you choose compatibility mode, plugins can access your account's files and credentials. You can review this choice in Advanced settings and restart to apply it.
-   The [provisioning guide](tools/strict-worker-provisioning/README.md) describes the administrator workflow and its qualification limits.
+   Windows extensions can access files and network resources available to your account.
 3. Choose or create a local profile.
 4. Open **Extensions**, add a repository you trust, and install the providers you want to use.
 5. Browse Home, Search, or Explore, then save titles to your Library to find them again.
@@ -34,7 +33,7 @@ Orbit does not host or verify provider catalogs, links, or availability. Provide
 
 ## Links
 
-- [Download Orbit for Windows](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.32)
+- [Download Orbit for Windows](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.33)
 - [Main Orbit guide](../README.md) · [Release history](../CHANGELOG.md)
 - [Android guide](../android/README.md)
 - [Report a problem or request a feature](https://github.com/SMRiaz-SA/Auras-Orbit/issues)

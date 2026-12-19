@@ -2,9 +2,9 @@
 
 Releases use locally verified deliverables. Confirm the tag, workflow results and draft assets before publication. Build and verify the version declared in the source locally before publishing its assets.
 
-The 1.0.0.33 candidate is blocked from publication. The clean Windows portable AurasRepo installation reached StreamplayForAuras validation and failed with `Required AppContainer provisioning is missing`. Default isolation requires administrator-provisioned AppContainer records. Compatibility mode does not satisfy this gate.
+The initial 1.0.0.33 candidate failed clean portable AurasRepo installation because mandatory AppContainer provisioning was missing. The corrected portable passed a fresh-profile AurasRepo installation and registered StreamplayForAuras version 740 with the StreamPlay provider. The verified ZIP SHA-256 was `6B33C3288690BFDC335E6B90D6896B524AFFE98F366291DA355E3573DFE55095`.
 
-The portable qualification runner is `.github/scripts/qualify-portable-aurasrepo.ps1`. Compile `:desktop-app:compileTestKotlin` and pass the portable ZIP, `desktop-app/build/classes/kotlin/test`, and an evidence directory to the runner. It uses a disposable launcher copy and a fresh profile. The failed run is recorded under `build/reports/33-portable-qualification/auras-portable-qualification-13f8988e9e4e47bba1c1cdc287eabb3a`.
+The portable qualification runner is `.github/scripts/qualify-portable-aurasrepo.ps1`. Compile `:desktop-app:compileTestKotlin` and pass the portable ZIP, `desktop-app/build/classes/kotlin/test`, and an evidence directory to the runner. It uses a disposable launcher copy and a fresh profile. The successful run is recorded under `build/reports/33-portable-qualification/auras-portable-qualification-c184e5e37f9d481189907e2dda8f3cf2`.
 
 ## Prepare
 

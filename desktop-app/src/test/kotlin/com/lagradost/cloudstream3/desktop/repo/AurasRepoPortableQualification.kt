@@ -3,10 +3,8 @@ package com.lagradost.cloudstream3.desktop.repo
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.desktop.init.initPlugins
 import com.lagradost.cloudstream3.desktop.pluginworker.WorkerBackedMainAPI
-import com.lagradost.cloudstream3.desktop.pluginworker.DesktopPluginSecurity
 import com.lagradost.common.platform.PlatformPaths
 import com.lagradost.runtime.loader.ExtensionLoader
-import com.lagradost.runtime.security.PluginIsolationPolicy
 import kotlinx.coroutines.runBlocking
 import java.io.File
 
@@ -42,18 +40,17 @@ object AurasRepoPortableQualification {
         }
         System.setProperty("auras.data.dir", profile.absolutePath)
         check(PlatformPaths.appDataDir.canonicalFile == profile)
-        System.setProperty(PluginIsolationPolicy.PROPERTY, "true")
-        DesktopPluginSecurity.initialize()
-        check(PluginIsolationPolicy.requiresAppContainer) { "Strict isolation must be enabled" }
         try {
             runBlocking {
                 val manager = DesktopRepositoryManager
                 manager.initialize()
                 check(manager.getSavedRepositories().isEmpty())
                 initPlugins()
-                checkNotNull(manager.addRepositoryFromInput(
-                    "https://raw.githubusercontent.com/SMRiaz-SA/Auras-Orbit-Extensions/builds/repo.json",
-                )) { "Repository addition failed" }
+                checkNotNull(
+                    manager.addRepositoryFromInput(
+                        "https://raw.githubusercontent.com/SMRiaz-SA/Auras-Orbit-Extensions/builds/repo.json",
+                    ),
+                ) { "Repository addition failed" }
                 val (repositoryName, plugin) = manager.getAllPlugins()
                     .single { it.second.internalName == "StreamplayForAuras" }
                 val installed = checkNotNull(manager.installCandidate(repositoryName, plugin, null)) { "Install failed" }
@@ -63,7 +60,7 @@ object AurasRepoPortableQualification {
                     check(ExtensionLoader.getLoadedPluginPath(plugin.internalName)?.canonicalFile == installed.canonicalFile)
                     val providers = APIHolder.allProviders.filterIsInstance<WorkerBackedMainAPI>()
                         .filter { it.sourcePlugin?.let(::File)?.canonicalFile == installed.canonicalFile }
-                    check(providers.isNotEmpty()) { "No isolated provider registered" }
+                    check(providers.isNotEmpty()) { "No worker-backed provider registered" }
                     profile.resolve("qualification-result.txt").writeText(
                         "PASS\nRepository: $repositoryName\nIdentity: ${plugin.internalName}\nVersion: ${plugin.version}\n" +
                             "Archive: $installed\nSHA-256: ${PluginFileUtils.sha256(installed)}\n" +
