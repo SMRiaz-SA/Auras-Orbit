@@ -48,6 +48,7 @@ class TmdbTrailerSelectionTest {
         assertTrue(playerStateHandler.contains("event.data === 3) armCandidateTimeout()"))
         assertTrue(playerStateHandler.contains("event.data === 5 && candidateTimeout === null"))
         assertTrue(html.contains("playerVars:{controls:1, fs:1, playsinline:1, rel:0"))
+        assertTrue(html.contains("iframe:focus { outline: none; }"))
         assertFalse(html.contains("disablekb:1"))
         assertTrue(html.contains("Trailer unavailable. Press Back to return."))
         assertTrue(html.contains("playVideo"))
@@ -56,6 +57,18 @@ class TmdbTrailerSelectionTest {
         assertFalse(html.contains("pauseVideo"))
         assertFalse(html.contains("window.open"))
         assertFalse(html.contains("intent:"))
+    }
+
+    @Test
+    fun televisionUsesOrbitControlsOutsideTheYouTubePlayer() {
+        val html = createYouTubeTrailerEmbedHtml(listOf(
+            trailer("A0000000001", "Trailer", "en", "US")
+        ), television = true)
+        assertTrue(html.contains("controls:0, disablekb:1, fs:0"))
+        assertTrue(html.contains("event.target.getIframe().tabIndex = -1"))
+        assertTrue(html.contains("function orbitTrailerAction(action)"))
+        assertTrue(html.contains("trailerPlayer.pauseVideo()"))
+        assertTrue(html.contains("trailerPlayer.seekTo("))
     }
 
     @Test

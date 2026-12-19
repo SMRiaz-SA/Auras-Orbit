@@ -1,6 +1,6 @@
 package com.auras.orbit.update;
 
-import android.app.Activity;
+import android.content.Context;
 import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
@@ -152,7 +152,7 @@ public final class OrbitAppUpdater {
     }
 
     /** Downloads the selected GitHub release asset, verifies its published digest, and opens the OS installer. */
-    public static void downloadAndInstall(Activity activity, Update update, ProgressListener progress)
+    public static void downloadAndInstall(Context activity, Update update, ProgressListener progress)
             throws Exception {
         if (activity == null || update == null) throw new IllegalArgumentException("An Activity and update are required.");
         Digest digest = Digest.parse(update.digest);
@@ -182,6 +182,7 @@ public final class OrbitAppUpdater {
             }
             if (contentLength > 0L) params.setSize(contentLength);
             sessionId = packageInstaller.createSession(params);
+            OrbitUpdateState.sessionCreated(activity, sessionId);
 
             long transferred = 0L;
             MessageDigest verifier = MessageDigest.getInstance(digest.algorithm);
@@ -218,6 +219,7 @@ public final class OrbitAppUpdater {
                     sessionId, receiverIntent, flags);
             PackageInstaller.Session session = packageInstaller.openSession(sessionId);
             try {
+                OrbitUpdateState.committing(activity, sessionId);
                 session.commit(status.getIntentSender());
             } finally {
                 session.close();

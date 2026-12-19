@@ -20,6 +20,77 @@ import static org.junit.Assert.*;
 
 @RunWith(AndroidJUnit4.class)
 public final class TvDirectionalFocusInstrumentationTest {
+    @Test public void nestedRailHeadingIsReachableAndReturnsToTheSameCard() throws Exception {
+        Instrumentation i = InstrumentationRegistry.getInstrumentation();
+        assertTrue("isolated TV test application required",
+                java.util.Arrays.asList("com.auras.orbit.meta", "com.auras.orbit.queuerender")
+                        .contains(i.getTargetContext().getPackageName()));
+        OrbitShellActivity activity = (OrbitShellActivity) i.startActivitySync(
+                new Intent(i.getTargetContext(), OrbitShellActivity.class)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            Field field = OrbitShellActivity.class.getDeclaredField("tvDirectionalFocus");
+            field.setAccessible(true);
+            TvDirectionalFocusController controller = (TvDirectionalFocusController) field.get(activity);
+            i.runOnMainSync(() -> {
+                LinearLayout root = new LinearLayout(activity);
+                LinearLayout sidebar = new LinearLayout(activity);
+                Button nav = new Button(activity);
+                nav.setTag("nav");
+                nav.setSelected(true);
+                sidebar.addView(nav);
+                root.addView(sidebar, new LinearLayout.LayoutParams(150, -1));
+                LinearLayout content = new LinearLayout(activity);
+                content.setOrientation(LinearLayout.VERTICAL);
+                RecyclerView outer = new RecyclerView(activity);
+                outer.setLayoutManager(new LinearLayoutManager(activity));
+                outer.setAdapter(new RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+                    @Override public int getItemCount() { return 1; }
+                    @Override public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup parent, int type) {
+                        LinearLayout row = new LinearLayout(activity);
+                        row.setOrientation(LinearLayout.VERTICAL);
+                        row.setLayoutParams(new RecyclerView.LayoutParams(-1, 400));
+                        Button heading = new Button(activity);
+                        heading.setTag("view_all");
+                        row.addView(heading, new LinearLayout.LayoutParams(200, 80));
+                        RecyclerView rail = new RecyclerView(activity);
+                        rail.setLayoutManager(new LinearLayoutManager(activity, RecyclerView.HORIZONTAL, false));
+                        rail.setAdapter(new RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+                            @Override public int getItemCount() { return 4; }
+                            @Override public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup p, int t) {
+                                Button card = new Button(activity);
+                                card.setLayoutParams(new RecyclerView.LayoutParams(200, 160));
+                                return new RecyclerView.ViewHolder(card) {};
+                            }
+                            @Override public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
+                                holder.itemView.setTag("card_" + position);
+                            }
+                        });
+                        row.addView(rail, new LinearLayout.LayoutParams(-1, 220));
+                        return new RecyclerView.ViewHolder(row) {};
+                    }
+                    @Override public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {}
+                });
+                content.addView(outer, new LinearLayout.LayoutParams(-1, -1));
+                root.addView(content, new LinearLayout.LayoutParams(0, -1, 1));
+                activity.setContentView(root);
+                controller.mount(root, sidebar, content, outer);
+            });
+            i.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+            i.waitForIdleSync();
+            i.runOnMainSync(() -> {
+                View card = activity.getWindow().getDecorView().findViewWithTag("card_1");
+                assertNotNull(card);
+                assertTrue(card.requestFocus());
+            });
+            awaitFocus(i, activity, "card_1");
+            press(i, activity, KeyEvent.KEYCODE_DPAD_UP, "view_all");
+            press(i, activity, KeyEvent.KEYCODE_DPAD_DOWN, "card_1");
+        } finally {
+            i.runOnMainSync(activity::finish);
+        }
+    }
+
     @Test public void remoteVerticalAnchorSurvivesShortAndVirtualizedRows() throws Exception {
         Instrumentation i = InstrumentationRegistry.getInstrumentation();
         assertTrue("isolated debug or queue-render application required",

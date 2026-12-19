@@ -32,6 +32,7 @@ public final class TvHomeIntegration {
         Thread t = new Thread(r, "orbit-tv-home"); t.setDaemon(true); return t;
     });
     private static ScheduledFuture<?> pending;
+    private static final Object FEATURED_LOCK = new Object();
     private static ScheduledFuture<?> reconciliationRetry;
     private static int reconciliationAttempts;
     // Accessed only on WORKER, which serializes channel reconciliation.
@@ -196,6 +197,8 @@ public final class TvHomeIntegration {
     }
     public static void captureFeatured(Context c, String p, List<Featured> items) {
         if (!enabled(c,p,true) || items == null || !currentProfile(c,p)) return;
+        synchronized (FEATURED_LOCK) {
+        JSONArray previous = featured(c,p);
         JSONArray out = new JSONArray();
         Set<String> seen = new HashSet<>();
         for (Featured f : items) {
@@ -216,6 +219,14 @@ public final class TvHomeIntegration {
                         com.auras.orbit.artwork.ArtworkRepository.Role.BACKDROP,f.backdropAuth.headers,f.backdropAuth.origin));
                 j.put("logo",TvHomeArtwork.captureReference(c,p,f.provider,f.logo,
                         com.auras.orbit.artwork.ArtworkRepository.Role.LOGO,f.logoAuth.headers,f.logoAuth.origin));
+                // A later lightweight Home response must not discard artwork obtained
+                // from a validated detail response for this same title.
+                JSONObject old = featuredEntry(previous,j.optString("key"),t.detailUrl);
+                if(old!=null) {
+                    for(String field:new String[]{"backdrop","logo"})
+                        if(j.optString(field).isEmpty()&&!old.optString(field).isEmpty())
+                            j.put(field,old.optString(field));
+                }
                 j.put("year",t.year);
                 if(t.overview!=null&&!t.overview.trim().isEmpty())
                     j.put("description",t.overview.substring(0,Math.min(240,t.overview.length())));
@@ -227,6 +238,75 @@ public final class TvHomeIntegration {
         String data = out.toString();
         if (!data.equals(prefs(c).getString("items:"+p,"[]"))) {
             prefs(c).edit().putString("items:"+p,data).apply(); schedule(c);
+        }
+        }
+        restoreFeaturedEnrichment(c.getApplicationContext(),p);
+    }
+    private static JSONObject featuredEntry(JSONArray items,String key,String detail) {
+        for(int i=0;i<items.length();i++) {
+            JSONObject item=items.optJSONObject(i);
+            if(item!=null && key.equals(item.optString("key")) && detail.equals(item.optString("detail")))
+                return item;
+        }
+        return null;
+    }
+    static boolean needsFeaturedEnrichment(Context c,String profile,String provider,MediaItem seed) {
+        if(seed==null||!enabled(c,profile,true)||!currentProfile(c,profile))return false;
+        String k=key(c,profile,"featured",provider,seed.stableId,"");
+        JSONObject item=featuredEntry(featured(c,profile),k,seed.detailUrl);
+        if(item==null||dismissed(c,k))return false;
+        String backdrop=item.optString("backdrop"),logo=item.optString("logo");
+        return backdrop.isEmpty()||TvHomeArtwork.needsReferenceRefresh(c,profile,provider,backdrop)
+                ||logo.isEmpty()||TvHomeArtwork.needsReferenceRefresh(c,profile,provider,logo);
+    }
+    /** Restore missing launcher artwork without requiring the Home screen to be open. */
+    private static void restoreFeaturedEnrichment(Context c,String profile) {
+        if(profile==null||!enabled(c,profile,true)||!currentProfile(c,profile))return;
+        JSONArray items=featured(c,profile);
+        List<Featured> cards=new ArrayList<>();
+        for(int i=0;i<items.length()&&cards.size()<8;i++) {
+            JSONObject item=items.optJSONObject(i);
+            if(item==null||dismissed(c,item.optString("key")))continue;
+            try {
+                MediaItem seed=new MediaItem(item.getString("id"),item.getString("title"),
+                        MediaKind.valueOf(item.getString("kind")),item.getString("detail"),
+                        "","", "");
+                String provider=item.getString("provider");
+                if(needsFeaturedEnrichment(c,profile,provider,seed))
+                    cards.add(new Featured(provider,seed,"",item.optString("poster"),item.optString("logo")));
+            } catch(JSONException|IllegalArgumentException ignored) {}
+        }
+        if(!cards.isEmpty())TvHomeFeaturedEnricher.enrich(c,profile,cards);
+    }
+    /** Accept display artwork only for an unchanged, currently authorized featured title. */
+    public static void applyEnrichedFeatured(Context c,String p,String provider,
+            MediaItem seed,MediaItem details) {
+        synchronized (FEATURED_LOCK) {
+        if(seed==null||details==null||provider==null||!currentProfile(c,p)||!enabled(c,p,true)
+                ||!seed.stableId.equals(details.stableId)||!seed.detailUrl.equals(details.detailUrl)
+                ||!com.auras.orbit.providers.ProviderDetailsKindCompatibility.isCompatible(seed.kind,details.kind))
+            return;
+        JSONArray items=featured(c,p);
+        String k=key(c,p,"featured",provider,seed.stableId,"");
+        if(dismissed(c,k))return;
+        JSONObject item=featuredEntry(items,k,seed.detailUrl);
+        if(item==null||!seed.kind.name().equals(item.optString("kind")))return;
+        boolean changed=false;
+        try {
+            if(item.optString("backdrop").isEmpty()||TvHomeArtwork.needsReferenceRefresh(
+                    c,p,provider,item.optString("backdrop"))) {
+                String ref=TvHomeArtwork.captureReference(c,p,provider,details.backgroundPosterUrl,
+                        com.auras.orbit.artwork.ArtworkRepository.Role.BACKDROP,details.posterHeaders,details.posterUrl);
+                if(!ref.isEmpty()){item.put("backdrop",ref);changed=true;}
+            }
+            if(item.optString("logo").isEmpty()||TvHomeArtwork.needsReferenceRefresh(
+                    c,p,provider,item.optString("logo"))) {
+                String ref=TvHomeArtwork.captureReference(c,p,provider,details.logoUrl,
+                        com.auras.orbit.artwork.ArtworkRepository.Role.LOGO,details.posterHeaders,details.posterUrl);
+                if(!ref.isEmpty()){item.put("logo",ref);changed=true;}
+            }
+            if(changed) {prefs(c).edit().putString("items:"+p,items.toString()).apply();schedule(c);}
+        } catch(JSONException ignored) {}
         }
     }
     public static Featured resolveFeatured(Context c, String p, String k) {
@@ -274,12 +354,26 @@ public final class TvHomeIntegration {
     public static synchronized void schedule(Context context) {
         if (!supported(context)) return;
         Context c=context.getApplicationContext();
+        // The immediate worker keeps playback updates responsive. A system job
+        // survives ordinary process death while that work is pending.
+        if (prefs(c).getBoolean("published",false) || prefs(c).getAll().entrySet().stream()
+                .anyMatch(e -> (e.getKey().startsWith("watch:") || e.getKey().startsWith("featured:"))
+                        && Boolean.TRUE.equals(e.getValue()))) {
+            TvHomePublishJob.schedule(c);
+        }
         // Coalesce without pushing the deadline out during sustained progress saves.
         if(pending!=null && !pending.isDone()) return;
         pending=WORKER.schedule(() -> {
             synchronized(TvHomeIntegration.class){pending=null;}
             sync(c);
         },500,TimeUnit.MILLISECONDS);
+    }
+    static void reconcileFromJob(Context context,java.util.function.Consumer<Boolean> finished) {
+        Context c=context.getApplicationContext();
+        WORKER.execute(() -> {
+            boolean complete=false;
+            try { complete=sync(c); } finally { finished.accept(complete); }
+        });
     }
 
     private static ScheduledFuture<?> artworkRetry;
@@ -579,6 +673,23 @@ public final class TvHomeIntegration {
     private static void requireEmpty(Context c,Uri uri) {
         if(!rows(c,uri).isEmpty()) throw new IllegalStateException("TV cleanup not confirmed");
     }
+    /** Only return fixed, app-owned codes. Provider exception messages can contain URLs. */
+    private static String failureCode(Throwable error) {
+        if(error instanceof SecurityException)return "permission";
+        if(error.getClass()==IllegalStateException.class && error.getMessage()!=null) {
+            switch(error.getMessage()) {
+                case "TV provider unavailable": return "provider-unavailable";
+                case "TV row unavailable": return "readback-unavailable";
+                case "TV insert unconfirmed": return "insert-unconfirmed";
+                case "TV inserted row ownership unconfirmed": return "ownership-unconfirmed";
+                case "TV row reconciliation unconfirmed": return "readback-mismatch";
+                case "TV row missing after reconciliation": return "row-missing";
+                case "TV profile changed": return "profile-changed";
+                case "TV reconciliation not confirmed": return "reconciliation-unconfirmed";
+            }
+        }
+        return error.getClass().getSimpleName();
+    }
     private static Set<Uri> committedArtworkUris(Context c){
         Set<Uri> result=new HashSet<>();
         for(Uri table:new Uri[]{WATCH,PREVIEW}){
@@ -596,9 +707,10 @@ public final class TvHomeIntegration {
         }
         return result;
     }
-    private static void sync(Context c) {
+    private static boolean sync(Context c) {
+        String stage="startup";
         try {
-            if(!(c instanceof OrbitApplication))return;
+            if(!(c instanceof OrbitApplication))return false;
             OrbitApplication a=(OrbitApplication)c;
             if(a.isArchiveRecoveryBlocked()){
                 if(prefs(c).getBoolean("published",false)
@@ -616,19 +728,21 @@ public final class TvHomeIntegration {
                     prefs(c).edit().putBoolean("legacyCleanupChecked",true).apply();
                     clearReconciliationRetry();
                 }
-                return;
+                return true;
             }
             Profile p=a.getLocalProfileStore().getActiveProfile();
             String profile=p==null?null:p.id;
             boolean watchEnabled=enabled(c,profile,false);
             boolean show=enabled(c,profile,true);
             boolean anyEnabled=watchEnabled||show;
+            if(show)restoreFeaturedEnrichment(c,profile);
             if(!anyEnabled && !prefs(c).getBoolean("published",false)
-                    && prefs(c).getBoolean("legacyCleanupChecked",false)) return;
+                    && prefs(c).getBoolean("legacyCleanupChecked",false)) return true;
             // Potentially published state survives opt-out and failed cleanup.
             if(!prefs(c).edit().putBoolean("published",true).commit())
                 throw new IllegalStateException("Could not persist launcher publication state");
             setBootReconciliation(c,true);
+            stage="artwork-prepare";
             TvHomeArtwork.prepareProfile(c,anyEnabled?profile:null);
             TvHomeArtwork.begin(c);
             Map<String,ContentValues> watch=new LinkedHashMap<>(), preview=new LinkedHashMap<>();
@@ -673,7 +787,8 @@ public final class TvHomeIntegration {
                     if(watch.size()>=5) break;
                 }
             }
-            if(!currentProfile(c,profile)){schedule(c);return;}
+            if(!currentProfile(c,profile)){schedule(c);return false;}
+            stage="watch-reconcile";
             boolean watchConfirmed=false;
             try{
                 reconcile(c,WATCH,watch,profile,true,watchEnabled);
@@ -682,18 +797,19 @@ public final class TvHomeIntegration {
                         ?"No eligible continuation":"Published "+watch.size()+" to TV provider; launcher display unverified";
             }catch(SecurityException denied){
                 watchStatus="TV provider permission denied";
-                Log.w("OrbitTvHome","Watch Next permission denied");
+                Log.w("OrbitTvHome","Watch Next stage=permission error="+denied.getClass().getSimpleName());
             }catch(RuntimeException unavailable){
                 watchStatus="TV provider publication unconfirmed";
-                Log.w("OrbitTvHome","Watch Next reconciliation unavailable");
+                Log.w("OrbitTvHome","Watch Next stage=reconcile error="+failureCode(unavailable));
             }
-            if(!currentProfile(c,profile)||enabled(c,profile,true)!=show){schedule(c);return;}
+            if(!currentProfile(c,profile)||enabled(c,profile,true)!=show){schedule(c);return false;}
+            stage="channel";
             long channel;
             boolean channelCleanupConfirmed=true;
             if(show) {
                 try { channel=channel(c,true); }
                 catch(Exception e) {
-                    Log.w("OrbitTvHome","Channel publication unavailable: "+e.getClass().getSimpleName());
+                    Log.w("OrbitTvHome","Channel stage=reconcile error="+failureCode(e));
                     channel=-1;
                 }
             }
@@ -718,7 +834,7 @@ public final class TvHomeIntegration {
                     v.put("channel_id",channel); v.put("weight",8-i); preview.put(k,v);
                 }
             }
-            if(!currentProfile(c,profile)){schedule(c);return;}
+            if(!currentProfile(c,profile)){schedule(c);return false;}
             if(show && channel<0) {
                 // A failed lookup or unverified insertion is not an empty catalogue.
                 // Retain only currently authorised keys; old-profile and dismissed rows
@@ -733,26 +849,28 @@ public final class TvHomeIntegration {
                     if(k.equals(expected) && !dismissed(c,k)) authorised.add(k);
                 }
                 for(Row row:rows(c,PREVIEW)) {
-                    if(!currentProfile(c,profile)||!enabled(c,profile,true)){schedule(c);return;}
+                    if(!currentProfile(c,profile)||!enabled(c,profile,true)){schedule(c);return false;}
                     if(authorised.contains(row.key)) TvHomeArtwork.retainDisplayed(row.key);
                     else c.getContentResolver().delete(ContentUris.withAppendedId(PREVIEW,row.id),null,null);
                 }
                 // Verify that stale-profile rows did not survive the removal attempt.
                 for(Row row:rows(c,PREVIEW)) {
-                    if(!currentProfile(c,profile)||!enabled(c,profile,true)){schedule(c);return;}
+                    if(!currentProfile(c,profile)||!enabled(c,profile,true)){schedule(c);return false;}
                     if(!authorised.contains(row.key)) throw new IllegalStateException("Stale preview cleanup not confirmed");
                 }
-                if(!currentProfile(c,profile)||!enabled(c,profile,true)){schedule(c);return;}
+                if(!currentProfile(c,profile)||!enabled(c,profile,true)){schedule(c);return false;}
                 if(watchConfirmed)TvHomeArtwork.end(c,committedArtworkUris(c));
                 retryReconciliation(c);
-                return;
+                return false;
             }
+            stage="preview-reconcile";
             reconcile(c,PREVIEW,preview,profile,true,show);
             if(!show) requireEmpty(c,PREVIEW);
             if(!enabled(c,profile,false)) requireEmpty(c,WATCH);
             if(!channelCleanupConfirmed || !watchConfirmed || !currentProfile(c,profile)
                     || enabled(c,profile,false)!=watchEnabled || enabled(c,profile,true)!=show)
                 throw new IllegalStateException("TV reconciliation not confirmed");
+            stage="artwork-commit";
             TvHomeArtwork.end(c,committedArtworkUris(c));
             prunePreferences(c,a.getLocalProfileStore().getProfiles());
             if(!prefs(c).edit().putBoolean("legacyCleanupChecked",true)
@@ -760,9 +878,11 @@ public final class TvHomeIntegration {
                 throw new IllegalStateException("Could not persist verified launcher state");
             setBootReconciliation(c,anyEnabled);
             clearReconciliationRetry();
+            return true;
         } catch(Exception e) {
-            Log.w("OrbitTvHome","Launcher publication unavailable: "+e.getClass().getSimpleName());
+            Log.w("OrbitTvHome","Launcher stage="+stage+" error="+failureCode(e));
             retryReconciliation(c);
+            return false;
         }
     }
     private static void prunePreferences(Context c,List<Profile> profiles){

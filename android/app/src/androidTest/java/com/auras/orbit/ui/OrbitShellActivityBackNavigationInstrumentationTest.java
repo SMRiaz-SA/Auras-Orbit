@@ -3,6 +3,7 @@ package com.auras.orbit.ui;
 import android.app.Instrumentation;
 import android.app.Activity;
 import android.app.Application;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -26,6 +27,7 @@ import com.auras.orbit.navigation.ShellRoute;
 import com.auras.orbit.navigation.ShellState;
 import com.auras.orbit.profile.LocalProfileStore;
 import com.auras.orbit.profile.LocalProfileStore.Profile;
+import com.auras.orbit.update.OrbitUpdateState;
 
 import org.junit.After;
 import org.junit.Before;
@@ -147,6 +149,53 @@ public final class OrbitShellActivityBackNavigationInstrumentationTest {
         assertEquals("Back from Search must select the Home route", ShellRoute.HOME, currentRoute());
         assertNotNull("Home navigation must be present after Back", findTag("nav_HOME"));
         assertTvFocusReturnsTo("home_header_sources");
+    }
+
+    @Test public void televisionHomeRootAsksBeforeExiting() {
+        Assume.assumeTrue("exit confirmation applies on Android TV", isTelevision());
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+        awaitUi("exit confirmation", () -> {
+            AlertDialog dialog = readObjectField("exitConfirmation", AlertDialog.class);
+            return dialog != null && dialog.isShowing();
+        });
+        assertFalse("Home Back must keep Orbit running until confirmed", activity.isFinishing());
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+        awaitUi("dismissed exit confirmation",
+                () -> readObjectField("exitConfirmation", AlertDialog.class) == null);
+        assertEquals(ShellRoute.HOME, currentRoute());
+        assertFalse("Dismissing exit must keep Orbit running", activity.isFinishing());
+    }
+
+    @Test public void televisionUpdateShowsProgressAndFailureInDialog() {
+        Assume.assumeTrue("TV update dialog", isTelevision());
+        assertTrue("start a simulated update", OrbitUpdateState.begin(target, Long.MAX_VALUE, "test"));
+        try {
+            OrbitUpdateState.progress(target, 45);
+            awaitUi("update progress dialog", () -> {
+                AlertDialog dialog = readObjectField("updateProgressDialog", AlertDialog.class);
+                return dialog != null && dialog.isShowing();
+            });
+            assertTrue(OrbitUpdateState.status(target).contains("45%"));
+            AlertDialog progressDialog = readObjectField("updateProgressDialog", AlertDialog.class);
+            instrumentation.runOnMainSync(() -> assertTrue(
+                    progressDialog.<TextView>findViewById(android.R.id.message).getText().toString().contains("45%")));
+            OrbitUpdateState.workerFinished(target, new java.io.IOException("Test download failed"));
+            awaitUi("failure in update dialog", () -> {
+                AlertDialog dialog = readObjectField("updateProgressDialog", AlertDialog.class);
+                return dialog != null && dialog.isShowing()
+                        && "Done".contentEquals(dialog.getButton(AlertDialog.BUTTON_POSITIVE).getText());
+            });
+            assertTrue(OrbitUpdateState.status(target).contains("Test download failed"));
+            AlertDialog dialog = readObjectField("updateProgressDialog", AlertDialog.class);
+            instrumentation.runOnMainSync(() -> {
+                assertTrue(dialog.<TextView>findViewById(android.R.id.message).getText().toString()
+                        .contains("Test download failed"));
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            });
+        } finally {
+            OrbitUpdateState.workerFinished(target, null);
+            OrbitUpdateState.clearResult(target);
+        }
     }
 
     @Test public void pendingHomeFocusSurvivesProviderRekeyButExpiresWhenItsContextChanges() {
@@ -465,7 +514,7 @@ public final class OrbitShellActivityBackNavigationInstrumentationTest {
 
     private void prepareDisposableQueueRenderProfile() {
         assertEquals("back-navigation coverage must target the disposable QueueRender package",
-                "com.auras.orbit.meta", target.getPackageName());
+                "com.auras.orbit.queuerender", target.getPackageName());
         assertFalse("the CS3 canary gate must remain disabled", BuildConfig.CS3_CANARY_BUILD);
         assertTrue("the QueueRender target must expose its OrbitApplication instance",
                 target.getApplicationContext() instanceof OrbitApplication);

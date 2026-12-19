@@ -438,6 +438,21 @@ tasks.register<JavaExec>("verifyBrowserWorkerIntegration") {
     }
 }
 
+/** Opt-in native browser validation through a long portable installation path. */
+tasks.register<JavaExec>("verifyLongPathPluginInstall") {
+    group = "verification"
+    dependsOn("testClasses", prepareRuntimeResources)
+    mainClass.set("com.lagradost.cloudstream3.desktop.repo.LongPathPluginInstallProof")
+    classpath = sourceSets["test"].runtimeClasspath
+    val binaries =
+        providers.gradleProperty("inlineBrowserHostDirectory").orElse(
+            layout.buildDirectory.dir("generated/appResources/windows/plugin-browser").map { it.asFile.absolutePath },
+        )
+    doFirst {
+        args(file(binaries.get()).absolutePath)
+    }
+}
+
 tasks.register<JavaExec>("verifyOriginalPluginBootstrap") {
     group = "verification"
     dependsOn("testClasses")
@@ -547,5 +562,5 @@ tasks.register("verifyDesktopRuntime") {
     description = "Verifies desktop plugin/browser contracts, shared data and crash recovery using local fixtures."
     dependsOn(verifyNativePluginRuntime)
     dependsOn(browserVerificationTasks)
-    dependsOn("verifyPluginCrashRecovery", "verifySharedDataConsistency")
+    dependsOn("verifyPluginCrashRecovery", "verifySharedDataConsistency", "verifyLongPathPluginInstall")
 }

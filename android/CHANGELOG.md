@@ -4,6 +4,24 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
+## [1.0.0.32](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.32) — 2026-12-19
+
+- Android TV: recover missing featured title logos even when backgrounds are already available.
+
+- Android TV: show app update installation status and confirm before exiting from Home.
+
+- Android TV: recover missing featured backgrounds independently of the Home screen and retry launcher publication after process interruption.
+
+- Android TV: compact trailer controls to match the title-page button styling.
+
+- Android TV: use teal Orbit controls below YouTube trailers for remote playback and seeking.
+
+- Android TV: remove the extra outer focus highlight around YouTube trailers.
+
+- Android TV: keep Up and Down within the active navigation pane and make title-page controls reachable from the header.
+
+- Android TV: keep the title-page focus underline within the Back button.
+
 ## [1.0.0.31](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.31) — 2026-12-19
 
 - Android TV: update the provider name below playback controls when a link fails over to another provider.

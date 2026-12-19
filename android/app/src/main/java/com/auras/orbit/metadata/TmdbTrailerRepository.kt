@@ -180,6 +180,7 @@ private val HTTPS_APP_ORIGIN_HOST = Regex("[A-Za-z0-9.-]+")
 fun createYouTubeTrailerEmbedHtml(
     videos: List<TmdbTrailerVideo>,
     pageBaseOrigin: String = YOUTUBE_TRAILER_PAGE_BASE_ORIGIN,
+    television: Boolean = false,
 ): String {
     val ids = videos.asSequence()
         .mapNotNull { video -> video.key.takeIf(YOUTUBE_TRAILER_KEY::matches) }
@@ -196,6 +197,8 @@ fun createYouTubeTrailerEmbedHtml(
             <html><head><meta name="viewport" content="width=device-width, initial-scale=1">
             <style>
               html, body, #player { width:100%; height:100%; margin:0; background:#050709; }
+              /* The embedded player provides focus indicators for its controls. */
+              iframe:focus { outline: none; }
               #unavailable { display:none; position:absolute; inset:0; color:#f3f4f1;
                 background:#050709; align-items:center; justify-content:center;
                 text-align:center; font:24px sans-serif; }
@@ -211,6 +214,18 @@ fun createYouTubeTrailerEmbedHtml(
               let candidateFallbackPending = false;
               let playerStartupTimeout = null;
               let candidateTimeout = null;
+              ${if (television) """
+              function orbitTrailerAction(action) {
+                if (!trailerPlayerReady || trailerUnavailable || !trailerPlayer) return;
+                if (action === 'toggle') {
+                  if (trailerPlayer.getPlayerState() === 1) trailerPlayer.pauseVideo();
+                  else trailerPlayer.playVideo();
+                } else if (action === 'back' || action === 'forward') {
+                  const time = trailerPlayer.getCurrentTime();
+                  trailerPlayer.seekTo(Math.max(0, time + (action === 'back' ? -10 : 10)), true);
+                }
+              }
+              """ else ""}
               function clearPlayerStartupTimeout() {
                 if (playerStartupTimeout !== null) window.clearTimeout(playerStartupTimeout);
                 playerStartupTimeout = null;
@@ -266,6 +281,7 @@ fun createYouTubeTrailerEmbedHtml(
               }
               function onPlayerReady(event) {
                 if (trailerUnavailable) return;
+                ${if (television) "event.target.getIframe().tabIndex = -1;" else ""}
                 clearPlayerStartupTimeout();
                 trailerPlayerReady = true;
                 if (candidateFallbackPending) {
@@ -293,7 +309,7 @@ fun createYouTubeTrailerEmbedHtml(
                 trailerPlayer = new YT.Player('player', {
                   width:'100%', height:'100%', host:'https://www.youtube-nocookie.com',
                   videoId:trailerIds[0],
-                  playerVars:{controls:1, fs:1, playsinline:1, rel:0,
+                  playerVars:{controls:${if (television) "0, disablekb:1, fs:0" else "1, fs:1"}, playsinline:1, rel:0,
                     origin:'$playerOrigin'},
                   events:{onReady:onPlayerReady, onError:onPlayerError,
                     onStateChange:onPlayerStateChange}

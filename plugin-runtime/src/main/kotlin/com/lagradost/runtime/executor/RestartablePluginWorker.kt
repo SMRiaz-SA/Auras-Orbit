@@ -21,6 +21,7 @@ class RestartablePluginWorker(
     private val maxStderrBytes: Int = 256 * 1024,
     private val workerKey: String = "default",
     private val sessionAccessFactory: () -> PluginWorkerSessionAccess? = { null },
+    private val sessionCommand: ((PluginWorkerSessionAccess?) -> List<String>)? = null,
 ) : Closeable {
     private val requestLock = Mutex()
     private val currentSession = AtomicReference<PluginWorkerSession?>()
@@ -102,7 +103,7 @@ class RestartablePluginWorker(
         val access = sessionAccessFactory()
         val replacement = try {
             PluginWorkerSession.launch(
-                command = command(),
+                command = sessionCommand?.invoke(access) ?: command(),
                 workingDirectory = workingDirectory,
                 environment = environment,
                 maxResponseBytes = maxResponseBytes,

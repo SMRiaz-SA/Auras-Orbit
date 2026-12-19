@@ -37,6 +37,20 @@ internal object WindowsTrustedLauncher {
         val path = launcher.toPath().toAbsolutePath()
         require(path == path.normalize() && path.root != null) { "Invalid trusted launcher path" }
         if (pinned.containsKey(path.toString())) return
+        pinned[path.toString()] = openPinned(path)
+    }
+
+    fun <T> withPinned(file: File, operation: () -> T): T {
+        val handles = openPinned(file.toPath().toAbsolutePath())
+        return try {
+            operation()
+        } finally {
+            handles.asReversed().forEach { Kernel32.INSTANCE.CloseHandle(it) }
+        }
+    }
+
+    private fun openPinned(path: java.nio.file.Path): List<WinNT.HANDLE> {
+        require(path == path.normalize() && path.root != null) { "Invalid trusted launcher path" }
         val components = generateSequence(path) { it.parent }.toList().asReversed()
         val handles = mutableListOf<WinNT.HANDLE>()
         try {
@@ -79,7 +93,7 @@ internal object WindowsTrustedLauncher {
                     }
                 }
             }
-            pinned[path.toString()] = handles
+            return handles
         } catch (failure: Throwable) {
             handles.asReversed().forEach { Kernel32.INSTANCE.CloseHandle(it) }
             throw failure

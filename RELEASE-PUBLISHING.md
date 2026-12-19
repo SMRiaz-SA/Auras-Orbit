@@ -1,6 +1,6 @@
 # Release publishing guide
 
-The published baseline is 1.0.0.31. Build and verify the version declared in the source locally before publishing its assets.
+The 1.0.0.32 release uses locally verified deliverables. Confirm the tag, workflow results and draft assets before publication. Build and verify the version declared in the source locally before publishing its assets.
 
 ## Prepare
 
@@ -11,7 +11,7 @@ The published baseline is 1.0.0.31. Build and verify the version declared in the
 
 ## Publish the locally verified assets
 
-After separate authorization, create a draft for the existing version tag with `gh release create <version-tag> --draft --verify-tag`. Upload the reviewed files with `gh release upload <version-tag> <files>`. The local deliverables output directory is `desktop-app/build/outputs`. For version `<version>`, the expected files are
+After separate authorization, create a draft for the existing version tag with `gh release create <version-tag> --draft --verify-tag`. Upload the reviewed files with `gh release upload <version-tag> <files>`. The reviewed release bundle is in `local-releases/1.0.0.32-reconciled`. The build script writes to `desktop-app/build/outputs`. For version `<version>`, the expected files are
 
 - `Auras-Orbit-Setup.exe`
 - `Auras-Orbit-Portable-<version>.zip`

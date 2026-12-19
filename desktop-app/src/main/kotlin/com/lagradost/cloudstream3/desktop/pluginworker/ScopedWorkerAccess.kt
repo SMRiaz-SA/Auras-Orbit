@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap
 internal class ScopedWorkerAccess private constructor(
     private val source: String,
     private val broker: ScopedPluginHttpBroker,
+    val scope: WindowsPluginIsolationProvision.Scope,
 ) : PluginWorkerSessionAccess {
     init {
         active[broker.capability] = this
@@ -32,7 +33,7 @@ internal class ScopedWorkerAccess private constructor(
             if (!WindowsPluginIsolationProvision.required) return null
             val scope = requireNotNull(WindowsPluginIsolationProvision.resolve(plugin, profile))
             val origins = WindowsPluginIsolationProvision.approvedOrigins(scope)
-            return ScopedWorkerAccess(plugin.canonicalPath, ScopedPluginHttpBroker(origins))
+            return ScopedWorkerAccess(plugin.canonicalPath, ScopedPluginHttpBroker(origins), scope)
         }
 
         fun handle(source: String, request: JsonNode): JsonNode {

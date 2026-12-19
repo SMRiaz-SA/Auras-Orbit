@@ -132,6 +132,7 @@ import com.auras.orbit.stremio.StremioMediaProvider;
 import com.auras.orbit.stremio.StremioModels;
 import com.auras.orbit.stremio.StremioProviderConfigurationFingerprint;
 import com.auras.orbit.update.OrbitAppUpdater;
+import com.auras.orbit.update.OrbitUpdateState;
 import com.auras.orbit.providers.AttributedHomeSection;
 import com.auras.orbit.providers.AttributedHomePage;
 import com.auras.orbit.providers.HomePage;
@@ -626,7 +627,11 @@ public final class OrbitShellActivity extends Activity implements
     private CloudStreamExtensionManager.PluginInfo updateOperationFocusTarget;
     private CloudStreamExtensionManager.InstalledPlugin pendingLocalPluginUpdate;
     private boolean appUpdateCheckRunning;
-    private boolean appUpdateInstallRunning;
+    private final Runnable updateStateListener = this::refreshAppUpdateState;
+    private AlertDialog exitConfirmation;
+    private AlertDialog updateProgressDialog;
+    private boolean updateUiResumed;
+    private boolean updateProgressHidden;
     private boolean tmdbKeyOperationBusy;
     private String tmdbKeyOperationLabel;
     private int appUpdateLastRenderedPercent = -1;
@@ -941,7 +946,6 @@ public final class OrbitShellActivity extends Activity implements
             new HomeFeaturedMetadataCache();
     private final Map<HomeFeaturedMetadataPrefetchKey, HomeFeaturedMetadataPrefetch>
             homeFeaturedMetadataPrefetches = new LinkedHashMap<>();
-    private final Set<HomeFeaturedMetadataPrefetchKey> nativeFeaturedMetadataAttempts = new HashSet<>();
     private final Map<String, OrbitApplication.ProviderCatalogCardDisplay>
             providerCatalogCardRecords = new HashMap<>();
     private final Set<String> providerCatalogCardChecks = new HashSet<>();
@@ -1595,6 +1599,8 @@ public final class OrbitShellActivity extends Activity implements
     @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     protected void onResume() {
         super.onResume();
+        updateUiResumed = true;
+        OrbitUpdateState.attach(this, updateStateListener);
         if (isTelevision) com.auras.orbit.tvhome.TvHomeIntegration.shellForeground(this,true);
         startMetaFrameObservation();
         int requestedReturnOrientation = OrbitPlayerActivity.consumeShellReturnOrientation();
@@ -1674,6 +1680,12 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     @Override protected void onPause() {
+        updateUiResumed = false;
+        OrbitUpdateState.detach(this);
+        if (updateProgressDialog != null) {
+            updateProgressDialog.dismiss();
+            updateProgressDialog = null;
+        }
         if (isTelevision) com.auras.orbit.tvhome.TvHomeIntegration.shellForeground(this,false);
         super.onPause();
     }
@@ -2127,6 +2139,11 @@ public final class OrbitShellActivity extends Activity implements
             clearHomeQuickSearchAndReturnHome();
             return;
         }
+        if (shellState.getRoute() == ShellRoute.HOME && !TextUtils.isEmpty(selectedHomeList)) {
+            selectedHomeList = null;
+            render();
+            return;
+        }
         if (shellState.getRoute() != ShellRoute.HOME) {
             cancelProviderUiOperationsPreservingHomeFeed();
             clearHomeQuickSearchState();
@@ -2136,6 +2153,17 @@ public final class OrbitShellActivity extends Activity implements
             showingDownloadQueue = false;
             pendingFocusTag = isTelevision ? televisionRouteEntryFocusTag() : "nav_HOME";
             render();
+            return;
+        }
+        if (isTelevision) {
+            if (exitConfirmation != null && exitConfirmation.isShowing()) return;
+            exitConfirmation = new AlertDialog.Builder(this)
+                    .setTitle("Exit Auras Orbit?")
+                    .setMessage("Do you want to close Orbit?")
+                    .setNegativeButton("Stay", null)
+                    .setPositiveButton("Exit", (dialog, which) -> finish())
+                    .show();
+            exitConfirmation.setOnDismissListener(dialog -> exitConfirmation = null);
             return;
         }
         super.onBackPressed();
@@ -3940,13 +3968,18 @@ public final class OrbitShellActivity extends Activity implements
         back.setPadding(dp(9), 0, dp(9), 0);
         View underline = createFocusUnderline();
         addFocusLift(back, 1.04f, underline);
+        int height = dp(televisionHeaderActionHeightDp());
+        int width = (int) Math.ceil(android.text.Layout.getDesiredWidth(back.getText(), back.getPaint()))
+                + back.getPaddingLeft() + back.getPaddingRight()
+                + (back.getCompoundDrawablesRelative()[0] != null ? dp(9) + dp(6) : 0) + dp(2);
+        underline.setTranslationZ(dp(16));
         FrameLayout control = new FrameLayout(this);
         control.addView(back, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         control.addView(underline, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(3), Gravity.BOTTOM));
         header.addView(control, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(televisionHeaderActionHeightDp())));
+                width, height));
     }
 
     private LinearLayout createTelevisionHeader(Profile profile) {
@@ -5576,10 +5609,9 @@ public final class OrbitShellActivity extends Activity implements
                 || !isCurrentHomeFeaturedSelection(state.profileId, state.selectionKey,
                         state.uiGeneration)) return;
 
-        boolean nativeCards=isTelevision && com.auras.orbit.tvhome.TvHomeIntegration.enabled(this,state.profileId,true);
-        int firstIndex = nativeCards?0:state.selectedIndex;
-        int lastIndex = nativeCards?Math.min(state.items.size()-1,MAX_HOME_FEATURED_ITEMS-1)
-                :Math.min(state.items.size() - 1, firstIndex + 2);
+        // The launcher has its own enrichment lifecycle. Prefetch here for the hero only.
+        int firstIndex = state.selectedIndex;
+        int lastIndex = Math.min(state.items.size() - 1, firstIndex + 2);
         HashSet<HomeFeaturedMetadataPrefetchKey> desired = new HashSet<>();
         // Keep a previously prefetched request for the selected item: the active detail load
         // below may have joined its single-flight call, so closing that waiter can interrupt
@@ -5602,10 +5634,9 @@ public final class OrbitShellActivity extends Activity implements
             }
         }
 
-        nativeFeaturedMetadataAttempts.retainAll(desired);
         if (providerOperationCoordinator == null) return;
-        int started = nativeCards?homeFeaturedMetadataPrefetches.size():0;
-        for (int index = nativeCards?firstIndex:firstIndex+1; index <= lastIndex && started < 2; index++) {
+        int started = 0;
+        for (int index = firstIndex+1; index <= lastIndex && started < 2; index++) {
             ProviderRailItem candidate = state.items.get(index);
             if (candidate == null || candidate.provider == null || candidate.item == null
                     || !homeFeaturedDetailsNeeded(candidate.provider, candidate.item)
@@ -5613,8 +5644,7 @@ public final class OrbitShellActivity extends Activity implements
 
             HomeFeaturedMetadataPrefetchKey key = new HomeFeaturedMetadataPrefetchKey(
                     candidate.provider, state.profileId, candidate.item);
-            if (homeFeaturedMetadataPrefetches.containsKey(key)
-                    || (nativeCards&&nativeFeaturedMetadataAttempts.contains(key))) continue;
+            if (homeFeaturedMetadataPrefetches.containsKey(key)) continue;
             com.auras.orbit.providers.MediaItem cached = homeFeaturedMetadataCache.get(
                     candidate.provider, state.profileId,
                     candidate.item, SystemClock.elapsedRealtime());
@@ -5637,7 +5667,6 @@ public final class OrbitShellActivity extends Activity implements
                     candidate.provider, candidate.item, state.profileId, state.selectionKey,
                     state.uiGeneration);
             homeFeaturedMetadataPrefetches.put(key, request);
-            if(nativeCards)nativeFeaturedMetadataAttempts.add(key);
             started++;
             try {
                 request.batch = providerOperationCoordinator.loadBackgroundDetails(candidate.provider,
@@ -5663,8 +5692,6 @@ public final class OrbitShellActivity extends Activity implements
         if (outcome == null || outcome.status != ProviderOutcome.Status.SUCCESS
                 || outcome.value == null
                 || !homeFeaturedDetailsIdentityMatches(request.seed, outcome.value)) {
-            if(isTelevision&&com.auras.orbit.tvhome.TvHomeIntegration.enabled(this,request.profileId,true))
-                prefetchHomeFeaturedMetadata(homeFeaturedHeroViewState);
             return;
         }
 
@@ -5719,7 +5746,6 @@ public final class OrbitShellActivity extends Activity implements
             if (request != null && request.batch != null) request.batch.close();
         }
         homeFeaturedMetadataPrefetches.clear();
-        nativeFeaturedMetadataAttempts.clear();
     }
 
     private void loadHomeFeaturedHeroDetails(ImageView backdrop, MediaProvider provider,
@@ -26364,6 +26390,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void addAppUpdateSettings(LinearLayout page, boolean television) {
+        boolean installing = OrbitUpdateState.busy(this);
         sectionHeading(page, "App updates", "Installed version "
                 + com.auras.orbit.BuildConfig.VERSION_NAME + ". Check published stable releases.");
         Button check = extensionActionButton(appUpdateCheckRunning ? "Checking…" : "Check for updates",
@@ -26371,19 +26398,20 @@ public final class OrbitShellActivity extends Activity implements
                 com.auras.orbit.BuildConfig.DEBUG ? null : this::checkForAppUpdate);
         check.setTag("settings_check_app_updates");
         check.setEnabled(!com.auras.orbit.BuildConfig.DEBUG
-                && !appUpdateCheckRunning && !appUpdateInstallRunning);
+                && !appUpdateCheckRunning && !installing);
         page.addView(check, fullWidthHeight(48));
         if (appUpdateAvailable != null) {
             addSpace(page, 6);
-            Button install = extensionActionButton(appUpdateInstallRunning
+            Button install = extensionActionButton(installing
                             ? "Preparing update…" : "Install v" + appUpdateAvailable.versionName,
                     "Install Auras Orbit version " + appUpdateAvailable.versionName,
                     true, () -> beginAppUpdateInstall(appUpdateAvailable));
             install.setTag("settings_install_app_update");
-            install.setEnabled(!appUpdateInstallRunning);
+            install.setEnabled(!installing);
             page.addView(install, fullWidthHeight(48));
         }
-        String status = appUpdateStatus;
+        String updateState = OrbitUpdateState.status(this);
+        String status = updateState != null ? updateState : appUpdateStatus;
         if (com.auras.orbit.BuildConfig.DEBUG && TextUtils.isEmpty(status)) {
             status = "Update checks are available in signed release builds.";
         }
@@ -26400,12 +26428,13 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void checkForAppUpdate() {
-        if (appUpdateCheckRunning || appUpdateInstallRunning) return;
+        if (appUpdateCheckRunning || OrbitUpdateState.busy(this)) return;
         if (com.auras.orbit.BuildConfig.DEBUG) {
             showOrbitNotice("Updates unavailable", "App updates can be checked from a signed release build.");
             return;
         }
         appUpdateCheckRunning = true;
+        OrbitUpdateState.clearResult(this);
         appUpdateStatus = "Checking published stable releases…";
         render();
         Thread worker = new Thread(() -> {
@@ -26457,7 +26486,7 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void beginAppUpdateInstall(OrbitAppUpdater.Update update) {
-        if (update == null || appUpdateInstallRunning) return;
+        if (update == null || OrbitUpdateState.busy(this)) return;
         if (!getPackageManager().canRequestPackageInstalls()) {
             pendingAppUpdatePermission = update;
             new AlertDialog.Builder(this)
@@ -26484,44 +26513,67 @@ public final class OrbitShellActivity extends Activity implements
     }
 
     private void startAppUpdateDownload(OrbitAppUpdater.Update update) {
-        if (update == null || appUpdateInstallRunning) return;
-        appUpdateInstallRunning = true;
+        if (update == null || !OrbitUpdateState.begin(getApplicationContext(), update.versionCode,
+                update.versionName)) return;
+        updateProgressHidden = false;
+        refreshAppUpdateState();
         appUpdateLastRenderedPercent = -1;
         appUpdateStatus = "Downloading and verifying version " + update.versionName + "…";
         render();
         Thread worker = new Thread(() -> {
             Exception failure = null;
             try {
-                OrbitAppUpdater.downloadAndInstall(this, update, (transferred, total) -> {
+                OrbitAppUpdater.downloadAndInstall(getApplicationContext(), update, (transferred, total) -> {
                     if (total <= 0L) return;
                     int percent = (int) Math.min(100L, (transferred * 100L) / total);
                     if (percent < 100 && percent - appUpdateLastRenderedPercent < 5) return;
                     appUpdateLastRenderedPercent = percent;
-                    runOnUiThread(() -> {
-                        if (isFinishing() || isDestroyed()) return;
-                        appUpdateStatus = "Downloading and verifying update… " + percent + "%";
-                        render();
-                    });
+                    OrbitUpdateState.progress(getApplicationContext(), percent);
                 });
             } catch (Exception error) {
                 failure = error;
             }
-            Exception error = failure;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
-                appUpdateInstallRunning = false;
-                if (error == null) {
-                    appUpdateStatus = "Update verified and handed to Android's installer.";
-                    render();
-                } else {
-                    appUpdateStatus = "Could not install update: " + safeAppUpdateError(error);
-                    render();
-                    showOrbitNotice("Update failed", safeAppUpdateError(error));
-                }
-            });
+            OrbitUpdateState.workerFinished(getApplicationContext(), failure);
         }, "orbit-app-update-download");
         worker.setDaemon(true);
         worker.start();
+    }
+
+    private void refreshAppUpdateState() {
+        if (isFinishing() || isDestroyed() || shellState == null) return;
+        String status = OrbitUpdateState.status(this);
+        if (status != null) appUpdateStatus = status;
+        if (updateUiResumed && OrbitUpdateState.needsDialog(this)) {
+            boolean busy = OrbitUpdateState.busy(this);
+            if (!busy) updateProgressHidden = false;
+            if (!updateProgressHidden) {
+                if (updateProgressDialog == null) {
+                    AlertDialog dialog = new AlertDialog.Builder(this)
+                            .setTitle("Auras Orbit update")
+                            .setMessage(status)
+                            .setPositiveButton(busy ? "Hide" : "Done", (ignored, which) -> {
+                                if (OrbitUpdateState.busy(this)) updateProgressHidden = true;
+                                else OrbitUpdateState.acknowledge(this);
+                            })
+                            .create();
+                    updateProgressDialog = dialog;
+                    dialog.setOnCancelListener(ignored -> {
+                        if (OrbitUpdateState.busy(this)) updateProgressHidden = true;
+                        else OrbitUpdateState.acknowledge(this);
+                    });
+                    dialog.setOnDismissListener(ignored -> {
+                        if (updateProgressDialog == dialog) updateProgressDialog = null;
+                    });
+                    dialog.show();
+                } else {
+                    updateProgressDialog.setMessage(status);
+                    updateProgressDialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                            .setText(busy ? "Hide" : "Done");
+                }
+            }
+        }
+        if (shellState.getRoute() == ShellRoute.SETTINGS && settingsDetailOpen
+                && "Updates".equals(selectedSettingsCategory)) render();
     }
 
     private String safeAppUpdateError(Throwable failure) {

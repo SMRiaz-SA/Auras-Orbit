@@ -34,6 +34,13 @@ object NetworkTrafficBuffer {
     )
     val networkFlow: SharedFlow<NetworkRequestEntry> = _networkFlow.asSharedFlow()
 
+    private fun trimBuffer() {
+        while (buffer.size > DEFAULT_MAX_CAPACITY) {
+            buffer.pollFirst()?.let { activeRequests.remove(it.id) }
+        }
+    }
+
+    @Synchronized
     fun recordStart(
         method: String,
         url: String,
@@ -56,14 +63,13 @@ object NetworkTrafficBuffer {
 
         activeRequests[id] = entry
         buffer.addLast(entry)
-        while (buffer.size > DEFAULT_MAX_CAPACITY) {
-            buffer.pollFirst()
-        }
+        trimBuffer()
 
         _networkFlow.tryEmit(entry)
         return id
     }
 
+    @Synchronized
     fun recordComplete(
         id: Long,
         statusCode: Int,
@@ -75,16 +81,9 @@ object NetworkTrafficBuffer {
         contentType: String? = null,
         error: String? = null,
     ) {
-        val original = activeRequests.remove(id)
-        val updated = (
-            original ?: NetworkRequestEntry(
-                id = id,
-                method = "GET",
-                url = "",
-                host = "",
-                path = "",
-            )
-            ).copy(
+        // An evicted or cleared request must not reappear after it completes.
+        val original = activeRequests.remove(id) ?: return
+        val updated = original.copy(
             statusCode = statusCode,
             statusMessage = LogBuffer.sanitize(statusMessage),
             durationMs = durationMs,
@@ -109,18 +108,18 @@ object NetworkTrafficBuffer {
             }
         } else {
             buffer.addLast(updated)
-            while (buffer.size > DEFAULT_MAX_CAPACITY) {
-                buffer.pollFirst()
-            }
+            trimBuffer()
         }
 
         _networkFlow.tryEmit(updated)
     }
 
+    @Synchronized
     fun getSnapshot(): List<NetworkRequestEntry> {
         return buffer.toList()
     }
 
+    @Synchronized
     fun clear() {
         buffer.clear()
         activeRequests.clear()

@@ -106,6 +106,71 @@ class PluginCandidateTransactionTest {
         assertTrue(stage.listFiles().orEmpty().isEmpty())
     }
 
+    @Test fun validationDataIsSeparateAndRemovedAfterSuccessOrFailure() = fixture { extensions, stage, active ->
+        for (reject in listOf(false, true)) {
+            var profile: File? = null
+            val install = suspend {
+                PluginCandidateTransaction.install(
+                    active,
+                    { active },
+                    stage,
+                    extensions,
+                    download = { candidate, _ -> candidate.apply { writeText("candidate") } },
+                    validate = { candidate, data ->
+                        profile = data
+                        assertTrue(data.isDirectory)
+                        assertFalse(data.toPath().startsWith(stage.toPath()))
+                        assertTrue(candidate.toPath().startsWith(stage.toPath()))
+                        data.resolve("plugin-browser-profiles").mkdir()
+                        data.resolve("plugin-browser-profiles/state").writeText("temporary")
+                        if (reject) error("bootstrap failed")
+                    },
+                    unload = {},
+                    activate = {},
+                )
+            }
+            if (reject) assertFailsWith<IllegalStateException> { install() } else install()
+            assertNotNull(profile)
+            assertFalse(profile!!.exists())
+            assertTrue(stage.listFiles().orEmpty().isEmpty())
+        }
+    }
+
+    @Test fun validationCleanupDoesNotTraverseWindowsJunctions() = fixture { extensions, stage, active ->
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("os.name").startsWith("Windows"))
+        val outside = extensions.resolve("outside").apply { mkdir() }
+        val sentinel = outside.resolve("sentinel").apply { writeText("keep") }
+        var junction: File? = null
+        try {
+            PluginCandidateTransaction.install(
+                active,
+                { active },
+                stage,
+                extensions,
+                download = { candidate, _ -> candidate.apply { writeText("candidate") } },
+                validate = { _, data ->
+                    junction = data.resolve("junction")
+                    val process = ProcessBuilder(
+                        "cmd.exe",
+                        "/c",
+                        "mklink",
+                        "/J",
+                        junction!!.absolutePath,
+                        outside.absolutePath,
+                    ).redirectErrorStream(true).start()
+                    val output = process.inputStream.bufferedReader().use { it.readText() }
+                    check(process.waitFor() == 0) { output }
+                },
+                unload = {},
+                activate = {},
+            )
+            assertEquals("keep", sentinel.readText())
+            assertFalse(junction!!.exists())
+        } finally {
+            junction?.let { Files.deleteIfExists(it.toPath()) }
+        }
+    }
+
     @Test fun validCandidateIsPromotedOnlyAfterValidation() = fixture { extensions, stage, active ->
         val events = mutableListOf<String>()
         val result = PluginCandidateTransaction.install(

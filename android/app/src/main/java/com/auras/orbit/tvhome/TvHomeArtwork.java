@@ -117,6 +117,12 @@ public final class TvHomeArtwork {
         f=ArtworkRepository.sourceCacheFile(c,ref);
         return f!=null && f.isFile()?f:null;
     }
+    /** Opaque provider references need a fresh in-memory request after a cold start. */
+    static boolean needsReferenceRefresh(Context c,String profile,String provider,String raw) {
+        return ArtworkRepository.isSourceReference(raw)
+                && !ArtworkRepository.libraryReference(profile,raw).isEmpty()
+                && source(c,profile,provider,raw)==null && candidate(profile,raw)==null;
+    }
     static String safeReference(String raw) {
         if(raw==null || raw.length()>8192) return "";
         if(ArtworkRepository.isLibraryReference(raw))return raw;

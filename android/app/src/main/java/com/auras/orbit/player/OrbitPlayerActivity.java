@@ -1569,6 +1569,11 @@ public final class OrbitPlayerActivity extends Activity {
         webView.setBackgroundColor(SCREEN);
         webView.setFocusable(true);
         webView.setFocusableInTouchMode(true);
+        // YouTube supplies focus indicators for its controls. Avoid a second
+        // Android highlight around the entire video surface on TV.
+        if (television && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            webView.setDefaultFocusHighlightEnabled(false);
+        }
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -1632,13 +1637,71 @@ public final class OrbitPlayerActivity extends Activity {
                 return false;
             }
         });
-        playerRoot.addView(webView, new FrameLayout.LayoutParams(-1, -1));
+        Button initialTrailerFocus = null;
+        if (television) {
+            // Keep the remote in Orbit's controls, outside the YouTube surface.
+            webView.setFocusableInTouchMode(false);
+            webView.setFocusable(false);
+            webView.setOnTouchListener((view, event) -> true);
+            LinearLayout layout = new LinearLayout(this);
+            layout.setOrientation(LinearLayout.VERTICAL);
+            layout.addView(webView, new LinearLayout.LayoutParams(-1, 0, 1));
+            LinearLayout controls = new LinearLayout(this);
+            controls.setGravity(Gravity.CENTER);
+            controls.setPadding(dp(12), dp(6), dp(12), dp(6));
+            controls.setBackgroundColor(SCREEN);
+            Button back = addTrailerControl(controls, "Back 10s", "back");
+            Button toggle = addTrailerControl(controls, "Play / Pause", "toggle");
+            Button forward = addTrailerControl(controls, "Forward 10s", "forward");
+            toggle.setNextFocusLeftId(back.getId());
+            back.setNextFocusRightId(toggle.getId());
+            toggle.setNextFocusRightId(forward.getId());
+            forward.setNextFocusLeftId(toggle.getId());
+            layout.addView(controls, new LinearLayout.LayoutParams(-1, -2));
+            playerRoot.addView(layout, new FrameLayout.LayoutParams(-1, -1));
+            initialTrailerFocus = toggle;
+        } else {
+            playerRoot.addView(webView, new FrameLayout.LayoutParams(-1, -1));
+        }
         setContentView(playerRoot);
+        if (initialTrailerFocus != null) initialTrailerFocus.requestFocus();
         String trailerAppOrigin = "https://" + getPackageName() + "/";
         webView.loadDataWithBaseURL(trailerAppOrigin,
-                TmdbTrailerRepositoryKt.createYouTubeTrailerEmbedHtml(videos, trailerAppOrigin),
+                TmdbTrailerRepositoryKt.createYouTubeTrailerEmbedHtml(videos, trailerAppOrigin, television),
                 "text/html", "UTF-8", null);
-        webView.requestFocus();
+        if (!television) webView.requestFocus();
+    }
+
+    private Button addTrailerControl(LinearLayout controls, String label, String action) {
+        Button control = button(label, view -> {
+            WebView webView = youtubeTrailerWebView;
+            if (webView != null) {
+                webView.evaluateJavascript("if (typeof orbitTrailerAction === 'function') "
+                        + "orbitTrailerAction('" + action + "')", null);
+            }
+        });
+        // Match the compact title-page actions used on TV.
+        control.setTextSize(12);
+        control.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        control.setMinHeight(0);
+        control.setMinimumHeight(0);
+        control.setMinWidth(0);
+        control.setMinimumWidth(0);
+        control.setPadding(dp(13), 0, dp(13), 0);
+        control.setBackgroundResource(R.drawable.orbit_focus_button);
+        control.setTextColor(getColor(R.color.orbit_button_text));
+        control.setOnFocusChangeListener((view, focused) -> {
+            view.animate().scaleX(focused ? 1.045f : 1f)
+                    .scaleY(focused ? 1.045f : 1f).setDuration(130).start();
+        });
+        control.setId(View.generateViewId());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            control.setDefaultFocusHighlightEnabled(false);
+        }
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, dp(28));
+        params.setMargins(dp(4), 0, dp(4), 0);
+        controls.addView(control, params);
+        return control;
     }
 
     private void showYouTubeTrailerUnavailable() {
@@ -1668,7 +1731,7 @@ public final class OrbitPlayerActivity extends Activity {
             try { callback.onCustomViewHidden(); } catch (RuntimeException ignored) { }
         }
         WebView webView = youtubeTrailerWebView;
-        if (webView != null) webView.requestFocus();
+        if (webView != null && !television) webView.requestFocus();
         hideSystemChrome();
     }
 

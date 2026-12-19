@@ -70,6 +70,8 @@ fun main(args: Array<String> = emptyArray()) {
         kotlin.system.exitProcess(0)
     }
 
+    com.lagradost.cloudstream3.desktop.pluginworker.DesktopPluginSecurity.initialize()
+
     System.setProperty("auras.logs.dir", PlatformPaths.logsDir.absolutePath.replace('\\', '/'))
     initCrashHandler()
     initWindowsEnvironment()

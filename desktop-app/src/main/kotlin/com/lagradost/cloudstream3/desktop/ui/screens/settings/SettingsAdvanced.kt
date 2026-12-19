@@ -132,6 +132,9 @@ private fun StorageTelemetryCard(
 
 @Composable
 fun SettingsAdvanced(viewModel: SettingsViewModel) {
+    val pluginSecurity = com.lagradost.cloudstream3.desktop.pluginworker.DesktopPluginSecurity
+    var securityDialog by remember { mutableStateOf(false) }
+    var compatibility by remember { mutableStateOf(if (pluginSecurity.isWindows) pluginSecurity.compatibilitySelected() else false) }
     val uiState by viewModel.uiState.collectAsState()
     val scope = rememberCoroutineScope()
     var containerCoordinates by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
@@ -157,6 +160,44 @@ fun SettingsAdvanced(viewModel: SettingsViewModel) {
             .padding(bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
+        if (pluginSecurity.isWindows) {
+            SettingsGroupCard(title = "Windows plugin security") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        if (pluginSecurity.configurationForcesIsolation) {
+                            "Isolated mode is enforced by the launch configuration."
+                        } else if (compatibility) {
+                            "Compatibility selected. Plugins have your account's access."
+                        } else {
+                            "Isolated mode selected. Plugins require administrator provisioning."
+                        },
+                    )
+                    Button(onClick = { securityDialog = true }, enabled = !pluginSecurity.configurationForcesIsolation) {
+                        Text(if (compatibility && !pluginSecurity.configurationForcesIsolation) "Select isolated mode" else "Review compatibility mode")
+                    }
+                }
+            }
+            if (securityDialog) {
+                AlertDialog(
+                    onDismissRequest = { securityDialog = false },
+                    title = { Text(if (compatibility) "Select isolated mode?" else "Allow compatibility mode?") },
+                    text = { Text(if (compatibility) "Plugins will require administrator-provisioned isolation after restart." else "Plugins will run with your account's access and may expose files and credentials. Only enable this for trusted plugins. Restart is required.") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            try {
+                                pluginSecurity.saveCompatibility(!compatibility)
+                                compatibility = !compatibility
+                                AppToastManager.showInfo("Restart Auras Orbit to apply the plugin security setting.")
+                            } catch (failure: Exception) {
+                                AppToastManager.showError("Could not save the plugin security setting.")
+                            }
+                            securityDialog = false
+                        }) { Text("Save") }
+                    },
+                    dismissButton = { TextButton(onClick = { securityDialog = false }) { Text("Cancel") } },
+                )
+            }
+        }
         // ── 1. Storage & Cache Telemetry ──────────────────────────────
         val totalFootprint = uiState.storageMetrics.totalBytes
 

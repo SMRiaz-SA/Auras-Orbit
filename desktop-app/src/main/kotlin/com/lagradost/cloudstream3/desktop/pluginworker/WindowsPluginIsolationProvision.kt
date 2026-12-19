@@ -27,8 +27,9 @@ internal object WindowsPluginIsolationProvision {
     /** The grant record is installed beside sid.txt and pinned before it is read. */
     fun approvedOrigins(scope: Scope): Set<String> {
         val record = scope.storage.parentFile.resolve("origins.txt").absoluteFile
-        WindowsTrustedLauncher.pin(record)
-        val bytes = Files.newInputStream(record.toPath(), LinkOption.NOFOLLOW_LINKS).use { it.readNBytes(16385) }
+        val bytes = WindowsTrustedLauncher.withPinned(record) {
+            Files.newInputStream(record.toPath(), LinkOption.NOFOLLOW_LINKS).use { it.readNBytes(16385) }
+        }
         require(bytes.size <= 16384) { "Plugin origin record exceeds limit" }
         return ScopedPluginHttpBroker.parseApprovedOrigins(bytes)
     }
@@ -36,10 +37,10 @@ internal object WindowsPluginIsolationProvision {
     fun resolve(plugin: File, profile: File): Scope? {
         if (!required) return null
         val root = File(requireNotNull(configuredRoot) { "Required AppContainer provisioning is missing" })
-        return resolveProvisioned(root, plugin, profile)
+        return resolveProvisioned(root, plugin, profile, verifyTrust = true)
     }
 
-    internal fun resolveProvisioned(root: File, plugin: File, profile: File): Scope {
+    internal fun resolveProvisioned(root: File, plugin: File, profile: File, verifyTrust: Boolean = false): Scope {
         require(root.isAbsolute) { "AppContainer provisioning root must be absolute" }
         val rootPath = checkedDirectory(root.toPath())
         val pluginPath = plugin.toPath().toAbsolutePath().normalize()
@@ -70,16 +71,20 @@ internal object WindowsPluginIsolationProvision {
                 Files.size(stagedArchive) in 1L..MAX_ARCHIVE_BYTES,
         ) { "Missing staged plugin archive" }
         val stagedDigest = MessageDigest.getInstance("SHA-256")
-        Files.newInputStream(stagedArchive).use { input ->
-            val buffer = ByteArray(8192)
-            var total = 0L
-            while (true) {
-                val count = input.read(buffer)
-                if (count < 0) break
-                require(count > 0)
-                total += count
-                require(total <= MAX_ARCHIVE_BYTES)
-                stagedDigest.update(buffer, 0, count)
+        fun <T> readTrusted(path: Path, operation: () -> T): T =
+            if (verifyTrust) WindowsTrustedLauncher.withPinned(path.toFile(), operation) else operation()
+        readTrusted(stagedArchive) {
+            Files.newInputStream(stagedArchive).use { input ->
+                val buffer = ByteArray(8192)
+                var total = 0L
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    require(count > 0)
+                    total += count
+                    require(total <= MAX_ARCHIVE_BYTES)
+                    stagedDigest.update(buffer, 0, count)
+                }
             }
         }
         require(HexFormat.of().formatHex(stagedDigest.digest()) == archiveId) {
@@ -91,7 +96,7 @@ internal object WindowsPluginIsolationProvision {
             Files.isRegularFile(sidFile, LinkOption.NOFOLLOW_LINKS) &&
                 Files.size(sidFile) in 1L..256L,
         ) { "Missing or invalid AppContainer SID record" }
-        val sid = Files.newInputStream(sidFile).use { it.readNBytes(257) }.let {
+        val sid = readTrusted(sidFile) { Files.newInputStream(sidFile).use { it.readNBytes(257) } }.let {
             require(it.size <= 256) { "AppContainer SID record exceeded size limit" }
             String(it, Charsets.US_ASCII).trim()
         }

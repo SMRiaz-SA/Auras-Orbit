@@ -19,7 +19,7 @@ import java.nio.file.attribute.AclFileAttributeView;
 import java.util.UUID;
 
 /** Short, private transient directory for launching Windows browser processes. */
-final class BrowserWorkerDirectory {
+public final class BrowserWorkerDirectory {
     private BrowserWorkerDirectory() {}
 
     private interface SecurityDescriptorApi extends StdCallLibrary {
@@ -28,7 +28,7 @@ final class BrowserWorkerDirectory {
             WString text, int revision, PointerByReference descriptor, Pointer size);
     }
 
-    static Path create() throws IOException {
+    public static Path create() throws IOException {
         Path base = Path.of(System.getProperty("java.io.tmpdir")).toRealPath();
         if (base.toString().length() > 170) throw new IOException("Browser temporary path is too long");
         if (!System.getProperty("os.name").startsWith("Windows"))

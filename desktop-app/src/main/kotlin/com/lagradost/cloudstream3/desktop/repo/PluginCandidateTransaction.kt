@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.desktop.repo
 
+import com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -8,9 +9,46 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.channels.FileChannel
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+
+/** Private, short-lived app data for candidate workers. Never follows links on cleanup. */
+private class CandidateValidationData : AutoCloseable {
+    val directory: File = BrowserWorkerDirectory.create().toFile()
+
+    override fun close() {
+        Files.walkFileTree(
+            directory.toPath(),
+            object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    // Windows junctions can be reported as directories and traversed
+                    // even without FOLLOW_LINKS. Delete the reparse point itself.
+                    if (attrs.isOther || attrs.isSymbolicLink) {
+                        Files.delete(dir)
+                        return FileVisitResult.SKIP_SUBTREE
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    Files.delete(file)
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun postVisitDirectory(dir: Path, failure: java.io.IOException?): FileVisitResult {
+                    if (failure != null) throw failure
+                    Files.delete(dir)
+                    return FileVisitResult.CONTINUE
+                }
+            },
+        )
+    }
+}
 
 /**
  * Serialize new candidate transactions across threads and cooperating app processes.
@@ -88,8 +126,11 @@ internal object PluginCandidateTransaction {
                 runStage("identity validation") { PluginFileUtils.requireCandidateIdentity(candidate, expectedInternalName) }
             }
             val originalHash = PluginFileUtils.sha256(candidate)
-            val profile = stage.resolve("validation-profile").apply { check(mkdir()) }
-            runStage("worker bootstrap") { validate(candidate, profile) }
+            // Keep the archive beside the destination for atomic promotion. Browser
+            // data needs a much shorter path than the staged archive can provide.
+            CandidateValidationData().use { validation ->
+                runStage("worker bootstrap") { validate(candidate, validation.directory) }
+            }
             check(PluginFileUtils.sha256(candidate) == originalHash) { "Candidate changed during validation" }
             check(snapshot() == before) { "Installed plugin changed during validation" }
 

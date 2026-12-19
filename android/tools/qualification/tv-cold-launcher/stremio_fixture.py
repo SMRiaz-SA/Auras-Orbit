@@ -64,7 +64,8 @@ class Handler(BaseHTTPRequestHandler):
                                "videos": [{"id": "orbit-cold-episode", "title": "Fixture episode 1",
                                            "season": 1, "episode": 1}]}}
         elif path == "/meta/movie/orbit-featured-movie.json":
-            result = {"meta": {"id": "orbit-featured-movie", "type": "movie", "name": "Featured fixture movie"}}
+            result = {"meta": {"id": "orbit-featured-movie", "type": "movie", "name": "Featured fixture movie",
+                               "background": "https://image.tmdb.org/t/p/w1280/fixture.jpg"}}
         elif path == "/meta/series/orbit-featured-series.json":
             result = {"meta": {"id": "orbit-featured-series", "type": "series", "name": "Featured fixture series",
                                "videos": [{"id": "orbit-featured-episode", "title": "Featured episode 1",

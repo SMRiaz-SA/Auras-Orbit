@@ -217,8 +217,20 @@ public final class TvHomeStremioColdFixtureTest {
             }
             TvHomeIntegration.setEnabled(c,profile.id,false,true);
             TvHomeIntegration.setEnabled(c,profile.id,true,true);
+            // Publish a lightweight catalogue card. The launcher must obtain the
+            // missing backdrop from the installed add-on without a hero UI request.
+            MediaItem lightMovie=new MediaItem(featuredMovie.stableId,featuredMovie.title,
+                    featuredMovie.kind,featuredMovie.detailUrl,"","","");
             TvHomeIntegration.captureFeatured(c,profile.id,Arrays.asList(
-                    new TvHomeIntegration.Featured(scoped,featuredMovie),new TvHomeIntegration.Featured(scoped,featuredSeries)));
+                    new TvHomeIntegration.Featured(scoped,lightMovie),new TvHomeIntegration.Featured(scoped,featuredSeries)));
+            long artworkDeadline=SystemClock.elapsedRealtime()+45000;
+            while(TvHomeIntegration.needsFeaturedEnrichment(c,profile.id,scoped,lightMovie)
+                    &&SystemClock.elapsedRealtime()<artworkDeadline)SystemClock.sleep(250);
+            org.json.JSONArray savedCards=new org.json.JSONArray(c.getSharedPreferences(
+                    "orbit_tv_home_v1",Context.MODE_PRIVATE).getString("items:"+profile.id,"[]"));
+            assertEquals(2,savedCards.length());
+            assertEquals("https://image.tmdb.org/t/p/w1280/fixture.jpg",
+                    savedCards.getJSONObject(0).getString("backdrop"));
             awaitRows(c,2,2,1);
             verify(c);
         } catch(Exception|AssertionError failure){
@@ -333,6 +345,9 @@ public final class TvHomeStremioColdFixtureTest {
         // Allow the scheduled reconciliation to drain before restoring its global preferences.
         TvHomeIntegration.schedule(c);
         drainTvWorker();
+        // This disposable lane began with no launcher rows. Retire its catch-up
+        // job before restoring the saved global preferences.
+        c.getSystemService(android.app.job.JobScheduler.class).cancel(TvHomePublishJob.JOB_ID);
         for(Uri uri:ROWS)assertTrue("TV rows remain",rows(c,uri).isEmpty());
         restoreTvPrefs(c,p);
         assertTrue(journal(c).edit().clear().commit());

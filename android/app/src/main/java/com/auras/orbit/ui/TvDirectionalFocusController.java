@@ -18,6 +18,7 @@ final class TvDirectionalFocusController {
     private long generation;
     private int pendingDirection;
     private View lastFocus;
+    private View lastContentFocus;
     private RecyclerView pendingViewport;
 
     void mount(ViewGroup root, ViewGroup sidebar, ViewGroup content, View page) {
@@ -28,6 +29,7 @@ final class TvDirectionalFocusController {
         this.page = page;
         anchor = Float.NaN;
         lastFocus = null;
+        lastContentFocus = null;
         pendingViewport = null;
         pendingDirection = 0;
     }
@@ -39,8 +41,31 @@ final class TvDirectionalFocusController {
         boolean horizontal = key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT;
         boolean vertical = key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN;
         if ((!horizontal && !vertical) || root == null || !root.isAttachedToWindow()
-                || focused == null || !within(root, focused) || focused instanceof EditText) return false;
+                || focused == null || !within(root, focused)) return false;
         if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+        // Let editors handle caret movement. At an edge, navigate within the pane.
+        if (focused instanceof EditText) {
+            EditText editor = (EditText) focused;
+            android.text.Layout layout = editor.getLayout();
+            int selection = editor.getSelectionEnd();
+            if (horizontal) {
+                if (layout == null || selection < 0 || selection > editor.length()
+                        || editor.getSelectionStart() != selection || editor.getMaxLines() != 1) return false;
+                int line = layout.getLineForOffset(selection);
+                float cursor = layout.getPrimaryHorizontal(selection);
+                if ((key == KeyEvent.KEYCODE_DPAD_LEFT && cursor > layout.getLineLeft(line) + 1)
+                        || (key == KeyEvent.KEYCODE_DPAD_RIGHT && cursor < layout.getLineRight(line) - 1)) {
+                    return false;
+                }
+            }
+            if (layout != null && selection >= 0 && selection <= editor.length()) {
+                int line = layout.getLineForOffset(selection);
+                if ((key == KeyEvent.KEYCODE_DPAD_UP && line > 0)
+                        || (key == KeyEvent.KEYCODE_DPAD_DOWN && line < layout.getLineCount() - 1)) {
+                    return false;
+                }
+            }
+        }
         int direction = key == KeyEvent.KEYCODE_DPAD_LEFT ? View.FOCUS_LEFT
                 : key == KeyEvent.KEYCODE_DPAD_RIGHT ? View.FOCUS_RIGHT
                 : key == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP : View.FOCUS_DOWN;
@@ -49,21 +74,45 @@ final class TvDirectionalFocusController {
         pendingViewport = null;
         pendingDirection = 0;
         if (horizontal || focused != lastFocus || Float.isNaN(anchor)) anchor = centerX(focused);
+        if (within(content, focused)) lastContentFocus = focused;
         if (within(sidebar, focused)) {
-            View target = focused.focusSearch(direction);
-            if (horizontal && within(content, target)) move(target, true);
-            else if (vertical && within(sidebar, target)) move(target, false);
-            else lastFocus = focused;
+            if (vertical) {
+                View target = alignedVertical(sidebar, focused, direction, anchor);
+                if (target != null) move(target, false);
+            } else if (direction == View.FOCUS_RIGHT) {
+                if (within(content, lastContentFocus) && lastContentFocus.isAttachedToWindow()
+                        && lastContentFocus.isShown() && lastContentFocus.getGlobalVisibleRect(new Rect())
+                        && move(lastContentFocus, true)) return true;
+                List<View> visible = new ArrayList<>();
+                Rect visibleBounds = new Rect();
+                for (View candidate : focusables(content)) {
+                    if (candidate.getGlobalVisibleRect(visibleBounds) && !visibleBounds.isEmpty()) {
+                        visible.add(candidate);
+                    }
+                }
+                View target = closestY(visible, focused);
+                if (target != null) move(target, true);
+            }
             return true;
         }
         if (!within(content, focused)) return false;
+        int nextId = direction == View.FOCUS_LEFT ? focused.getNextFocusLeftId()
+                : direction == View.FOCUS_RIGHT ? focused.getNextFocusRightId()
+                : direction == View.FOCUS_UP ? focused.getNextFocusUpId() : focused.getNextFocusDownId();
+        View explicit = nextId == View.NO_ID ? null : root.findViewById(nextId);
+        if (explicit != focused && within(content, explicit) && explicit.isShown()
+                && explicit.isEnabled() && explicit.isFocusable() && move(explicit, horizontal)) return true;
         RecyclerView outer = page instanceof RecyclerView ? (RecyclerView) page : null;
         if (outer != null && outer.getLayoutManager() instanceof LinearLayoutManager
                 && ((LinearLayoutManager) outer.getLayoutManager()).getOrientation() == RecyclerView.VERTICAL) {
             View row = outer.findContainingItemView(focused);
             if (vertical) {
                 if (row == null) {
-                    if (direction == View.FOCUS_DOWN) seekRow(outer, 0, 1, generation, 12);
+                    if (direction == View.FOCUS_DOWN) {
+                        LinearLayoutManager layout = (LinearLayoutManager) outer.getLayoutManager();
+                        int first = layout.findFirstVisibleItemPosition();
+                        seekRow(outer, Math.max(0, first), 1, generation, 12);
+                    }
                     else moveWithin(content, focused, direction, true);
                 } else {
                     RecyclerView rail = horizontalRailOf(focused, row);
@@ -83,8 +132,11 @@ final class TvDirectionalFocusController {
                 RecyclerView rail = horizontalRailOf(focused, row);
                 if (rail != null) {
                     View target = focused.focusSearch(direction);
-                    if (within(rail, target)) move(target, true);
-                    else if (within(sidebar, target) && horizontal) move(target, true);
+                    if (target != focused && within(rail, target)) move(target, true);
+                    else if (direction == View.FOCUS_LEFT && atRailStart(rail, focused)) {
+                        View nav = sidebarDestination(focused);
+                        if (nav != null) move(nav, true);
+                    }
                     // The heading action is deliberately reachable from the right edge,
                     // not selected accidentally by a vertical move.
                     else if (direction == View.FOCUS_RIGHT && target == focused) {
@@ -99,24 +151,36 @@ final class TvDirectionalFocusController {
         }
         // Keep ordinary page navigation inside the content region; preserve existing
         // RecyclerView virtual-child attachment and only permit an explicit left exit.
-        View target = focused.focusSearch(direction);
-        if (within(content, target)) {
-            if (!horizontal || sameVisualRow(focused, target)
-                    || horizontalRailOf(focused, content) != null) move(target, horizontal);
-            else lastFocus = focused;
-        } else if (direction == View.FOCUS_LEFT && within(sidebar, target)) move(target, true);
-        else lastFocus = focused;
+        moveWithin(content, focused, direction, vertical);
         return true;
     }
 
     private void moveWithin(View scope, View focused, int direction, boolean vertical) {
+        List<View> candidates;
+        if (scope == content) {
+            boolean inPage = within(page, focused);
+            candidates = inPage ? focusables(page) : focusablesOutsidePage(content);
+            if (vertical && !inPage && direction == View.FOCUS_DOWN) {
+                Rect visible = new Rect();
+                for (View candidate : focusables(page)) {
+                    if (candidate.getGlobalVisibleRect(visible) && !visible.isEmpty()) {
+                        candidates.add(candidate);
+                    }
+                }
+            }
+        } else {
+            candidates = focusables(scope);
+        }
         if (vertical) {
-            View target = alignedVertical(scope, focused, direction, anchor);
+            View target = alignedVertical(candidates, focused, direction, anchor);
+            if (target == null && scope == content && within(page, focused)
+                    && direction == View.FOCUS_UP) {
+                target = alignedVertical(focusablesOutsidePage(content), focused, direction, anchor);
+            }
             if (target != null) move(target, false);
             else lastFocus = focused;
             return;
         }
-        List<View> candidates = focusables(scope);
         View best = null;
         float distance = Float.MAX_VALUE;
         float x = centerX(focused);
@@ -128,8 +192,8 @@ final class TvDirectionalFocusController {
         }
         if (best != null) move(best, true);
         else if (direction == View.FOCUS_LEFT) {
-            View target = focused.focusSearch(direction);
-            if (within(sidebar, target)) move(target, true);
+            View target = sidebarDestination(focused);
+            if (target != null) move(target, true);
             else lastFocus = focused;
         } else lastFocus = focused;
     }
@@ -212,22 +276,62 @@ final class TvDirectionalFocusController {
     }
 
     private static View alignedVertical(View scope, View current, int direction, float anchor) {
+        return alignedVertical(focusables(scope), current, direction, anchor);
+    }
+
+    private static View alignedVertical(List<View> candidates, View current, int direction, float anchor) {
         Rect from = bounds(current);
-        View best = null;
-        float bestY = Float.MAX_VALUE, bestX = Float.MAX_VALUE;
-        for (View v : focusables(scope)) {
+        Rect nearestRow = null;
+        int bestGap = Integer.MAX_VALUE;
+        for (View v : candidates) {
             if (v == current) continue;
             Rect b = bounds(v);
             int dy = b.centerY() - from.centerY();
             if (direction == View.FOCUS_UP ? dy >= 0 : dy <= 0) continue;
             if (b.bottom > from.top && b.top < from.bottom) continue;
-            if (anchor < b.left || anchor > b.right) continue;
-            float dx = Math.abs(b.centerX() - anchor);
-            if (Math.abs(dy) < bestY || (Math.abs(dy) == bestY && dx < bestX)) {
-                best = v; bestY = Math.abs(dy); bestX = dx;
+            int gap = direction == View.FOCUS_UP ? from.top - b.bottom : b.top - from.bottom;
+            if (gap < bestGap) {
+                nearestRow = b;
+                bestGap = gap;
             }
         }
+        if (nearestRow == null) return null;
+        View best = null;
+        float bestX = Float.MAX_VALUE;
+        for (View v : candidates) {
+            if (v == current) continue;
+            Rect b = bounds(v);
+            int dy = b.centerY() - from.centerY();
+            if (direction == View.FOCUS_UP ? dy >= 0 : dy <= 0) continue;
+            if (b.bottom > from.top && b.top < from.bottom) continue;
+            int overlap = Math.min(b.bottom, nearestRow.bottom) - Math.max(b.top, nearestRow.top);
+            if (overlap * 2 < Math.min(b.height(), nearestRow.height())) continue;
+            float dx = Math.abs(b.centerX() - anchor);
+            if (dx < bestX) { best = v; bestX = dx; }
+        }
         return best;
+    }
+
+    private static View closestY(List<View> candidates, View current) {
+        int y = bounds(current).centerY();
+        View best = null;
+        int distance = Integer.MAX_VALUE;
+        for (View candidate : candidates) {
+            int d = Math.abs(bounds(candidate).centerY() - y);
+            if (d < distance) { best = candidate; distance = d; }
+        }
+        return best;
+    }
+
+    private View sidebarDestination(View current) {
+        List<View> items = focusables(sidebar);
+        for (View item : items) if (item.isSelected()) return item;
+        return closestY(items, current);
+    }
+
+    private static boolean atRailStart(RecyclerView rail, View focused) {
+        View item = rail.findContainingItemView(focused);
+        return item != null && rail.getChildAdapterPosition(item) == 0;
     }
 
     private static View closestX(List<View> candidates, float anchor) {
@@ -248,10 +352,12 @@ final class TvDirectionalFocusController {
 
     private static void collect(View v, List<View> output) {
         if (v == null || v.getVisibility() != View.VISIBLE || !v.isShown() || !v.isEnabled()) return;
-        if (!(v instanceof RecyclerView) && v.isFocusable() && v.isClickable()
+        if (!(v instanceof RecyclerView) && !(v instanceof android.widget.ScrollView)
+                && !(v instanceof android.widget.HorizontalScrollView) && v.isFocusable()
+                && (v.isClickable() || v instanceof android.widget.LinearLayout)
                 && v.getWidth() > 0 && v.getHeight() > 0) {
             output.add(v);
-            return;
+            if (!(v instanceof ViewGroup)) return;
         }
         if (v instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) v;

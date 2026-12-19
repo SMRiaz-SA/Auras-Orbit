@@ -4,6 +4,31 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
+## [1.0.0.32](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.32) — 2026-12-19
+
+- Windows: protect provisioned plugin archives and identity records against replacement during strict worker startup.
+- Windows: require isolated plugin workers by default and warn before enabling compatibility mode in Advanced settings.
+- Android TV: recover missing featured title logos even when backgrounds are already available.
+
+- Windows: keep concurrent network diagnostics consistent and discard cleared or expired requests.
+- Windows: fix plugin installation and updates failing when browser validation data is stored in a long application-data path.
+
+- Windows: update release version metadata to 1.0.0.32.
+
+- Android TV: show app update installation status and confirm before exiting from Home.
+
+- Android TV: recover missing featured backgrounds independently of the Home screen and retry launcher publication after process interruption.
+
+- Android TV: compact trailer controls to match the title-page button styling.
+
+- Android TV: use teal Orbit controls below YouTube trailers for remote playback and seeking.
+
+- Android TV: remove the extra outer focus highlight around YouTube trailers.
+
+- Android TV: keep Up and Down within the active navigation pane and make title-page controls reachable from the header.
+
+- Android TV: keep the title-page focus underline within the Back button.
+
 ## [1.0.0.31](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.31) — 2026-12-19
 
 - Windows: fix series and anime details failing when a provider returns a read-only latest-episode summary.

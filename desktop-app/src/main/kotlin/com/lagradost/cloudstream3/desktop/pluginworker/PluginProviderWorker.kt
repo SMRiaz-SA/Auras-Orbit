@@ -407,6 +407,7 @@ object PluginProviderWorkerRegistry {
                 maxResponseBytes = MAX_PROVIDER_RPC_FRAME_BYTES,
                 workerKey = canonicalPath,
                 sessionAccessFactory = { ScopedWorkerAccess.provision(pluginFile, appDataDirectory) },
+                sessionCommand = { access -> workerCommand(pluginFile, -1, appDataDirectory, (access as? ScopedWorkerAccess)?.scope) },
             )
         }
     }
@@ -415,10 +416,12 @@ object PluginProviderWorkerRegistry {
         require(isolatedProfile.isDirectory)
         val worker = RestartablePluginWorker(
             command = { workerCommand(pluginFile, -1, isolatedProfile) },
-            workingDirectory = pluginFile.parentFile,
+            // Native browser hosts need a short working directory on Windows.
+            workingDirectory = isolatedProfile,
             maxResponseBytes = MAX_PROVIDER_RPC_FRAME_BYTES,
             workerKey = pluginFile.canonicalPath,
             sessionAccessFactory = { ScopedWorkerAccess.provision(pluginFile, isolatedProfile) },
+            sessionCommand = { access -> workerCommand(pluginFile, -1, isolatedProfile, (access as? ScopedWorkerAccess)?.scope) },
         )
         val ignoreSettings: (ByteArray) -> Boolean = { frame ->
             val node = ProviderRpcJson.mapper.readTree(frame)
@@ -544,13 +547,18 @@ object PluginProviderWorkerRegistry {
         classPathJar.absolutePath
     }
 
-    internal fun workerCommand(pluginFile: File, providerIndex: Int, appDataDirectory: File): List<String> {
+    internal fun workerCommand(
+        pluginFile: File,
+        providerIndex: Int,
+        appDataDirectory: File,
+        scope: WindowsPluginIsolationProvision.Scope? = WindowsPluginIsolationProvision.resolve(pluginFile, appDataDirectory),
+    ): List<String> {
         val currentCommand = ProcessHandle.current().info().command().orElse(null)
         val packagedExecutable = currentCommand?.let(::File)?.takeIf { file ->
             file.isFile && file.name.equals("Auras-Orbit.exe", ignoreCase = true)
         }
         val nativeHost = PluginBrowserResources.discover()
-        val scope = WindowsPluginIsolationProvision.resolve(pluginFile, appDataDirectory)
+        check(!WindowsPluginIsolationProvision.required || scope != null) { "Required AppContainer scope is missing" }
         if (scope != null) {
             check(PlatformPaths.currentOS == PlatformPaths.OS.WINDOWS && nativeHost != null) {
                 "Required AppContainer launcher unavailable"

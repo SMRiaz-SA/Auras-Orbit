@@ -162,6 +162,9 @@
             android:excludeFromRecents="true"
             android:exported="false"
             android:theme="@style/OrbitPluginSettingsHostTheme" />
+        <service android:name=".tvhome.TvHomePublishJob"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="true" />
         <receiver android:name=".tvhome.TvHomeBootReceiver"
             android:enabled="false" android:exported="false">
             <intent-filter>
