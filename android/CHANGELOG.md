@@ -4,6 +4,12 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
+## [1.0.0.34](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.34) — 2026-12-20
+
+- Android: reduce blocking update-state writes and refresh supporting libraries.
+
+- Android TV: add a remote-focusable Back button to trailer playback and unavailable trailers.
+
 ## [1.0.0.33](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.33) — 2026-12-19
 
 - Android TV: keep Library navigation aligned across lists, collections and recently saved titles.

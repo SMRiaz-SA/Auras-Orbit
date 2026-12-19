@@ -2,6 +2,8 @@
 
 Releases use locally verified deliverables. Confirm the tag, workflow results and draft assets before publication. Build and verify the version declared in the source locally before publishing its assets.
 
+The 1.0.0.34 portable passed the fresh-profile AurasRepo qualification. StreamplayForAuras 740 registered the StreamPlay provider. The tested ZIP SHA-256 was `7CB77F20693147126B5A4B65CCAD9B1E6980373410D1AB62F8D0FF20ED7DBE0F`. Evidence is in `build/reports/34-portable-qualification/auras-portable-qualification-bdc66cf28215461ab5e65cc877436033`.
+
 The initial 1.0.0.33 candidate failed clean portable AurasRepo installation because mandatory AppContainer provisioning was missing. The corrected portable passed a fresh-profile AurasRepo installation and registered StreamplayForAuras version 740 with the StreamPlay provider. The verified ZIP SHA-256 was `6B33C3288690BFDC335E6B90D6896B524AFFE98F366291DA355E3573DFE55095`.
 
 The portable qualification runner is `.github/scripts/qualify-portable-aurasrepo.ps1`. Compile `:desktop-app:compileTestKotlin` and pass the portable ZIP, `desktop-app/build/classes/kotlin/test`, and an evidence directory to the runner. It uses a disposable launcher copy and a fresh profile. The successful run is recorded under `build/reports/33-portable-qualification/auras-portable-qualification-c184e5e37f9d481189907e2dda8f3cf2`.

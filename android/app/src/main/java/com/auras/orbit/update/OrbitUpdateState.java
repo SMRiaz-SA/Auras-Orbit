@@ -37,17 +37,26 @@ public final class OrbitUpdateState {
         workerLive = true;
         downloadPercent = -1;
         prefs(context).edit().clear().putString("phase", "downloading")
-                .putLong("target", target).putString("version", version).putInt("session", -1).commit();
+                .putLong("target", target).putString("version", version).putInt("session", -1).apply();
         return true;
     }
 
     static synchronized void sessionCreated(Context context, int session) {
-        prefs(context).edit().putInt("session", session).commit();
+        persistInstallerBoundary(prefs(context).edit().putInt("session", session));
     }
 
     static synchronized void committing(Context context, int session) {
-        prefs(context).edit().putInt("session", session).putString("phase", "committing").commit();
+        persistInstallerBoundary(prefs(context).edit().putInt("session", session).putString("phase", "committing"));
         changed();
+    }
+
+    // Called on the download worker before proceeding with the installer session.
+    // Persist synchronously so process death cannot lose the session boundary.
+    @android.annotation.SuppressLint("ApplySharedPref")
+    private static void persistInstallerBoundary(SharedPreferences.Editor editor) {
+        if (!editor.commit()) {
+            throw new IllegalStateException("Could not save the installation session state.");
+        }
     }
 
     public static synchronized void workerFinished(Context context, Exception failure) {
@@ -67,7 +76,7 @@ public final class OrbitUpdateState {
     }
 
     public static synchronized void clearResult(Context context) {
-        if (!busy(context)) prefs(context).edit().clear().commit();
+        if (!busy(context)) prefs(context).edit().clear().apply();
     }
 
     static synchronized void installerStatus(Context context, int session, int status,
@@ -79,13 +88,13 @@ public final class OrbitUpdateState {
                 fail(context, "Android did not provide an installation confirmation.");
             } else {
                 p.edit().putString("phase", "confirmation").putBoolean("confirmationLaunched", false)
-                        .putString("confirmationProcess", PROCESS_ID).commit();
+                        .putString("confirmationProcess", PROCESS_ID).apply();
                 pendingConfirmation = confirmation;
                 pendingSession = session;
             }
         } else if (status == PackageInstaller.STATUS_SUCCESS) {
             clearConfirmation();
-            p.edit().putString("phase", "success").commit();
+            p.edit().putString("phase", "success").apply();
         } else {
             clearConfirmation();
             fail(context, message);
@@ -96,7 +105,7 @@ public final class OrbitUpdateState {
     private static void fail(Context context, String message) {
         clearConfirmation();
         prefs(context).edit().putString("phase", "failed")
-                .putString("error", message == null ? "Installation did not complete." : message).commit();
+                .putString("error", message == null ? "Installation did not complete." : message).apply();
     }
 
     private static void clearConfirmation() {
@@ -138,7 +147,7 @@ public final class OrbitUpdateState {
                 }
                 fail(context, "The update did not finish. You can try again.");
             } else {
-                p.edit().putString("phase", resolved).commit();
+                p.edit().putString("phase", resolved).apply();
             }
         }
     }
@@ -171,7 +180,7 @@ public final class OrbitUpdateState {
     }
 
     public static synchronized void acknowledge(Context context) {
-        if (!busy(context)) prefs(context).edit().putBoolean("acknowledged", true).commit();
+        if (!busy(context)) prefs(context).edit().putBoolean("acknowledged", true).apply();
     }
 
     /** Called on the main thread while the shell is resumed. */
@@ -206,7 +215,7 @@ public final class OrbitUpdateState {
                 int session = pendingSession;
                 clearConfirmation();
                 try {
-                    p.edit().putBoolean("confirmationLaunched", true).commit();
+                    p.edit().putBoolean("confirmationLaunched", true).apply();
                     activity.startActivity(confirmation);
                 } catch (RuntimeException failure) {
                     try { activity.getPackageManager().getPackageInstaller().abandonSession(session); }

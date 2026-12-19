@@ -1571,7 +1571,7 @@ public final class OrbitPlayerActivity extends Activity {
         webView.setFocusableInTouchMode(true);
         // YouTube supplies focus indicators for its controls. Avoid a second
         // Android highlight around the entire video surface on TV.
-        if (television && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (television) {
             webView.setDefaultFocusHighlightEnabled(false);
         }
         WebSettings settings = webView.getSettings();
@@ -1642,17 +1642,26 @@ public final class OrbitPlayerActivity extends Activity {
             // Keep the remote in Orbit's controls, outside the YouTube surface.
             webView.setFocusableInTouchMode(false);
             webView.setFocusable(false);
-            webView.setOnTouchListener((view, event) -> true);
             LinearLayout layout = new LinearLayout(this);
             layout.setOrientation(LinearLayout.VERTICAL);
-            layout.addView(webView, new LinearLayout.LayoutParams(-1, 0, 1));
+            // TV playback is controlled exclusively by Orbit's remote-focusable buttons.
+            // Keep pointer events out of the embedded player as well.
+            FrameLayout videoSurface = new FrameLayout(this) {
+                @Override public boolean dispatchTouchEvent(MotionEvent event) { return true; }
+            };
+            videoSurface.addView(webView, new FrameLayout.LayoutParams(-1, -1));
+            layout.addView(videoSurface, new LinearLayout.LayoutParams(-1, 0, 1));
             LinearLayout controls = new LinearLayout(this);
             controls.setGravity(Gravity.CENTER);
             controls.setPadding(dp(12), dp(6), dp(12), dp(6));
             controls.setBackgroundColor(SCREEN);
+            Button exit = addTrailerControl(controls, "Back", "exit");
+            exit.setContentDescription("Back to title");
             Button back = addTrailerControl(controls, "Back 10s", "back");
             Button toggle = addTrailerControl(controls, "Play / Pause", "toggle");
             Button forward = addTrailerControl(controls, "Forward 10s", "forward");
+            exit.setNextFocusRightId(back.getId());
+            back.setNextFocusLeftId(exit.getId());
             toggle.setNextFocusLeftId(back.getId());
             back.setNextFocusRightId(toggle.getId());
             toggle.setNextFocusRightId(forward.getId());
@@ -1674,6 +1683,10 @@ public final class OrbitPlayerActivity extends Activity {
 
     private Button addTrailerControl(LinearLayout controls, String label, String action) {
         Button control = button(label, view -> {
+            if ("exit".equals(action)) {
+                handleBackNavigation();
+                return;
+            }
             WebView webView = youtubeTrailerWebView;
             if (webView != null) {
                 webView.evaluateJavascript("if (typeof orbitTrailerAction === 'function') "
@@ -1695,9 +1708,7 @@ public final class OrbitPlayerActivity extends Activity {
                     .scaleY(focused ? 1.045f : 1f).setDuration(130).start();
         });
         control.setId(View.generateViewId());
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            control.setDefaultFocusHighlightEnabled(false);
-        }
+        control.setDefaultFocusHighlightEnabled(false);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, dp(28));
         params.setMargins(dp(4), 0, dp(4), 0);
         controls.addView(control, params);
@@ -1715,8 +1726,12 @@ public final class OrbitPlayerActivity extends Activity {
         TextView detail = text("This trailer is unavailable. Press Back to return.", 18, TEXT, false);
         detail.setGravity(Gravity.CENTER);
         message.addView(detail, marginParams(-2, -2, 0, 0, 0, 0));
+        Button back = button("Back", v -> handleBackNavigation());
+        back.setContentDescription("Back to title");
+        message.addView(back, marginParams(dp(180), dp(52), 0, 18, 0, 0));
         root.addView(message, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
+        back.requestFocus();
     }
 
     private void hideYouTubeTrailerCustomView() {
