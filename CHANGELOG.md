@@ -4,6 +4,12 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
+## [1.0.0.33] — 2026-12-19 · Local candidate
+
+- Android TV: keep Library navigation aligned across lists, collections and recently saved titles.
+
+- Android TV: move saved poster and episode actions to long Select, keeping directional navigation on the cards.
+- Windows: update release version metadata to 1.0.0.33.
 ## [1.0.0.32](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.32) — 2026-12-19
 
 - Windows: protect provisioned plugin archives and identity records against replacement during strict worker startup.

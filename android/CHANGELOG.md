@@ -4,6 +4,11 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
+## [1.0.0.33] — 2026-12-19 · Local candidate
+
+- Android TV: keep Library navigation aligned across lists, collections and recently saved titles.
+
+- Android TV: use long Select for saved poster actions and episode downloads to keep remote navigation on cards.
 ## [1.0.0.32](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.32) — 2026-12-19
 
 - Android TV: recover missing featured title logos even when backgrounds are already available.

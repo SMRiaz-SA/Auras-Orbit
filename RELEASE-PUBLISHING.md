@@ -1,6 +1,10 @@
 # Release publishing guide
 
-The 1.0.0.32 release uses locally verified deliverables. Confirm the tag, workflow results and draft assets before publication. Build and verify the version declared in the source locally before publishing its assets.
+Releases use locally verified deliverables. Confirm the tag, workflow results and draft assets before publication. Build and verify the version declared in the source locally before publishing its assets.
+
+The 1.0.0.33 candidate is blocked from publication. The clean Windows portable AurasRepo installation reached StreamplayForAuras validation and failed with `Required AppContainer provisioning is missing`. Default isolation requires administrator-provisioned AppContainer records. Compatibility mode does not satisfy this gate.
+
+The portable qualification runner is `.github/scripts/qualify-portable-aurasrepo.ps1`. Compile `:desktop-app:compileTestKotlin` and pass the portable ZIP, `desktop-app/build/classes/kotlin/test`, and an evidence directory to the runner. It uses a disposable launcher copy and a fresh profile. The failed run is recorded under `build/reports/33-portable-qualification/auras-portable-qualification-13f8988e9e4e47bba1c1cdc287eabb3a`.
 
 ## Prepare
 
@@ -11,7 +15,7 @@ The 1.0.0.32 release uses locally verified deliverables. Confirm the tag, workfl
 
 ## Publish the locally verified assets
 
-After separate authorization, create a draft for the existing version tag with `gh release create <version-tag> --draft --verify-tag`. Upload the reviewed files with `gh release upload <version-tag> <files>`. The reviewed release bundle is in `local-releases/1.0.0.32-reconciled`. The build script writes to `desktop-app/build/outputs`. For version `<version>`, the expected files are
+After authorization, create a draft for the existing version tag with `gh release create <version-tag> --draft --verify-tag`. Upload the reviewed files with `gh release upload <version-tag> <files>`. Store the reviewed release bundle in `local-releases/<version>-reconciled`. The build script writes to `desktop-app/build/outputs`. For version `<version>`, the expected files are
 
 - `Auras-Orbit-Setup.exe`
 - `Auras-Orbit-Portable-<version>.zip`

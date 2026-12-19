@@ -2,6 +2,8 @@
 
 **Release version:** 1.0.0.32. Android baseline currently requires API 26 due to maintained dependencies; API 23 restoration is not yet qualified.
 
+The local 1.0.0.33 candidate is blocked from publication. A clean Windows portable install of AurasRepo failed because trusted AppContainer provisioning is missing.
+
 ### Your extensions. Your watchlist. Your screen.
 
 Auras Orbit brings the extensions you choose into one place to discover titles, play streams, and keep your own library and watch progress. It is an independent client: Orbit does not host media or curate provider catalogs, and what you can browse depends on the extensions and add-ons you install.

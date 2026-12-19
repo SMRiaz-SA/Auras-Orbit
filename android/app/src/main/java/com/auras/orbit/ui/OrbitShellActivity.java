@@ -14806,7 +14806,9 @@ public final class OrbitShellActivity extends Activity implements
                     watchedParams.bottomMargin = dp(5);
                     still.addView(watchedBadge, watchedParams);
                 }
-                if (canDownload && !TextUtils.isEmpty(episode.providerData)) {
+                // On TV, long Select opens the episode actions without adding a
+                // second focus target inside the card.
+                if (!television && canDownload && !TextUtils.isEmpty(episode.providerData)) {
                     View downloadEpisode = providerEpisodeDownloadButton(television,
                             providerEpisodeDownloadIconSizeDp(television),
                             () -> selectProviderEpisode(episode, true));
@@ -20104,6 +20106,7 @@ public final class OrbitShellActivity extends Activity implements
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(television ? 36 : 36)));
             page.addView(listHeading, fullWidth());
             GridLayout statusGrid = new GridLayout(this);
+            ArrayList<View> statusCards = new ArrayList<>();
             int columns = television ? (isCompactTelevision() ? 3 : 6) : 2;
             statusGrid.setColumnCount(columns);
             statusGrid.setUseDefaultMargins(false);
@@ -20116,6 +20119,7 @@ public final class OrbitShellActivity extends Activity implements
                 cardParams.height = ViewGroup.LayoutParams.WRAP_CONTENT;
                 cardParams.setMargins(dp(4), dp(4), dp(4), dp(4));
                 statusGrid.addView(card, cardParams);
+                statusCards.add(card);
             }
             page.addView(statusGrid, fullWidth());
             addDivider(page);
@@ -20131,15 +20135,19 @@ public final class OrbitShellActivity extends Activity implements
             createCollection.setTag("library_collection_new");
             createCollection.setTextSize(TypedValue.COMPLEX_UNIT_SP, television
                     ? readableTelevisionTextSize(7, TelevisionTextRole.ACTION) : 10);
-            collectionHeading.addView(createCollection, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(television ? 36 : 36)));
+            // The TV collection grid already contains a create card. A second
+            // action at the far end of the heading pulls focus across the page.
+            if (!television) collectionHeading.addView(createCollection, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
             page.addView(collectionHeading, fullWidth());
             List<Collection> collections = libraryStore.getCollections(profile.id);
             if (collections.isEmpty()) {
                 emptyState(page, "No collections yet", "Create a collection to organize saved titles.");
             }
             GridLayout collectionGrid = new GridLayout(this);
-            collectionGrid.setColumnCount(television ? (isCompactTelevision() ? 2 : 4) : 2);
+            int collectionColumns = television ? (isCompactTelevision() ? 2 : 4) : 2;
+            collectionGrid.setColumnCount(collectionColumns);
+            ArrayList<View> collectionCards = new ArrayList<>();
             collectionGrid.setUseDefaultMargins(false);
             PageWindow.Window collectionsWindow = PageWindow.of(collections.size(),
                     libraryCollectionsPage, LIBRARY_COLLECTIONS_PAGE_SIZE);
@@ -20151,6 +20159,7 @@ public final class OrbitShellActivity extends Activity implements
                 LinearLayout collectionCard = libraryCollectionCard(
                         collection, collectionTitles, television);
                 addLibraryGridCell(collectionGrid, collectionCard, 4, 3);
+                collectionCards.add(collectionCard);
             }
             Button createCollectionCard = actionButton("＋  Create a collection", false,
                     () -> showCreateCollectionDialog(profile.id));
@@ -20159,6 +20168,7 @@ public final class OrbitShellActivity extends Activity implements
                     ? readableTelevisionTextSize(7, TelevisionTextRole.ACTION) : 10);
             createCollectionCard.setMinHeight(dp(television ? 60 : 58));
             collectionGrid.addView(createCollectionCard, libraryGridParams(4, 3));
+            collectionCards.add(createCollectionCard);
             page.addView(collectionGrid, fullWidth());
             addLibrarySectionPager(page, collectionsWindow, television, "collections",
                     () -> { libraryCollectionsPage--; render(); },
@@ -20182,14 +20192,37 @@ public final class OrbitShellActivity extends Activity implements
             seeAll.setTag("library_recent_see_all");
             seeAll.setTextSize(TypedValue.COMPLEX_UNIT_SP, television
                     ? readableTelevisionTextSize(7, TelevisionTextRole.ACTION) : 10);
-            recentHeading.addView(seeAll, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(television ? 36 : 36)));
+            if (!television) recentHeading.addView(seeAll, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
             page.addView(recentHeading, fullWidth());
             List<SavedTitle> recentTitles = libraryStore.getRecentlySaved(profile.id, 6);
+            ArrayList<View> recentCards = new ArrayList<>();
             if (recentTitles.isEmpty()) {
                 emptyState(page, "No saved titles", "Save a title from its details page to see it here.");
             } else {
-                addRecentlySavedPosterRail(page, recentTitles, television, profile.id);
+                recentCards.addAll(addRecentlySavedPosterRail(page, recentTitles, television, profile.id));
+            }
+            if (television) {
+                page.addView(seeAll, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+                ArrayList<List<View>> rows = new ArrayList<>();
+                ArrayList<Integer> widths = new ArrayList<>();
+                addTelevisionLibraryFocusRows(rows, widths, statusCards, columns);
+                addTelevisionLibraryFocusRows(rows, widths, collectionCards, collectionColumns);
+                if (collectionsWindow.lastPage > 0) {
+                    ArrayList<View> pager = new ArrayList<>();
+                    View previous = findTaggedView(page, "library_page_collections_previous");
+                    View next = findTaggedView(page, "library_page_collections_next");
+                    if (previous != null) pager.add(previous);
+                    if (next != null) pager.add(next);
+                    addTelevisionLibraryFocusRows(rows, widths, pager, Math.max(1, pager.size()));
+                }
+                addTelevisionLibraryFocusRows(rows, widths, recentCards, TV_HOME_POSTERS_VISIBLE_COUNT);
+                addTelevisionLibraryFocusRows(rows, widths, Collections.singletonList(seeAll), 1);
+                for (int index = 1; index < rows.size(); index++) {
+                    linkTelevisionLibraryFocusRows(rows.get(index - 1), widths.get(index - 1),
+                            rows.get(index), widths.get(index));
+                }
             }
         } else {
             addJellyfinMediaPage(page, television, profile);
@@ -22196,8 +22229,43 @@ public final class OrbitShellActivity extends Activity implements
         parent.addView(navigation, fullWidth());
     }
 
-    private void addRecentlySavedPosterRail(LinearLayout parent, List<SavedTitle> titles,
+    private static void addTelevisionLibraryFocusRows(List<List<View>> rows, List<Integer> widths,
+            List<View> cards, int columns) {
+        for (int start = 0; start < cards.size(); start += columns) {
+            rows.add(new ArrayList<>(cards.subList(start, Math.min(cards.size(), start + columns))));
+            widths.add(columns);
+        }
+    }
+
+    private static void linkTelevisionLibraryFocusRows(List<View> upper, int upperColumns,
+            List<View> lower, int lowerColumns) {
+        for (int index = 0; index < upper.size(); index++) {
+            View source = upper.get(index);
+            View target = lower.get(Math.min(lower.size() - 1,
+                    (int) ((index + 0.5f) * lowerColumns / upperColumns)));
+            if (target.getId() == View.NO_ID) target.setId(View.generateViewId());
+            if (source.getId() == View.NO_ID) source.setId(View.generateViewId());
+            source.setNextFocusDownId(target.getId());
+            // Several cards may share the same destination. Remember the card
+            // used to enter it so Up returns to that column.
+            View.OnFocusChangeListener previous = source.getOnFocusChangeListener();
+            source.setOnFocusChangeListener((view, focused) -> {
+                if (previous != null) previous.onFocusChange(view, focused);
+                if (focused) target.setNextFocusUpId(view.getId());
+            });
+        }
+        for (int index = 0; index < lower.size(); index++) {
+            View source = lower.get(index);
+            View target = upper.get(Math.min(upper.size() - 1,
+                    (int) ((index + 0.5f) * upperColumns / lowerColumns)));
+            if (target.getId() == View.NO_ID) target.setId(View.generateViewId());
+            source.setNextFocusUpId(target.getId());
+        }
+    }
+
+    private List<View> addRecentlySavedPosterRail(LinearLayout parent, List<SavedTitle> titles,
             boolean television, String profileId) {
+        ArrayList<View> cards = new ArrayList<>();
         requestSavedTitleCatalogCards(profileId,
                 shellState == null ? null : shellState.getRoute(), titles, 0,
                 titles == null ? 0 : titles.size());
@@ -22217,10 +22285,12 @@ public final class OrbitShellActivity extends Activity implements
                     () -> confirmRemoveSavedTitle(profileId, title));
             makeSavedTitlePosterInteractive(poster, title);
             posters.addView(poster, posterParams);
+            cards.add(poster);
         }
         scroll.addView(posters, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         parent.addView(scroll, fullWidth());
+        return cards;
     }
 
     private int savedTitlePosterRailCardWidthPx(boolean television) {
@@ -22240,7 +22310,18 @@ public final class OrbitShellActivity extends Activity implements
         AspectRatioFrameLayout artwork = savedTitlePosterArtwork(title, television);
         artwork.setTag("saved_title_poster_art");
         if (actionLabel != null && cardAction != null) {
-            addSavedTitlePosterAction(artwork, title, television, actionLabel, cardAction);
+            if (television) {
+                card.setOnLongClickListener(view -> {
+                    ArrayList<ProviderContextAction> actions = new ArrayList<>();
+                    actions.add(new ProviderContextAction(actionLabel, cardAction));
+                    showProviderContextActions(savedDisplayTitle(title), actions,
+                            view.getTag() instanceof String ? (String) view.getTag()
+                                    : savedTitlePosterFocusTag(title));
+                    return true;
+                });
+            } else {
+                addSavedTitlePosterAction(artwork, title, television, actionLabel, cardAction);
+            }
         }
         if (television) {
             View focusUnderline = addFocusUnderline(artwork);
