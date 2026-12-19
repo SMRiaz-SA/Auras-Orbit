@@ -1546,7 +1546,15 @@ internal object ProviderRpcJson {
     fun decodeLoadResponse(envelope: JsonNode): LoadResponse {
         val kind = envelope.path("kind").asText()
         val responseType = loadTypes[kind] ?: throw PluginProviderRpcException("Unsupported load response kind '$kind'")
-        return mapper.treeToValue(envelope.path("value"), responseType) as LoadResponse
+        val value = envelope.path("value")
+        // This getter derives a read-only map from episodes. Jackson may try to
+        // merge the serialized map into it, which throws for singleton maps.
+        val decodedValue = if ((kind == "tvSeries" || kind == "anime") && value is ObjectNode) {
+            value.deepCopy().also { it.remove("latestEpisodes") }
+        } else {
+            value
+        }
+        return mapper.treeToValue(decodedValue, responseType) as LoadResponse
     }
 
     fun encodeSubtitle(subtitle: SubtitleFile): ObjectNode = mapper.createObjectNode().apply {

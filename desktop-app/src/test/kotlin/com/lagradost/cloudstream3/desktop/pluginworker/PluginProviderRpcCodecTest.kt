@@ -1,10 +1,13 @@
 package com.lagradost.cloudstream3.desktop.pluginworker
 
+import com.lagradost.cloudstream3.AnimeLoadResponse
+import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SearchResponseList
+import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine
 import com.lagradost.cloudstream3.newAnimeSearchResponse
@@ -64,6 +67,39 @@ class PluginProviderRpcCodecTest {
         val decoded = ProviderRpcJson.decodeLoadResponse(ProviderRpcJson.encodeLoadResponse(load))
         assertEquals("Loaded movie", decoded.name)
         assertEquals(listOf("Recommendation", "Anime"), decoded.recommendations?.map(SearchResponse::name))
+    }
+
+    @Test
+    fun seriesDecoderIgnoresDerivedLatestEpisodes() {
+        val mapper = ProviderRpcJson.mapper
+        val frame = mapper.readTree(
+            """{"kind":"tvSeries","value":{"name":"Series","url":"https://fixture.example/series",
+                "apiName":"RPC Fixture","type":"TvSeries","episodes":[
+                {"data":"one","season":1,"episode":7},{"data":"two","season":2,"episode":3}
+                ],"latestEpisodes":{"None":null}}}""",
+        )
+        val original = frame.toString()
+        val decoded = assertIs<TvSeriesLoadResponse>(ProviderRpcJson.decodeLoadResponse(frame))
+        assertEquals(listOf("one", "two"), decoded.episodes.map { it.data })
+        assertEquals(mapOf(DubStatus.None to 3), decoded.getLatestEpisodes())
+        assertEquals(original, frame.toString())
+
+        val stale = frame.toString().replace("""{"None":null}""", """{"None":999}""")
+        val decodedStale = assertIs<TvSeriesLoadResponse>(ProviderRpcJson.decodeLoadResponse(mapper.readTree(stale)))
+        assertEquals(mapOf(DubStatus.None to 3), decodedStale.getLatestEpisodes())
+    }
+
+    @Test
+    fun animeDecoderIgnoresDerivedLatestEpisodes() {
+        val frame = ProviderRpcJson.mapper.readTree(
+            """{"kind":"anime","value":{"name":"Anime","url":"https://fixture.example/anime",
+                "apiName":"RPC Fixture","type":"Anime",
+                "episodes":{"Subbed":[{"data":"sub","season":1,"episode":4}]},
+                "latestEpisodes":{"Subbed":null}}}""",
+        )
+        val decoded = assertIs<AnimeLoadResponse>(ProviderRpcJson.decodeLoadResponse(frame))
+        assertEquals(listOf("sub"), decoded.episodes[DubStatus.Subbed]?.map { it.data })
+        assertEquals(mapOf(DubStatus.Subbed to 4), decoded.getLatestEpisodes())
     }
 
     @Test

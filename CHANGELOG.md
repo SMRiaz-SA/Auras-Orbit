@@ -4,6 +4,10 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
+- Windows: fix series and anime details failing when a provider returns a read-only latest-episode summary.
+
+- Android TV: update the provider name below playback controls when a link fails over to another provider.
+
 - Windows: create private browser worker folders with protected permissions from the start.
 
 - Windows: improve plugin update reliability with shorter browser worker paths, verified conversion reuse, clearer installation errors and safer recovery.

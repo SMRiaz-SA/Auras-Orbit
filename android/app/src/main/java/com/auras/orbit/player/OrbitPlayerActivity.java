@@ -2426,7 +2426,7 @@ public final class OrbitPlayerActivity extends Activity {
             String caption = sourceCaption(currentSource)
                     + subtitleCaption(subtitlesEnabled ? selectedSubtitleId : "");
             if (infoView != null) infoView.setText(caption);
-            if (bottomSourceView != null) bottomSourceView.setText(sourceCaption(currentSource));
+            updateTvSourceCaption();
         }
         updateProviderDialogRows();
     }
@@ -2974,7 +2974,7 @@ public final class OrbitPlayerActivity extends Activity {
             episodeBlock.setOrientation(LinearLayout.VERTICAL);
             bottomEpisodeView = text(episodeCaption(), 9, TEXT, true);
             bottomEpisodeView.setVisibility(View.GONE);
-            bottomSourceView = text(sourceCaption(currentSource), 9, MUTED, false);
+            bottomSourceView = text(providerCaption(currentSource), 9, MUTED, false);
             episodeBlock.addView(bottomEpisodeView);
             episodeBlock.addView(bottomSourceView, marginParams(-2, -2, 0, dp(2), 0, 0));
             bottomActions.addView(episodeBlock, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -3664,6 +3664,7 @@ public final class OrbitPlayerActivity extends Activity {
         statusView.setVisibility(View.VISIBLE);
         statusView.setText(PlaybackStatusMessages.sourceLoadingMessage(retryingSourceFailureMessage));
         infoView.setText(sourceCaption(source));
+        updateTvSourceCaption();
         updateTitleAndEpisode();
     }
 
@@ -4699,7 +4700,7 @@ public final class OrbitPlayerActivity extends Activity {
             infoView.setText(getString(R.string.player_source_and_subtitle_caption,
                     sourceCaption(chosenSource),
                     subtitleCaption(subtitlesEnabled ? selectedSubtitleId : "")));
-            if (bottomSourceView != null) bottomSourceView.setText(sourceCaption(chosenSource));
+            updateTvSourceCaption();
         });
         if (television) {
             providerDialogApplyButtonId = View.generateViewId();
@@ -8706,6 +8707,16 @@ public final class OrbitPlayerActivity extends Activity {
 
     private String sourceCaption(PlaybackRequest.Source source) {
         return safeLabel(source.label);
+    }
+
+    private String providerCaption(PlaybackRequest.Source source) {
+        if (source == null) return "";
+        return source.providerAttribution.isEmpty()
+                ? sourceCaption(source) : safeLabel(source.providerAttribution);
+    }
+
+    private void updateTvSourceCaption() {
+        if (bottomSourceView != null) bottomSourceView.setText(providerCaption(currentSource));
     }
 
     private String subtitleCaption(String subtitleId) {

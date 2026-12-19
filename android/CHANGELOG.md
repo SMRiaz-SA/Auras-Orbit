@@ -4,6 +4,8 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
+- Android TV: update the provider name below playback controls when a link fails over to another provider.
+
 - Stremio: allow public catalogue requests to follow validated HTTPS redirects while blocking unsafe destinations.
 
 - Android TV: keep featured launcher selections available while Home and providers restore, so selecting a movie or series can open playback.
