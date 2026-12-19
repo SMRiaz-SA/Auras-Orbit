@@ -76,7 +76,10 @@ object LongPathPluginInstallProof {
                 activate = { check(it.readBytes().contentEquals(archive.readBytes())) },
                 expectedInternalName = "BrowserWorkerFixture",
             )
-            check(result == active && active.readBytes().contentEquals(archive.readBytes()))
+            check(result?.canonicalFile == active.canonicalFile) {
+                "Installed destination mismatch: result=$result expected=${active.canonicalFile}"
+            }
+            check(active.readBytes().contentEquals(archive.readBytes())) { "Installed archive differs from fixture" }
             check(validationData != null && !validationData!!.exists())
             check(stage.listFiles().orEmpty().isEmpty())
             println("LONG_PATH_PLUGIN_INSTALL_PROOF_PASSED")
