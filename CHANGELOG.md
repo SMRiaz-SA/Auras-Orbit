@@ -4,6 +4,8 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
+## [1.0.0.31](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.31) — 2026-12-19
+
 - Windows: fix series and anime details failing when a provider returns a read-only latest-episode summary.
 
 - Android TV: update the provider name below playback controls when a link fails over to another provider.

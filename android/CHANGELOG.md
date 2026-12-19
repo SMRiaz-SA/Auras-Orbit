@@ -4,6 +4,8 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
+## [1.0.0.31](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.31) — 2026-12-19
+
 - Android TV: update the provider name below playback controls when a link fails over to another provider.
 
 - Stremio: allow public catalogue requests to follow validated HTTPS redirects while blocking unsafe destinations.

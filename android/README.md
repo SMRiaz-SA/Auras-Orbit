@@ -1,15 +1,15 @@
 # Auras Orbit for Android
 
-**Local development:** 1.0.0.31 (unreleased). Published stable remains 1.0.0.30. Android baseline currently requires API 26 due to maintained dependencies; API 23 restoration is not yet qualified.
+**Local development:** 1.0.0.31 (released). Published stable is 1.0.0.31. Android baseline currently requires API 26 due to maintained dependencies; API 23 restoration is not yet qualified.
 
 Auras Orbit for Android brings your selected extensions to phones and Android TV. Browse provider shelves and catalogs, search for titles and people, play streams, and keep your own library and progress on the device.
 
-**Latest stable release:** [Android APKs, version 1.0.0.30](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.30)<br>
-**Downloads:** [Android APKs, version 1.0.0.30](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.30)
+**Latest stable release:** [Android APKs, version 1.0.0.31](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.31)<br>
+**Downloads:** [Android APKs, version 1.0.0.31](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.31)
 
 ## Install and get started
 
-1. Download an Android APK from the [1.0.0.30 release](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.30) to your phone or TV and install it. Android may ask you to allow installs from the app used to open the APK.
+1. Download an Android APK from the [1.0.0.31 release](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.31) to your phone or TV and install it. Android may ask you to allow installs from the app used to open the APK.
 2. Open Orbit and choose or create a local profile.
 3. Open **Extensions**, add a repository you trust, and install the providers you want to use.
 4. Browse **Home**, search, or use **Explore** for catalogs, genres, and providers.
@@ -43,7 +43,7 @@ The `.orbitlib` library export contains saved titles, provider URLs, statuses, a
 
 ## Links
 
-- [Download Android](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.30)
+- [Download Android](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.31)
 - [Release history](CHANGELOG.md)
 - [Main Orbit guide](../README.md)
 - [Report a problem or request a feature](https://github.com/SMRiaz-SA/Auras-Orbit/issues)

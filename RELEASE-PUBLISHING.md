@@ -1,6 +1,6 @@
 # Release publishing guide
 
-The published baseline is 1.0.0.30. Build and verify the version declared in the source locally before publishing its assets.
+The published baseline is 1.0.0.31. Build and verify the version declared in the source locally before publishing its assets.
 
 ## Prepare
 
