@@ -11,7 +11,7 @@ import kotlin.test.assertTrue
 
 class FactoryResetWorkerTest {
     @Test fun failedResetLaunchRestoresApplicationAccess() {
-        val parent = Files.createTempDirectory("orbit-lifecycle-test-")
+        val parent = Files.createTempDirectory("orbit-lifecycle-test-").toRealPath()
         val previous = System.getProperty("auras.data.dir")
         try {
             System.setProperty("auras.data.dir", parent.resolve("AurasOrbitData").toString())
@@ -30,7 +30,7 @@ class FactoryResetWorkerTest {
     }
 
     @Test fun requiresAnOrdinaryRootAndMatchingResetMarker() {
-        val parent = Files.createTempDirectory("orbit-reset-validation-")
+        val parent = Files.createTempDirectory("orbit-reset-validation-").toRealPath()
         val root = Files.createDirectory(parent.resolve("AurasOrbitData"))
         val token = "a".repeat(64)
         try {

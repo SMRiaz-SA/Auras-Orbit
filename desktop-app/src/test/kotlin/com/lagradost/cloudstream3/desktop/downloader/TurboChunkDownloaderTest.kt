@@ -39,7 +39,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-unvalidated-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-unvalidated-test").toRealPath().toFile()
         try {
             val url = "http://127.0.0.1:${server.address.port}/media"
             val part = java.io.File(directory, "media.part").apply { writeBytes(ByteArray(512_000) { 7 }) }
@@ -90,7 +90,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-unknown-probe-length-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-unknown-probe-length-test").toRealPath().toFile()
         try {
             val url = "http://127.0.0.1:${server.address.port}/media"
             val part = java.io.File(directory, "media.part")
@@ -164,7 +164,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-unknown-probe-resume-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-unknown-probe-resume-test").toRealPath().toFile()
         try {
             val url = "http://127.0.0.1:${server.address.port}/media"
             val part = java.io.File(directory, "media.part").apply { writeBytes(bytes.copyOf(partialLength)) }
@@ -220,7 +220,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-last-modified-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-last-modified-test").toRealPath().toFile()
         try {
             val url = "http://127.0.0.1:${server.address.port}/media"
             val part = java.io.File(directory, "media.part").apply { writeBytes(oldBytes.copyOf(128_000)) }
@@ -281,7 +281,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-resume-entity-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-resume-entity-test").toRealPath().toFile()
         try {
             val url = "http://127.0.0.1:${server.address.port}/media"
             val part = java.io.File(directory, "media.part").apply { writeBytes(ByteArray(128_000) { 9 }) }
@@ -346,7 +346,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-fallback-identity-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-fallback-identity-test").toRealPath().toFile()
         try {
             val url = "http://127.0.0.1:${server.address.port}/media"
             val part = java.io.File(directory, "media.part")
@@ -399,7 +399,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-test").toRealPath().toFile()
         try {
             val part = java.io.File(directory, "media.part")
             part.writeBytes(ByteArray(bytes.size))
@@ -450,7 +450,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-range-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-range-test").toRealPath().toFile()
         try {
             val part = java.io.File(directory, "media.part")
             val result = TurboChunkDownloader(maxWorkers = 2).download(
@@ -511,7 +511,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-cancel-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-cancel-test").toRealPath().toFile()
         try {
             val part = java.io.File(directory, "media.part")
             val job = launch(Dispatchers.IO) {
@@ -563,7 +563,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-geometry-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-geometry-test").toRealPath().toFile()
         try {
             val url = "http://127.0.0.1:${server.address.port}/media"
             val part = java.io.File(directory, "media.part").apply { writeBytes(ByteArray(bytes.size)) }
@@ -613,7 +613,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-completion-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-completion-test").toRealPath().toFile()
         try {
             val part = java.io.File(directory, "media.part")
             val downloader = TurboChunkDownloader(maxWorkers = 2)
@@ -666,7 +666,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-size-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-size-test").toRealPath().toFile()
         try {
             val part = java.io.File(directory, "media.part")
             val result = TurboChunkDownloader(maxWorkers = 2).download(
@@ -723,7 +723,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-416-parallel-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-416-parallel-test").toRealPath().toFile()
         try {
             val part = java.io.File(directory, "media.part")
             val result = TurboChunkDownloader(maxWorkers = 2).download(
@@ -776,7 +776,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-416-resume-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-416-resume-test").toRealPath().toFile()
         try {
             val url = "http://127.0.0.1:${server.address.port}/media"
             val part = java.io.File(directory, "media.part").apply { writeBytes(bytes.copyOf(partialLength)) }
@@ -835,7 +835,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-entity-change-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-entity-change-test").toRealPath().toFile()
         try {
             val part = java.io.File(directory, "media.part")
             val result = TurboChunkDownloader(maxWorkers = 2).download(
@@ -898,7 +898,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-fallback-validator-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-fallback-validator-test").toRealPath().toFile()
         try {
             val part = java.io.File(directory, "media.part")
             val result = TurboChunkDownloader(maxWorkers = 2).download(
@@ -966,7 +966,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-cancelled-entity-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-cancelled-entity-test").toRealPath().toFile()
         try {
             val url = "http://127.0.0.1:${server.address.port}/media"
             val part = java.io.File(directory, "media.part")
@@ -1038,7 +1038,7 @@ class TurboChunkDownloaderTest {
             call.close()
         }
         server.start()
-        val directory = Files.createTempDirectory("orbit-download-chunked-truncate-test").toFile()
+        val directory = Files.createTempDirectory("orbit-download-chunked-truncate-test").toRealPath().toFile()
         try {
             val part = java.io.File(directory, "media.part")
             val result = TurboChunkDownloader(maxWorkers = 2).download(
