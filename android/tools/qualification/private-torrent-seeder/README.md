@@ -24,3 +24,23 @@ is skipped. Stop the host fixture with Ctrl+C. This setup is specific to
 the Android Emulator host alias and has not been qualified on a physical
 device. No public torrent is used.
 
+For P03, start the same executable with `-mode delay` to hold payload reads
+for ten seconds from the first request, then run the healthy byte-integrity
+instrumentation test above. Start with `-mode stall` for an indefinitely
+held request (each read has a 180-second safety limit). Run
+`com.auras.orbit.player.OrbitPrivateTorrentStallP03InstrumentationTest`
+with `-e orbitPrivateTorrentStall true` to exercise cancellation. Enter
+`resume` on the seeder's standard input to release a stalled peer and
+exercise recovery with the byte-integrity test. The modes share the same
+private metainfo and fixed loopback endpoints. Restart the seeder between
+scenarios and stop it after qualification.
+
+The stall test checks cancellation after a five-second blocked read. It
+does not establish the native player's full buffering watchdog deadline.
+
+For uncached recovery, pass `-nonce <lowercase-alphanumeric-id>` to the
+seeder and `-e orbitPrivateTorrentNonce <same-id>` to the byte-integrity test.
+The seeder emits `ORBIT_PAYLOAD_BLOCKED` on the first delayed or stalled read.
+For a stall, wait for that signal before entering `resume`. Enter `stop` to
+shut down gracefully and remove the fixture's temporary directory.
+

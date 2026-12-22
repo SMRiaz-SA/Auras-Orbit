@@ -7,5 +7,7 @@ package com.lagradost.cloudstream3
 class MainActivity {
     companion object {
         val afterPluginsLoadedEvent = com.lagradost.cloudstream3.utils.Event<Boolean>()
+        val bookmarksUpdatedEvent = com.lagradost.cloudstream3.utils.Event<Boolean>()
+        val reloadLibraryEvent = com.lagradost.cloudstream3.utils.Event<Boolean>()
     }
 }

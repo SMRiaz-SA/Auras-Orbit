@@ -26,6 +26,8 @@ public final class OrbitPrivateTorrentPlaybackInstrumentationTest {
     @Test public void privateFixtureStreamsExpectedBytes() throws Exception {
         Assume.assumeTrue("private fixture must be explicitly enabled", "true".equals(
                 InstrumentationRegistry.getArguments().getString("orbitPrivateTorrentFixture")));
+        String nonce = InstrumentationRegistry.getArguments().getString("orbitPrivateTorrentNonce", "");
+        assertTrue("invalid fixture identity", nonce.isEmpty() || nonce.matches("[a-z0-9]{1,32}"));
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         byte[] expected = new byte[65536];
         for (int i = 0; i < expected.length; i++) expected[i] = (byte) (i % 251);
@@ -38,7 +40,9 @@ public final class OrbitPrivateTorrentPlaybackInstrumentationTest {
         String tracker = "http://10.0.2.2:18764/announce";
         ByteArrayOutputStream meta = new ByteArrayOutputStream();
         meta.write(("d8:announce" + tracker.length() + ":" + tracker
-                + "4:infod6:lengthi65536e4:name11:fixture.mp412:piece lengthi16384e6:pieces80:")
+                + "4:infod6:lengthi65536e4:name11:fixture.mp4"
+                + (nonce.isEmpty() ? "" : "5:nonce" + nonce.length() + ":" + nonce)
+                + "12:piece lengthi16384e6:pieces80:")
                 .getBytes(StandardCharsets.US_ASCII));
         meta.write(pieces.toByteArray());
         meta.write("7:privatei1eee".getBytes(StandardCharsets.US_ASCII));

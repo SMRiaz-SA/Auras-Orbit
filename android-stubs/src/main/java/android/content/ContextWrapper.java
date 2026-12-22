@@ -17,4 +17,9 @@ public class ContextWrapper extends Context {
     public Context getBaseContext() {
         return baseContext;
     }
+
+    @Override
+    public android.content.pm.ApplicationInfo getApplicationInfo() {
+        return baseContext == this ? super.getApplicationInfo() : baseContext.getApplicationInfo();
+    }
 }

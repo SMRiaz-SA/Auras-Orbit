@@ -31,8 +31,8 @@ fun ComposeNativeWebPlayer(
     subtitles: List<com.lagradost.cloudstream3.SubtitleFile> = emptyList(),
     startPositionMs: Long,
     shouldPauseForResume: Boolean = false,
-    onPlaybackReady: () -> Unit,
-    onPlaybackError: (String) -> Unit,
+    onPlaybackReady: (Long) -> Unit,
+    onPlaybackError: (Long, String) -> Unit,
     onFinished: () -> Unit,
     onPositionChange: (Long, Long) -> Unit,
     onCloseRequest: () -> Unit,
@@ -84,6 +84,7 @@ fun ComposeNativeWebPlayer(
     }
 
     val currentOnPlaybackReady by rememberUpdatedState(onPlaybackReady)
+    val currentPlaybackGeneration by rememberUpdatedState(playbackGeneration)
     val currentOnPlaybackError by rememberUpdatedState(onPlaybackError)
     val currentOnFinished by rememberUpdatedState(onFinished)
     val currentOnPositionChange by rememberUpdatedState(onPositionChange)
@@ -299,6 +300,10 @@ fun ComposeNativeWebPlayer(
         }
     }
 
+    // The native listener survives recompositions. Resolve the current snapshot
+    // when a newly loaded WebView announces readiness.
+    val currentPushSyncState by rememberUpdatedState(::pushSyncStateToWebView)
+
     LaunchedEffect(isUiReady, isLoading, links, currentLinkIndex, episodes, currentEpisodeId, currentEpisodeNumber, currentSeasonNumber, audioTracks, subtitleTracks, videoTracks, chapters, currentChapterIndex, proxyAudioTracks, proxySubtitleTracks, proxyVideoTracks, loadingStatusText, isProbing, isPlaybackReady, isScraping, failedLinks, backdropUrl, logoUrl, title, activeShader, activeLazyVideoTrackUrl, activeLazyAudioTrackUrl, activeSkipInterval, skipIntervals, resolution, plot, year, tags, contentRating, rating, activeSubtitleOverrideEnabled, isLive, isAudioOnlyStream, isAudioMode, actors, isExhausted, exhaustionReason, exhaustionDiagnostics) {
         if (isUiReady) {
             if (isScraping && !isExhausted && !isLoading) {
@@ -402,9 +407,11 @@ fun ComposeNativeWebPlayer(
         startPositionMs = startPositionMs,
         shouldPauseForResume = shouldPauseForResume,
         playbackGeneration = playbackGeneration,
-        onPlaybackReady = {
-            nativeSurface.executeScript("if (window.__dismissProbingOverlay) window.__dismissProbingOverlay();")
-            currentOnPlaybackReady()
+        onPlaybackReady = { generation ->
+            if (generation == currentPlaybackGeneration) {
+                nativeSurface.executeScript("if (window.__dismissProbingOverlay) window.__dismissProbingOverlay();")
+            }
+            currentOnPlaybackReady(generation)
         },
         onPlaybackError = currentOnPlaybackError,
         onFinished = currentOnFinished,
@@ -504,7 +511,7 @@ fun ComposeNativeWebPlayer(
                         is PlayerInboundEvent.UiReady -> {
                             isUiReady = true
                             pushMetadataToWebView()
-                            pushSyncStateToWebView()
+                            currentPushSyncState()
                             val nativeHandle = playerState?.getNativeHandleValue() ?: com.sun.jna.Pointer.nativeValue(handle)
                             if (nativeHandle != 0L) {
                                 nativeSurface.startMpvSync(nativeHandle)

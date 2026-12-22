@@ -86,6 +86,21 @@ data class DownloadTask(
         }
 }
 
+internal object DownloadSizeLimits {
+    const val METADATA_BYTES = 8 * 1024 * 1024
+    const val EXECUTABLE_BYTES = 512L * 1024 * 1024
+
+    fun checkLength(length: Long, maximum: Long) {
+        require(length <= maximum) { "Download exceeds the permitted size" }
+    }
+
+    fun checkChunk(downloaded: Long, count: Int, maximum: Long) {
+        require(count >= 0 && downloaded >= 0 && downloaded <= maximum - count) {
+            "Download exceeds the permitted size"
+        }
+    }
+}
+
 object AppDownloadManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val taskLock = Any()
@@ -120,7 +135,10 @@ object AppDownloadManager {
             call.execute().use { response ->
                 if (!response.isSuccessful) throw IllegalStateException("Could not verify release asset: HTTP ${response.code}")
                 val body = response.body
-                val assets = mapper.readTree(body.string()).path("assets")
+                DownloadSizeLimits.checkLength(body.contentLength(), DownloadSizeLimits.METADATA_BYTES.toLong())
+                val bytes = body.byteStream().use { it.readNBytes(DownloadSizeLimits.METADATA_BYTES + 1) }
+                DownloadSizeLimits.checkLength(bytes.size.toLong(), DownloadSizeLimits.METADATA_BYTES.toLong())
+                val assets = mapper.readTree(bytes).path("assets")
                 val asset = assets.firstOrNull { it.path("name").asText() == segments[5] }
                     ?: throw IllegalStateException("Release asset not found in GitHub metadata")
                 val digest = asset.path("digest").asText()
@@ -155,7 +173,7 @@ object AppDownloadManager {
                 var currentSpeed = 0L
 
                 try {
-                    AppLogger.i("AppDownloadManager: Starting download '$title' from $url")
+                    AppLogger.i("AppDownloadManager: Starting download")
                     val expectedDigest = expectedReleaseDigest(url, id, generationId)
                     val digest = MessageDigest.getInstance("SHA-256")
                     val request = Request.Builder().url(url).build()
@@ -164,10 +182,11 @@ object AppDownloadManager {
                     try {
                         call.execute().use { response ->
                             if (!response.isSuccessful) {
-                                throw IllegalStateException("HTTP ${response.code} ${response.message}")
+                                throw IllegalStateException("HTTP ${response.code}")
                             }
                             val body = response.body
                             val contentLength = body.contentLength()
+                            DownloadSizeLimits.checkLength(contentLength, DownloadSizeLimits.EXECUTABLE_BYTES)
 
                             updateRunningTask(id, generationId) { it.copy(totalBytes = contentLength) }
 
@@ -179,6 +198,7 @@ object AppDownloadManager {
 
                                     while (input.read(buffer).also { read = it } != -1) {
                                         currentCoroutineContext().ensureActive()
+                                        DownloadSizeLimits.checkChunk(downloaded, read, DownloadSizeLimits.EXECUTABLE_BYTES)
                                         output.write(buffer, 0, read)
                                         digest.update(buffer, 0, read)
                                         downloaded += read
@@ -235,13 +255,12 @@ object AppDownloadManager {
                                         speedBytesPerSec = 0L,
                                     )
                                 }
-                                AppLogger.i("AppDownloadManager: Successfully downloaded '$title' to ${targetFile.absolutePath}")
+                                AppLogger.i("AppDownloadManager: Download completed")
                                 try {
                                     onComplete?.invoke(targetFile)
                                 } catch (callbackError: Exception) {
                                     AppLogger.e(
-                                        "AppDownloadManager: Completion callback failed for '$title': ${callbackError.message}",
-                                        callbackError,
+                                        "AppDownloadManager: Completion callback failed (${callbackError.javaClass.simpleName})",
                                     )
                                 }
                             }
@@ -259,15 +278,15 @@ object AppDownloadManager {
                         if (tempFile.exists()) tempFile.delete()
                     }
                     if (cancelled) {
-                        AppLogger.i("AppDownloadManager: Download '$title' cancelled by user")
+                        AppLogger.i("AppDownloadManager: Download cancelled")
                         updateRunningTask(id, generationId) { it.copy(status = TaskStatus.CANCELLED, speedBytesPerSec = 0L) }
                         scheduleDismiss(id, generationId, 1500L)
                     } else {
-                        AppLogger.e("AppDownloadManager: Download '$title' failed: ${e.message}", e)
+                        AppLogger.e("AppDownloadManager: Download failed (${e.javaClass.simpleName})")
                         updateRunningTask(id, generationId) {
                             it.copy(
                                 status = TaskStatus.FAILED,
-                                errorMessage = e.message ?: "Download failed",
+                                errorMessage = "Download failed",
                                 speedBytesPerSec = 0L,
                             )
                         }

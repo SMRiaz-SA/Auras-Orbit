@@ -17,6 +17,7 @@
 #include <initguid.h>
 #include "WebView2.h"
 #include "ControlsUrlPolicy.h"
+#include "windows/bundled_dll.h"
 
 // File logging macro for production debugging
 static std::ofstream g_logFile;
@@ -628,9 +629,7 @@ LRESULT CALLBACK MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     static HMODULE mpvDll = nullptr;
                     static mpv_get_property_fn get_prop = nullptr;
                     if (!mpvDll) {
-                        mpvDll = LoadLibraryA("libmpv-2.dll");
-                        if (!mpvDll) mpvDll = LoadLibraryA("mpv-2.dll");
-                        if (!mpvDll) mpvDll = LoadLibraryA("mpv.dll");
+                        mpvDll = loadBundledMpv();
                         if (mpvDll) {
                             get_prop = (mpv_get_property_fn)GetProcAddress(mpvDll, "mpv_get_property");
                             if (!g_mpv_get_property)
@@ -928,30 +927,7 @@ void runNativeUiThread(HWND hostHwnd, int width, int height) {
     // Windows to search the CWD first — in the installed .exe the CWD is {app}\ root,
     // NOT the {app}\app\resources\jni\ subfolder where WebView2Loader.dll lives.
     // This was the root cause of WebView2 silently failing in the installed build.
-    HMODULE hLoader = GetModuleHandleW(L"WebView2Loader.dll");
-    if (!hLoader) {
-        // Get our own DLL's HMODULE using a static variable address (always in this DLL)
-        static int s_selfMarker = 0;
-        HMODULE hSelf = nullptr;
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            (LPCWSTR)&s_selfMarker,
-            &hSelf);
-        // Get the directory of this DLL and load WebView2Loader.dll from the same folder
-        wchar_t selfPath[MAX_PATH] = {};
-        GetModuleFileNameW(hSelf, selfPath, MAX_PATH);
-        std::wstring jniDir(selfPath);
-        auto lastSlash = jniDir.find_last_of(L"\\/");
-        if (lastSlash != std::wstring::npos) jniDir = jniDir.substr(0, lastSlash + 1);
-        std::wstring loaderPath = jniDir + L"WebView2Loader.dll";
-    LOG_TO_FILE("[NativeBridge] Resolving WebView2Loader path");
-        hLoader = LoadLibraryW(loaderPath.c_str());
-        if (!hLoader) {
-            // Fallback: try bare name (works in dev where CWD has the DLL)
-            LOG_TO_FILE("[NativeBridge] Absolute load failed (error=" << GetLastError() << "), falling back to bare name");
-            hLoader = LoadLibraryW(L"WebView2Loader.dll");
-        }
-    }
+    HMODULE hLoader = loadBundledWebViewLoader();
 
     auto createEnvFunc = hLoader ? (CreateCoreWebView2EnvironmentWithOptionsFunc)
         GetProcAddress(hLoader, "CreateCoreWebView2EnvironmentWithOptions") : nullptr;
@@ -1118,23 +1094,7 @@ void runWebView2WarmupThread(std::wstring controlsUrl, HANDLE stopEvent) {
     if (FAILED(oleResult)) return;
     struct OleGuard { ~OleGuard() { OleUninitialize(); } } oleGuard;
 
-    HMODULE hLoader = GetModuleHandleW(L"WebView2Loader.dll");
-    if (!hLoader) {
-        static int s_selfMarker = 0;
-        HMODULE hSelf = nullptr;
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            (LPCWSTR)&s_selfMarker,
-            &hSelf);
-        wchar_t selfPath[MAX_PATH] = {};
-        GetModuleFileNameW(hSelf, selfPath, MAX_PATH);
-        std::wstring jniDir(selfPath);
-        auto lastSlash = jniDir.find_last_of(L"\\/");
-        if (lastSlash != std::wstring::npos) jniDir = jniDir.substr(0, lastSlash + 1);
-        std::wstring loaderPath = jniDir + L"WebView2Loader.dll";
-        hLoader = LoadLibraryW(loaderPath.c_str());
-        if (!hLoader) hLoader = LoadLibraryW(L"WebView2Loader.dll");
-    }
+    HMODULE hLoader = loadBundledWebViewLoader();
     if (!hLoader) return;
 
     auto createEnvFunc = hLoader ? (CreateCoreWebView2EnvironmentWithOptionsFunc)

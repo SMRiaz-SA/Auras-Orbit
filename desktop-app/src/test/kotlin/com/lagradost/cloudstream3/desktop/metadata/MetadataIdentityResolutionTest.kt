@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.desktop.metadata
 
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.desktop.metadata.providers.acceptsTvMazeIdentity
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -12,6 +13,15 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
 class MetadataIdentityResolutionTest {
+    @Test
+    fun tvMazeRejectsConflictingCosmosIdentity() {
+        assertEquals(false, acceptsTvMazeIdentity("tt2395695", "tt0081846", 2014, 1980))
+        assertEquals(false, acceptsTvMazeIdentity("tt2395695", null, 2014, 2014))
+        assertEquals(false, acceptsTvMazeIdentity(null, null, 2014, 1980))
+        assertEquals(true, acceptsTvMazeIdentity("tt2395695", "tt2395695", 2014, 2014))
+        assertEquals(true, acceptsTvMazeIdentity(null, null, null, 1980))
+    }
+
     @AfterEach
     fun clearIdentityCache() {
         MetadataPipeline.clearCache()

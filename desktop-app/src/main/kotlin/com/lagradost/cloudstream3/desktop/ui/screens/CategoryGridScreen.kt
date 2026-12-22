@@ -223,10 +223,10 @@ fun ComposeCategoryGridScreen(
                     provider = itemProvider,
                     aspectRatio = if (hasLandscapeItems) 16f / 9f else null,
                     onClick = {
-                        onNavigate(Config.Details(itemProvider.name, item.url, item.name, item.posterUrl, null, false))
+                        onNavigate(Config.Details(itemProvider.name, item.url, item.name, item.posterUrl, null, false, sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(itemProvider)))
                     },
                     onPlayClick = {
-                        onNavigate(Config.Details(itemProvider.name, item.url, item.name, item.posterUrl, null, true))
+                        onNavigate(Config.Details(itemProvider.name, item.url, item.name, item.posterUrl, null, true, sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(itemProvider)))
                     },
                 )
             }

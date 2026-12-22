@@ -71,6 +71,8 @@ fun exitWindowsFullscreen(frame: javax.swing.JFrame) {
         java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.fullScreenWindow = null
         return
     }
+    // Disposal can run after the native peer has been destroyed.
+    if (!frame.isDisplayable) return
     try {
         val hwnd = com.sun.jna.Native.getComponentID(frame)
         com.lagradost.cloudstream3.desktop.player.webview.NativePlayerBridge.setFullscreen(

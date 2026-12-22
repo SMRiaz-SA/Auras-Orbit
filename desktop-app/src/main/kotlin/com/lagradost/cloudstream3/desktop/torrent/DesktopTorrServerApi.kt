@@ -85,13 +85,13 @@ class DesktopTorrServerApi(
                 val body = res.body.byteStream().readBoundedBytes(8 * 1024 * 1024)
                 val root = mapper.readTree(body)
                 val hash = root.get("hash")?.asText()?.takeIf { it.isNotBlank() }
-                AppLogger.d("TorrServer added torrent: $hash")
+                AppLogger.d("TorrServer add completed")
                 hash
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            AppLogger.e("TorrServer addTorrent error: ${e.message}")
+            AppLogger.e("TorrServer addTorrent failed (${e.javaClass.simpleName})")
             null
         }
     }

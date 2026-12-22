@@ -5,6 +5,7 @@ import com.lagradost.runtime.security.PluginArchiveLimits
 import java.io.File
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -36,7 +37,7 @@ object DexConversionWorker {
         require(source.length() <= 64L * 1024 * 1024) { "Plugin archive exceeds compressed size limit" }
         val parent = destination.absoluteFile.parentFile
         require(parent.isDirectory) { "Conversion output directory does not exist" }
-        val work = Files.createTempDirectory(parent.toPath(), ".orbit-conversion-").toFile()
+        val work = Files.createTempDirectory(parent.toPath().toRealPath(), ".orbit-conversion-").toFile()
         var process: Process? = null
         try {
             File(work, PluginArchiveFilter.TRANSIENT_WORK_MARKER).writeText("isolated-conversion")
@@ -108,12 +109,21 @@ object DexConversionWorker {
      * On Windows a recently terminated process or antivirus may still hold a
      * file handle briefly. Never remove the transient marker while data remains.
      */
-    private fun cleanWorkDirectory(work: File) {
+    internal fun cleanWorkDirectory(work: File) {
         val marker = File(work, PluginArchiveFilter.TRANSIENT_WORK_MARKER)
         repeat(20) {
-            if (!work.exists()) return
+            if (Files.notExists(work.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+            val ordinaryDirectory = try {
+                NoFollowTreeDeletion.isDirectoryWithoutLinks(work.toPath())
+            } catch (_: java.io.IOException) {
+                return
+            }
+            if (!ordinaryDirectory) {
+                NoFollowTreeDeletion.deleteIfPossible(work.toPath())
+                return
+            }
             val remaining = work.listFiles()?.filter { it != marker } ?: return
-            remaining.forEach { it.deleteRecursively() }
+            remaining.forEach { NoFollowTreeDeletion.deleteIfPossible(it.toPath()) }
             if (work.listFiles()?.all { it == marker } == true) {
                 marker.delete()
                 if (work.delete() || !work.exists()) return

@@ -1,6 +1,5 @@
 package com.lagradost.cloudstream3.desktop.ui.screens.player
 
-import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MovieLoadResponse
@@ -60,15 +59,14 @@ class PlayerStreamScraper(
             cancelPreScrape()
             return
         }
-        val apiName = currentData.history.apiName.takeIf { it.isNotBlank() } ?: currentData.loadResponse?.apiName
-        val provider = apiName?.let { APIHolder.getApiFromNameNull(it) } ?: run {
+        val provider = ProviderOwnership.resolve(currentData) ?: run {
             cancelPreScrape()
             return
         }
 
         val profileId = ProfileManager.activeProfileId
         preScrapeNextEpisode(nextEp, provider, profileId, currentData.history.showUrl) {
-            ProfileManager.activeProfileId == profileId && apiName?.let { APIHolder.getApiFromNameNull(it) } === provider
+            ProfileManager.activeProfileId == profileId && ProviderOwnership.resolve(currentData) === provider
         }
     }
 

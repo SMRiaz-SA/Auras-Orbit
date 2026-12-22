@@ -27,7 +27,7 @@ object PlatformPaths {
     }
 
     /** The base application data directory, OS-aware. */
-    val appDataDir: File by lazy {
+    fun appDataDirectoryLocation(): File {
         val customDirProp = System.getProperty("auras.data.dir")
             ?.takeIf { it.isNotBlank() }
         val userDir = System.getProperty("user.dir")
@@ -42,9 +42,10 @@ object PlatformPaths {
                 OS.UNKNOWN -> System.getProperty("user.home")
             }
         val portable = File(userDir, "portable.txt").exists()
-        resolveAppDataDirectory(File(userDir), File(basePath), portable, customDirProp)
-            .also { it.mkdirs() }
+        return resolveAppDataDirectory(File(userDir), File(basePath), portable, customDirProp)
     }
+
+    val appDataDir: File by lazy { appDataDirectoryLocation().also { it.mkdirs() } }
 
     /** Directory for persistent data store (bookmarks, history, preferences). */
     val dataDir: File by lazy {

@@ -93,13 +93,13 @@ fun HomeHistoryRow(
             val isCleanMode by AppearanceConfig.cleanModeEnabled.collectAsState()
 
             val providerMap = remember(currentList, providers) {
-                val map = providers.associateBy { it.name }
                 currentList.associate { history ->
                     history.parentId to if (com.lagradost.cloudstream3.desktop.ui.GlobalMediaLauncher.isNetworkStreamHistory(history)) {
                         null
                     } else {
-                        map[history.apiName]
-                            ?: com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(history.apiName)
+                        com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
+                            null, history.apiName, history.sourcePluginId, providers,
+                        )
                     }
                 }
             }

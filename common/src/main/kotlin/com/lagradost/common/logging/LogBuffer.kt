@@ -9,6 +9,9 @@ import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.atomic.AtomicLong
 
+/** A diagnostic assembled exclusively from exception types and sanitized frames. */
+class SanitizedLogThrowable internal constructor(val diagnosticTrace: String) : RuntimeException(diagnosticTrace)
+
 /**
  * Thread-safe ring buffer and reactive log dispatcher for CloudStream Dev Studio.
  * Maintains an in-memory window of recent logs with zero memory leaks.
@@ -90,7 +93,7 @@ object LogBuffer {
             }
             appendThrowable(throwable, "")
         }
-        return RuntimeException(safeTrace.trimEnd()).apply { stackTrace = emptyArray() }
+        return SanitizedLogThrowable(safeTrace.trimEnd()).apply { stackTrace = emptyArray() }
     }
 
     fun record(

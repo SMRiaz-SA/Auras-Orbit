@@ -241,8 +241,7 @@ fun EmbeddedVideoPlayer(
                     val displayEpisodeNumber = targetEpisodeData?.episode ?: actualLaunchData.history.episode
                     val displaySeasonNumber = targetEpisodeData?.season ?: actualLaunchData.history.season
                     val episodes = uiState.episodes
-                    val provider = actualLaunchData.loadResponse?.apiName?.let { com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(it) }
-                        ?: actualLaunchData.history.apiName.let { com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(it) }
+                    val provider = ProviderOwnership.resolve(actualLaunchData)
 
                     val rawSeriesPoster = actualLaunchData.loadResponse?.posterUrl?.takeIf { it.isNotBlank() }
                         ?: actualLaunchData.history.posterUrl?.takeIf { it.isNotBlank() }
@@ -291,7 +290,7 @@ fun EmbeddedVideoPlayer(
                         contentRating = contentRating,
                         rating = rating,
                         actors = actualLaunchData.enrichedActors ?: actualLaunchData.loadResponse?.actors ?: emptyList(),
-                        isLive = actualLaunchData.loadResponse?.type == com.lagradost.cloudstream3.TvType.Live || safeLink?.name?.contains("Live", ignoreCase = true) == true || safeLink?.url?.contains("live", ignoreCase = true) == true,
+                        isLive = actualLaunchData.loadResponse?.type == com.lagradost.cloudstream3.TvType.Live,
                         subtitles = actualLaunchData.subtitles,
                         isExiting = isExiting,
                         startPositionMs = computedStartPos,
@@ -317,11 +316,11 @@ fun EmbeddedVideoPlayer(
                         onRetryPlayback = {
                             viewModel.onEvent(PlayerUiEvent.OnRetryPlayback)
                         },
-                        onLinkChange = { targetUrl ->
+                        onLinkChange = linkChange@{ targetUrl ->
+                            if (!viewModel.selectSource(targetUrl)) return@linkChange
                             com.lagradost.common.logging.AppLogger.i("EmbeddedVideoPlayer: onLinkChange -> $targetUrl")
                             playerState.pause()
                             isLoading = true
-                            viewModel.onEvent(PlayerUiEvent.OnLinkChange(targetUrl))
                         },
                         onEpisodeChange = { epId ->
                             com.lagradost.common.logging.AppLogger.i("EmbeddedVideoPlayer: onEpisodeChange triggered -> new episodeId: $epId")
@@ -351,7 +350,8 @@ fun EmbeddedVideoPlayer(
                                 viewModel.onEvent(PlayerUiEvent.OnInit(actualLaunchData.copy(startPositionMs = 0L)))
                             }
                         },
-                        onPlaybackReady = {
+                        onPlaybackReady = ready@{ generation ->
+                            if (!viewModel.isCurrentAttempt(generation)) return@ready
                             com.lagradost.common.logging.AppLogger.i("EmbeddedVideoPlayer: onPlaybackReady for link index $displayLinkIndex")
                             if (!diagnosticFirstFrame && safeLink != null) {
                                 diagnosticFirstFrame = true
@@ -373,7 +373,7 @@ fun EmbeddedVideoPlayer(
                                 )
                             }
                             isLoading = false
-                            viewModel.onEvent(PlayerUiEvent.OnPlaybackReady)
+                            viewModel.onEvent(PlayerUiEvent.OnPlaybackReady(generation))
                             nativeSurface.postMessage("{\"type\":\"dismiss_probing\"}")
 
                             val currentEp = episodes.find { it.data == actualLaunchData.history.episodeId }
@@ -420,11 +420,12 @@ fun EmbeddedVideoPlayer(
                             nativeSurface.executeScript("window.showVideoEnded && window.showVideoEnded($hasNext, $autoPlay);")
                             viewModel.onEvent(PlayerUiEvent.OnPlaybackFinished)
                         },
-                        onPlaybackError = { err ->
+                        onPlaybackError = error@{ generation, err ->
+                            if (!viewModel.isCurrentAttempt(generation)) return@error
                             com.lagradost.common.logging.AppLogger.e("EmbeddedVideoPlayer: Playback error — $err")
                             val failedUrl = uiState.activeLink?.url
                             if (failedUrl != null) {
-                                viewModel.onEvent(PlayerUiEvent.OnPlaybackError(failedUrl, reason = err))
+                                viewModel.onEvent(PlayerUiEvent.OnPlaybackError(generation, failedUrl, reason = err))
                             }
                             isLoading = true
                         },

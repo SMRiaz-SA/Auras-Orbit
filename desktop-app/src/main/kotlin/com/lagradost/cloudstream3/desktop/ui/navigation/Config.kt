@@ -27,6 +27,7 @@ sealed class Config {
         val targetEpisodeId: String? = null,
         val targetEpisode: Int? = null,
         val playNextEpisode: Boolean = false,
+        val sourcePluginId: String? = null,
     ) : Config()
     data class CategoryGrid(
         val providerName: String,

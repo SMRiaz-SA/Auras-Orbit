@@ -5,14 +5,19 @@ import com.fasterxml.jackson.module.kotlin.readValue
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.common.logging.AppLogger
 import com.lagradost.common.net.readBoundedBytes
+import com.lagradost.runtime.loader.NoFollowTreeDeletion
 import kotlinx.coroutines.*
 import okhttp3.*
 import java.io.File
 import java.net.URI
+import com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerDirectory
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
 object SystemBrowserCdpBypass {
@@ -91,14 +96,17 @@ object SystemBrowserCdpBypass {
         val pendingFetches: ConcurrentHashMap<Int, CompletableDeferred<String?>> = ConcurrentHashMap(),
         val messageId: AtomicInteger = AtomicInteger(10000),
         var watchdogJob: Job? = null,
+        val browserPath: String = "",
     ) {
         val apexDomain: String get() = domain
+        internal var closed: Boolean = false
     }
 
     // Active proxy sessions keyed by domain
     private val activeSessions = ConcurrentHashMap<String, ProxySession>()
 
-    @Volatile private var pendingSession: ProxySession? = null
+    private val pendingSessionRef = AtomicReference<ProxySession?>()
+    private val pendingSession: ProxySession? get() = pendingSessionRef.get()
     private const val PROXY_IDLE_TIMEOUT_MS = 300_000L // 5 minutes idle timeout
 
     /**
@@ -145,7 +153,7 @@ object SystemBrowserCdpBypass {
         return url.takeIf {
             uri.scheme.equals("ws", ignoreCase = true) && uri.host == "127.0.0.1" &&
                 uri.port == port && uri.rawUserInfo == null && uri.rawQuery == null &&
-                uri.rawFragment == null && uri.rawPath?.startsWith("/devtools/page/") == true
+                uri.rawFragment == null && uri.rawPath?.matches(Regex("/devtools/page/[A-Za-z0-9_-]+")) == true
         }
     }
 
@@ -182,7 +190,7 @@ object SystemBrowserCdpBypass {
             com.lagradost.common.storage.DesktopDataStore.PREF_ALLOW_CF_BYPASS,
         ) ?: false
         if (!isBypassAllowed) {
-            AppLogger.d("$TAG: Automatic challenge solving is disabled; waiting for interactive browser clearance for $targetUrl.")
+            AppLogger.d("$TAG: Automatic challenge solving is disabled; waiting for interactive browser clearance.")
             return false
         }
 
@@ -200,7 +208,7 @@ object SystemBrowserCdpBypass {
 
         // 1. If targetUrl HTML is already in SettledPageCache, skip browser launch
         if (SettledPageCache.get(targetUrl) != null) {
-            AppLogger.i("$TAG: Settled HTML already available in cache for $targetUrl. Skipping browser launch.")
+            AppLogger.i("$TAG: Settled HTML already available in cache. Skipping browser launch.")
             return true
         }
 
@@ -214,21 +222,21 @@ object SystemBrowserCdpBypass {
         val now = System.currentTimeMillis()
         val timeSinceDismissal = now - lastUserDismissalTimestamp
         if (timeSinceDismissal < USER_DISMISSAL_COOLDOWN_MS) {
-            AppLogger.w("$TAG: Suppressing clearance window for $targetUrl — user dismissed a solver window ${timeSinceDismissal / 1000}s ago.")
+            AppLogger.w("$TAG: Suppressing clearance window — user dismissed a solver window ${timeSinceDismissal / 1000}s ago.")
             return false
         }
 
         // 4. Minimum inter-window cooldown (10s between any windows)
         val timeSinceLastClose = now - lastWindowCloseTimestamp
         if (timeSinceLastClose < INTER_WINDOW_COOLDOWN_MS && !isBrowserOpen) {
-            AppLogger.w("$TAG: Suppressing clearance window for $targetUrl — minimum cooldown active (${timeSinceLastClose / 1000}s ago).")
+            AppLogger.w("$TAG: Suppressing clearance window — minimum cooldown active (${timeSinceLastClose / 1000}s ago).")
             return false
         }
 
         // 5. If an active proxy session already exists for this domain, navigate the existing tab to targetUrl
         val activeSession = getSessionForHost(host)
         if (activeSession != null && activeSession.webSocket != null) {
-            AppLogger.i("$TAG: Active browser proxy found for $host. Navigating tab to $targetUrl...")
+            AppLogger.i("$TAG: Active browser proxy found for $host. Navigating tab...")
             val navigated = navigateSessionToUrl(activeSession, targetUrl, host)
             if (navigated) {
                 return true
@@ -241,7 +249,7 @@ object SystemBrowserCdpBypass {
 
         val existingDeferred = inFlightClearances[gateKey]
         if (existingDeferred != null) {
-            AppLogger.i("$TAG: Joining in-flight clearance attempt for $gateKey ($targetUrl)...")
+            AppLogger.i("$TAG: Joining in-flight clearance attempt for $gateKey...")
             return existingDeferred.await()
         }
 
@@ -257,158 +265,172 @@ object SystemBrowserCdpBypass {
             return previous.await()
         }
 
-        isBrowserOpen = true
-        currentActiveHost = gateKey
-
-        val rootUrl = if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
-            targetUrl
-        } else if (host.isNotBlank()) {
-            "https://$host/"
-        } else {
-            targetUrl
-        }
-
-        val port = (9222..9999).random()
-        val sessionDirName = "CloudStream_CF_${System.currentTimeMillis()}"
-        val userDataDir = File(System.getProperty("java.io.tmpdir"), sessionDirName).apply { mkdirs() }
-
-        val browserExe = resolveBrowserExecutable()
-        if (browserExe == null || !browserExe.exists()) {
-            AppLogger.e("$TAG: No compatible Chromium browser (Edge/Chrome) was found on this system.")
-            isBrowserOpen = false
-            currentActiveHost = null
-            inFlightClearances.remove(gateKey)
-            deferred.complete(false)
-            return false
-        }
-        val browserPath = browserExe.absolutePath
-
-        val dohUrl = NetworkConfig.getCurrentDohUrl()
-        if (dohUrl != null) {
-            try {
-                val defaultDir = File(userDataDir, "Default").apply { mkdirs() }
-                val prefFile = File(defaultDir, "Preferences")
-                prefFile.writeText("""{"dns_over_https":{"mode":"secure","templates":"$dohUrl"}}""")
-            } catch (_: Exception) {}
-        }
-
-        AppLogger.i("$TAG: Launching manual verification window for $rootUrl on port $port")
-        val privateFlag = if (browserPath.contains("msedge", ignoreCase = true)) "--inprivate" else "--incognito"
-        val processArgs = mutableListOf(
-            browserPath,
-            "--app=$rootUrl",
-            privateFlag,
-            "--user-data-dir=${userDataDir.absolutePath}",
-            "--remote-debugging-port=$port",
-            "--remote-allow-origins=*",
-            "--window-size=900,800",
-            "--disable-extensions",
-            "--disable-component-extensions-with-background-pages",
-            "--no-default-browser-check",
-            "--no-first-run",
-            "--disable-sync",
-            "--disable-features=msImplicitSignIn,msEdgeSingleSignOn,Sync,IdentityConsistency,EnableTokenBinding,msProfilePicker,msHub",
-            "--password-store=basic",
-            "--disable-background-networking",
-            "--disable-default-apps",
-            "--disable-component-update",
-            "--disable-gpu",
-            // Prevent Chromium from throttling background timers/renderers when solver is minimized
-            "--disable-background-timer-throttling",
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-        )
-
-        if (dohUrl != null) {
-            val encodedDoh = java.net.URLEncoder.encode(dohUrl, "UTF-8")
-            processArgs.add("--enable-features=DnsOverHttps")
-            processArgs.add("--dns-over-https-templates=$dohUrl")
-            processArgs.add("--force-fieldtrials=DoHTrial/Group1")
-            processArgs.add("--force-fieldtrial-params=DoHTrial.Group1:Fallback/false/Templates/$encodedDoh")
-            AppLogger.i("$TAG: Configured Chromium solver with DoH: $dohUrl")
-        }
-
-        val process = ProcessBuilder(processArgs).start()
-
-        val session = ProxySession(
-            domain = host,
-            port = port,
-            process = process,
-            sessionDirName = sessionDirName,
-            userDataDir = userDataDir,
-        )
-
+        var profileToClean: File? = null
+        var browserStarted = false
         try {
-            val result = waitForClearance(session, rootUrl, host)
-            if (result != null) {
-                AppLogger.i("$TAG: Manual Cloudflare verification succeeded for $host!")
-                CloudflareKiller.saveClearance(host, userAgent = result.userAgent, okCookies = result.cookies)
-                session.userAgent = result.userAgent
+            isBrowserOpen = true
+            currentActiveHost = gateKey
 
-                val settledHost = try {
-                    URI(result.settledUrl).host
-                } catch (_: Exception) {
-                    null
-                }?.lowercase()?.trim()
-                session.settledDomain = settledHost
-                session.settledUrl = result.settledUrl
-                if (!settledHost.isNullOrBlank() && settledHost != host) {
-                    activeSessions[settledHost] = session
-                    CloudflareKiller.saveClearance(settledHost, userAgent = result.userAgent, okCookies = result.cookies)
-                    AppLogger.i("$TAG: Registered settled redirected domain alias: $settledHost for $host.")
-                }
-
-                // 1. Sync captured cookies to DesktopCookieJar
-                (com.lagradost.cloudstream3.app.baseClient.cookieJar as? DesktopCookieJar)?.saveCookies(result.cookies)
-
-                // 2. Cache settled HTML in SettledPageCache
-                if (result.settledHtml.isNotBlank()) {
-                    SettledPageCache.put(targetUrl, result.settledHtml, result.userAgent)
-                    if (result.settledUrl.isNotBlank() && result.settledUrl != targetUrl) {
-                        SettledPageCache.put(result.settledUrl, result.settledHtml, result.userAgent)
-                    }
-                }
-
-                // 3. Sync captured clearance cookies to Android CookieManager stub
-                try {
-                    val cookieManager = android.webkit.CookieManager.getInstance()
-                    result.cookies.forEach { cookie ->
-                        cookieManager.setCookie(targetUrl, "${cookie.name}=${cookie.value}")
-                    }
-                } catch (e: Exception) {
-                    AppLogger.w("$TAG: Failed to sync cookies to CookieManager: ${e.message}")
-                }
-
-                // Hold session as pending — will be closed immediately when cache or OkHttp succeeds,
-                // or promoted to activeSessions if TLS fingerprint rejection requires a persistent proxy.
-                session.lastActivity = System.currentTimeMillis()
-                pendingSession = session
-
-                deferred.complete(true)
-                return true
+            val rootUrl = if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
+                targetUrl
+            } else if (host.isNotBlank()) {
+                "https://$host/"
             } else {
-                AppLogger.w("$TAG: Verification window closed before cf_clearance was obtained.")
-                lastUserDismissalTimestamp = System.currentTimeMillis()
-                CloudflareKiller.markFailed(host)
-                try {
-                    com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showInfo(
-                        "Cloudflare solver paused (window closed).",
-                        durationMs = 4000L,
-                    )
-                } catch (_: Throwable) {}
-                destroyBrowserSession(process, sessionDirName, userDataDir)
-                deferred.complete(false)
+                targetUrl
+            }
+
+            val userDataDir = BrowserWorkerDirectory.create().toFile().also { profileToClean = it }
+            val sessionDirName = userDataDir.name
+
+            val browserExe = resolveBrowserExecutable()
+            if (browserExe == null || !browserExe.exists()) {
+                AppLogger.e("$TAG: No compatible Chromium browser (Edge/Chrome) was found on this system.")
                 return false
             }
-        } catch (e: Exception) {
-            destroyBrowserSession(process, sessionDirName, userDataDir)
-            deferred.complete(false)
-            throw e
+            val browserPath = browserExe.absolutePath
+
+            val dohUrl = NetworkConfig.getCurrentDohUrl()
+            if (dohUrl != null) {
+                try {
+                    val defaultDir = File(userDataDir, "Default").apply { mkdirs() }
+                    val prefFile = File(defaultDir, "Preferences")
+                    prefFile.writeText("""{"dns_over_https":{"mode":"secure","templates":"$dohUrl"}}""")
+                } catch (_: Exception) {}
+            }
+
+            AppLogger.i("$TAG: Launching manual verification window")
+            val privateFlag = if (browserPath.contains("msedge", ignoreCase = true)) "--inprivate" else "--incognito"
+            val processArgs = mutableListOf(
+                browserPath,
+                "--app=$rootUrl",
+                privateFlag,
+                "--user-data-dir=${userDataDir.absolutePath}",
+                "--remote-debugging-port=0",
+                "--window-size=900,800",
+                "--disable-extensions",
+                "--disable-component-extensions-with-background-pages",
+                "--no-default-browser-check",
+                "--no-first-run",
+                "--disable-sync",
+                "--disable-features=msImplicitSignIn,msEdgeSingleSignOn,Sync,IdentityConsistency,EnableTokenBinding,msProfilePicker,msHub",
+                "--password-store=basic",
+                "--disable-background-networking",
+                "--disable-default-apps",
+                "--disable-component-update",
+                "--disable-gpu",
+                // Prevent Chromium from throttling background timers/renderers when solver is minimized
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+            )
+
+            if (dohUrl != null) {
+                val encodedDoh = java.net.URLEncoder.encode(dohUrl, "UTF-8")
+                processArgs.add("--enable-features=DnsOverHttps")
+                processArgs.add("--dns-over-https-templates=$dohUrl")
+                processArgs.add("--force-fieldtrials=DoHTrial/Group1")
+                processArgs.add("--force-fieldtrial-params=DoHTrial.Group1:Fallback/false/Templates/$encodedDoh")
+            AppLogger.i("$TAG: Configured Chromium solver with DoH")
+            }
+
+            val process = ProcessBuilder(processArgs).start()
+            browserStarted = true
+
+            val endpoint = try {
+                awaitBrowserEndpoint(userDataDir, process)
+            } catch (e: Exception) {
+                destroyBrowserSession(process, sessionDirName, userDataDir)
+                throw e
+            }
+            if (endpoint == null) {
+                destroyBrowserSession(process, sessionDirName, userDataDir)
+                return false
+            }
+            profileToClean = null
+            val session = ProxySession(
+                domain = host,
+                port = endpoint.port,
+                browserPath = endpoint.path,
+                process = process,
+                sessionDirName = sessionDirName,
+                userDataDir = userDataDir,
+            )
+
+            try {
+                val result = waitForClearance(session, rootUrl, host)
+                if (result != null) {
+                    AppLogger.i("$TAG: Manual Cloudflare verification succeeded for $host!")
+                    CloudflareKiller.saveClearance(host, userAgent = result.userAgent, okCookies = result.cookies)
+                    session.userAgent = result.userAgent
+
+                    val settledHost = try {
+                        URI(result.settledUrl).host
+                    } catch (_: Exception) {
+                        null
+                    }?.lowercase()?.trim()
+                    session.settledDomain = settledHost
+                    session.settledUrl = result.settledUrl
+                    if (!settledHost.isNullOrBlank() && settledHost != host) {
+                        activeSessions[settledHost] = session
+                        CloudflareKiller.saveClearance(settledHost, userAgent = result.userAgent, okCookies = result.cookies)
+                        AppLogger.i("$TAG: Registered settled redirected domain alias: $settledHost for $host.")
+                    }
+
+                    // 1. Sync captured cookies to DesktopCookieJar
+                    (com.lagradost.cloudstream3.app.baseClient.cookieJar as? DesktopCookieJar)?.saveCookies(result.cookies)
+
+                    // 2. Cache settled HTML in SettledPageCache
+                    if (result.settledHtml.isNotBlank()) {
+                        SettledPageCache.put(targetUrl, result.settledHtml, result.userAgent)
+                        if (result.settledUrl.isNotBlank() && result.settledUrl != targetUrl) {
+                            SettledPageCache.put(result.settledUrl, result.settledHtml, result.userAgent)
+                        }
+                    }
+
+                    // 3. Sync captured clearance cookies to Android CookieManager stub
+                    try {
+                        val cookieManager = android.webkit.CookieManager.getInstance()
+                        result.cookies.forEach { cookie ->
+                            cookieManager.setCookie(targetUrl, "${cookie.name}=${cookie.value}")
+                        }
+                    } catch (e: Exception) {
+                AppLogger.w("$TAG: Failed to sync cookies to CookieManager (${e.javaClass.simpleName})")
+                    }
+
+                    // Hold session as pending — will be closed immediately when cache or OkHttp succeeds,
+                    // or promoted to activeSessions if TLS fingerprint rejection requires a persistent proxy.
+                    session.lastActivity = System.currentTimeMillis()
+                    replacePendingSession(pendingSessionRef, session, ::closeSession)
+
+                    deferred.complete(true)
+                    return true
+                } else {
+                    AppLogger.w("$TAG: Verification window closed before cf_clearance was obtained.")
+                    lastUserDismissalTimestamp = System.currentTimeMillis()
+                    CloudflareKiller.markFailed(host)
+                    try {
+                        com.lagradost.cloudstream3.desktop.ui.components.AppToastManager.showInfo(
+                            "Cloudflare solver paused (window closed).",
+                            durationMs = 4000L,
+                        )
+                    } catch (_: Throwable) {}
+                    destroyBrowserSession(process, sessionDirName, userDataDir)
+                    deferred.complete(false)
+                    return false
+                }
+            } catch (e: Exception) {
+                destroyBrowserSession(process, sessionDirName, userDataDir)
+                deferred.complete(false)
+                throw e
+            }
+
         } finally {
+            runCatching { profileToClean?.let { NoFollowTreeDeletion.deleteIfPossible(it.toPath()) } }
+            deferred.complete(false)
             isBrowserOpen = false
             currentActiveHost = null
-            lastWindowCloseTimestamp = System.currentTimeMillis()
-            inFlightClearances.remove(gateKey)
+            if (browserStarted) lastWindowCloseTimestamp = System.currentTimeMillis()
+            inFlightClearances.remove(gateKey, deferred)
         }
     }
 
@@ -457,17 +479,15 @@ object SystemBrowserCdpBypass {
         val browserFile = resolveBrowserExecutable()
             ?: throw IllegalStateException("Install or configure Microsoft Edge or Google Chrome to sign in to Febbox.")
 
-        val sessionDirName = "Auras_Febbox_Login_${System.currentTimeMillis()}"
-        val userDataDir = File(System.getProperty("java.io.tmpdir"), sessionDirName).apply { mkdirs() }
-        val port = (10_000..19_999).random()
+        val userDataDir = BrowserWorkerDirectory.create().toFile()
+        val sessionDirName = userDataDir.name
         val loginUrl = "https://www.febbox.com/login/google?jump=%2F"
         val process = try {
             ProcessBuilder(
                 browserFile.absolutePath,
                 "--new-window",
                 "--user-data-dir=${userDataDir.absolutePath}",
-                "--remote-debugging-port=$port",
-                "--remote-allow-origins=*",
+                "--remote-debugging-port=0",
                 "--disable-extensions",
                 "--disable-sync",
                 "--no-default-browser-check",
@@ -475,12 +495,13 @@ object SystemBrowserCdpBypass {
                 loginUrl,
             ).start()
         } catch (error: Throwable) {
-            userDataDir.deleteRecursively()
+            NoFollowTreeDeletion.deleteIfPossible(userDataDir.toPath())
             throw error
         }
 
         try {
-            val webSocketUrl = awaitPageWebSocket(port, process)
+            val endpoint = awaitBrowserEndpoint(userDataDir, process) ?: return null
+            val webSocketUrl = awaitPageWebSocket(endpoint, userDataDir, process)
                 ?: return null
             return withTimeoutOrNull(5 * 60 * 1000L) {
                 awaitFebboxToken(webSocketUrl, process)
@@ -492,20 +513,60 @@ object SystemBrowserCdpBypass {
         }
     }
 
-    private suspend fun awaitPageWebSocket(port: Int, process: Process): String? {
+    internal data class BrowserEndpoint(val port: Int, val path: String) {
+        val browserSocket: String get() = "ws://127.0.0.1:$port$path"
+    }
+
+    internal fun parseBrowserEndpoint(lines: List<String>): BrowserEndpoint? {
+        if (lines.size != 2) return null
+        val port = lines[0].toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        val path = lines[1].takeIf { it.matches(Regex("/devtools/browser/[A-Za-z0-9_-]+")) } ?: return null
+        return BrowserEndpoint(port, path)
+    }
+
+    private fun readBrowserEndpoint(dir: File): BrowserEndpoint? = runCatching {
+        val file = dir.toPath().resolve("DevToolsActivePort")
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return null
+        val bytes = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS).use { it.readBoundedBytes(4096) }
+        parseBrowserEndpoint(bytes.toString(Charsets.UTF_8).trimEnd('\r', '\n').lines())
+    }.getOrNull()
+
+    private suspend fun awaitBrowserEndpoint(dir: File, process: Process): BrowserEndpoint? {
+        repeat(60) {
+            if (!process.isAlive) return null
+            readBrowserEndpoint(dir)?.let { return it }
+            delay(500)
+        }
+        return null
+    }
+
+    private fun probePageWebSocket(endpoint: BrowserEndpoint, dir: File, process: Process): String? {
+        if (!process.isAlive || readBrowserEndpoint(dir) != endpoint) return null
+        fun matchesBrowser(): Boolean {
+            val request = Request.Builder().url("http://127.0.0.1:${endpoint.port}/json/version").build()
+            return client.newCall(request).execute().use { response ->
+                response.isSuccessful && mapper.readTree(
+                    response.body.byteStream().readBoundedBytes(2 * 1024 * 1024),
+                ).path("webSocketDebuggerUrl").asText() == endpoint.browserSocket
+            }
+        }
+        if (!matchesBrowser()) return null
+        val request = Request.Builder().url("http://127.0.0.1:${endpoint.port}/json").build()
+        val socket = client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return null
+            mapper.readValue<List<CdpTarget>>(response.body.byteStream().readBoundedBytes(2 * 1024 * 1024))
+                .asSequence().filter { it.type == "page" }
+                .mapNotNull { verifiedPageSocket(it.webSocketDebuggerUrl, endpoint.port) }.firstOrNull()
+        } ?: return null
+        return socket.takeIf { process.isAlive && readBrowserEndpoint(dir) == endpoint && matchesBrowser() }
+    }
+
+    private suspend fun awaitPageWebSocket(endpoint: BrowserEndpoint, dir: File, process: Process): String? {
         repeat(60) {
             if (!process.isAlive) return null
             delay(500)
             try {
-                val req = Request.Builder().url("http://127.0.0.1:$port/json").build()
-                client.newCall(req).execute().use { response ->
-                    if (response.isSuccessful) {
-                        val targets = mapper.readValue<List<CdpTarget>>(response.body.byteStream().readBoundedBytes(2 * 1024 * 1024))
-                        targets.asSequence().filter { it.type == "page" }
-                            .mapNotNull { verifiedPageSocket(it.webSocketDebuggerUrl, port) }
-                            .firstOrNull()?.let { return it }
-                    }
-                }
+                probePageWebSocket(endpoint, dir, process)?.let { return it }
             } catch (_: Exception) {
                 // Chromium's debugging endpoint may take several seconds to start.
             }
@@ -588,18 +649,10 @@ object SystemBrowserCdpBypass {
         for (i in 1..40) { // Wait up to 20 seconds for CDP endpoint
             delay(500)
             try {
-                val req = Request.Builder().url("http://127.0.0.1:$port/json").build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val bodyStr = resp.body.byteStream().readBoundedBytes(2 * 1024 * 1024)
-                        val targets = mapper.readValue<List<CdpTarget>>(bodyStr)
-                        wsUrl = targets.asSequence().filter { it.type == "page" }
-                            .mapNotNull { verifiedPageSocket(it.webSocketDebuggerUrl, port) }.firstOrNull()
-                        if (wsUrl != null) break
-                    }
-                }
+                wsUrl = probePageWebSocket(BrowserEndpoint(port, session.browserPath), session.userDataDir, session.process)
+                if (wsUrl != null) break
             } catch (e: Exception) {
-                AppLogger.d("$TAG: CDP probe on port $port: ${e.message}")
+                AppLogger.d("$TAG: CDP probe on port $port failed (${e.javaClass.simpleName})")
             }
         }
 
@@ -659,8 +712,7 @@ object SystemBrowserCdpBypass {
                                 if (result != null && result.has("result")) {
                                     pendingDeferred.complete(result.get("result").get("value")?.asText())
                                 } else if (result != null && result.has("exceptionDetails")) {
-                                    val errorMsg = result.get("exceptionDetails")?.get("exception")?.get("description")?.asText() ?: "Unknown CDP error"
-                                    AppLogger.e("$TAG: Fetch proxy JS error: $errorMsg")
+                                    AppLogger.e("$TAG: Fetch proxy JS error")
                                     pendingDeferred.complete(null)
                                 } else {
                                     pendingDeferred.complete(null)
@@ -701,7 +753,7 @@ object SystemBrowserCdpBypass {
                                 val isSettled = !isChallenge && readyState == "complete" &&
                                     (title.isNotEmpty() || currentUrl.contains("/api") || currentUrl != targetUrl)
                                 if (isSettled) {
-                                    AppLogger.i("$TAG: Page settled on real site: '$title' ($currentUrl). Initiating atomic state capture...")
+                                    AppLogger.i("$TAG: Page settled. Initiating atomic state capture...")
                                     settleJob?.cancel()
                                     capturedSettledUrl = currentUrl
                                     // Trigger atomic capture sequence:
@@ -748,7 +800,7 @@ object SystemBrowserCdpBypass {
                             if (id == 9003 && tree.has("result")) {
                                 val ua = tree.get("result")?.get("userAgent")?.asText() ?: ""
                                 capturedUa = ua
-                                AppLogger.i("$TAG: Captured User-Agent: $ua.")
+                                    AppLogger.i("$TAG: Captured browser User-Agent.")
                                 checkCompletion()
                                 return
                             }
@@ -762,7 +814,7 @@ object SystemBrowserCdpBypass {
                                 return
                             }
                         } catch (e: Exception) {
-                            AppLogger.e("$TAG: Error parsing CDP message: ${e.message}")
+                            AppLogger.e("$TAG: Error parsing CDP message (${e.javaClass.simpleName})")
                         }
                     }
 
@@ -839,7 +891,7 @@ object SystemBrowserCdpBypass {
         }
         runCatching {
             Thread.sleep(500)
-            userDataDir.deleteRecursively()
+            NoFollowTreeDeletion.deleteIfPossible(userDataDir.toPath())
         }
     }
 
@@ -850,8 +902,7 @@ object SystemBrowserCdpBypass {
 
     /** Close pending browser session (OkHttp retry succeeded, proxy not needed). */
     fun closePendingSession() {
-        val session = pendingSession ?: return
-        pendingSession = null
+        val session = pendingSessionRef.getAndSet(null) ?: return
         AppLogger.i("$TAG: Clearance resolved and verified, terminating browser solver session for ${session.domain}.")
         closeSession(session)
     }
@@ -867,21 +918,60 @@ object SystemBrowserCdpBypass {
         } else {
             AppLogger.i("$TAG: Closing all active proxy sessions.")
             activeSessions.values.forEach { closeSession(it) }
-            activeSessions.clear()
         }
     }
 
     private fun closeSession(session: ProxySession) {
-        session.watchdogJob?.cancel()
-        session.webSocket?.close(1000, "Session ended")
-        session.webSocket = null
-        session.pendingFetches.values.forEach { it.complete(null) }
-        session.pendingFetches.clear()
-        activeSessions.remove(session.domain)
-        session.settledDomain?.let { activeSessions.remove(it) }
-        cdpScope.launch {
-            destroyBrowserSession(session.process, session.sessionDirName, session.userDataDir)
+        synchronized(session) {
+            if (session.closed) return
+            session.closed = true
+            pendingSessionRef.compareAndSet(session, null)
+            session.watchdogJob?.cancel()
+            session.webSocket?.close(1000, "Session ended")
+            session.webSocket = null
+            session.pendingFetches.values.forEach { it.complete(null) }
+            session.pendingFetches.clear()
+            removeOwnedBrowserSession(activeSessions, session.domain, session)
+            session.settledDomain?.let { removeOwnedBrowserSession(activeSessions, it, session) }
+            cdpScope.launch {
+                destroyBrowserSession(session.process, session.sessionDirName, session.userDataDir)
+            }
         }
+    }
+
+    internal fun replacePendingSession(
+        pending: AtomicReference<ProxySession?>,
+        session: ProxySession,
+        retire: (ProxySession) -> Unit,
+    ) {
+        while (true) {
+            val previous = pending.get()
+            if (previous === session) return
+            if (previous == null) {
+                if (pending.compareAndSet(null, session)) return
+            } else {
+                // Promotion also holds the previous session's lock while removing it
+                // from pending. Recheck ownership before retiring the old browser.
+                synchronized(previous) {
+                    if (pending.compareAndSet(previous, session)) {
+                        retire(previous)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun selectProxySession(
+        host: String,
+        pending: ProxySession?,
+        activeForHost: (String) -> ProxySession?,
+    ): ProxySession? {
+        val cleanHost = host.lowercase().trim()
+        if (cleanHost.isBlank()) return pending
+        return pending?.takeIf {
+            it.domain.equals(cleanHost, ignoreCase = true) || cleanHost.endsWith(".${it.domain}", ignoreCase = true)
+        } ?: activeForHost(cleanHost)
     }
 
     /**
@@ -889,25 +979,24 @@ object SystemBrowserCdpBypass {
      * Called when OkHttp retry confirms TLS fingerprint binding.
      */
     suspend fun activateFetchProxy(host: String = ""): Boolean {
-        val cleanHost = host.lowercase().trim()
-        val session = pendingSession?.takeIf { cleanHost.isBlank() || it.domain == cleanHost || cleanHost.endsWith(".${it.domain}") }
-            ?: (if (cleanHost.isNotBlank()) getSessionForHost(cleanHost) else null)
-            ?: pendingSession
+        val session = selectProxySession(host, pendingSession, ::getSessionForHost)
 
         if (session == null) {
             AppLogger.e("$TAG: No pending browser session to activate as proxy for $host.")
             return false
         }
 
-        if (session.webSocket != null) {
-            AppLogger.i("$TAG: Promoting existing browser session to active proxy for ${session.domain}.")
-            session.lastActivity = System.currentTimeMillis()
-            activeSessions[session.domain] = session
-            if (pendingSession === session) {
-                pendingSession = null
+        synchronized(session) {
+            if (session.closed) return false
+            if (pendingSession !== session && activeSessions[session.domain] !== session) return false
+            if (session.webSocket != null) {
+                AppLogger.i("$TAG: Promoting existing browser session to active proxy for ${session.domain}.")
+                session.lastActivity = System.currentTimeMillis()
+                activeSessions[session.domain] = session
+                pendingSessionRef.compareAndSet(session, null)
+                startWatchdog(session)
+                return true
             }
-            startWatchdog(session)
-            return true
         }
 
         val port = session.port
@@ -918,106 +1007,127 @@ object SystemBrowserCdpBypass {
         for (i in 1..10) {
             delay(300)
             try {
-                val req = Request.Builder().url("http://127.0.0.1:$port/json").build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val targets = mapper.readValue<List<CdpTarget>>(resp.body.byteStream().readBoundedBytes(2 * 1024 * 1024))
-                        wsUrl = targets.asSequence().filter { it.type == "page" }
-                            .mapNotNull { verifiedPageSocket(it.webSocketDebuggerUrl, port) }.firstOrNull()
-                    }
-                }
+                wsUrl = probePageWebSocket(BrowserEndpoint(port, session.browserPath), session.userDataDir, session.process)
                 if (wsUrl != null) break
             } catch (e: Exception) {
-                AppLogger.d("$TAG: Proxy CDP probe attempt $i: ${e.message}")
+                AppLogger.d("$TAG: Proxy CDP probe attempt $i failed (${e.javaClass.simpleName})")
             }
         }
 
         val finalWsUrl = wsUrl
         if (finalWsUrl == null) {
             AppLogger.e("$TAG: Failed to reconnect to browser CDP for proxy on port $port.")
-            closePendingSession()
+            synchronized(session) {
+                if (session.webSocket == null &&
+                    (pendingSessionRef.compareAndSet(session, null) || activeSessions[domain] === session)
+                ) {
+                    closeSession(session)
+                }
+            }
             return false
         }
 
-        AppLogger.i("$TAG: Activating fetch proxy for $domain via CDP at $finalWsUrl")
+        AppLogger.i("$TAG: Activating fetch proxy for $domain via CDP")
 
         val wsReq = Request.Builder().url(finalWsUrl).build()
-        session.webSocket = client.newWebSocket(
-            wsReq,
-            object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    webSocket.send("""{"id": 1, "method": "Network.enable"}""")
-                    webSocket.send("""{"id": 2, "method": "Browser.getWindowForTarget"}""")
-                    webSocket.send("""{"id": 99999, "method": "Page.setBypassCSP", "params": {"enabled": true}}""")
-                    AppLogger.i("$TAG: Proxy WebSocket connected for $domain.")
-                }
-
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    try {
-                        val tree = mapper.readTree(text)
-                        if (tree.get("method")?.asText() == "Inspector.targetCrashed") {
-                            AppLogger.e("$TAG: Proxy browser tab crashed!")
-                            session.pendingFetches.values.forEach { it.complete(null) }
-                            session.pendingFetches.clear()
-                            return
-                        }
-                        val msgId = tree.get("id")?.asInt() ?: return
-
-                        // Minimize the browser window once we have the window ID
-                        if (msgId == 2 && tree.has("result")) {
-                            val windowId = tree.get("result")?.get("windowId")?.asInt()
-                            if (windowId != null) {
-                                webSocket.send("""{"id": 3, "method": "Browser.setWindowBounds", "params": {"windowId": $windowId, "bounds": {"windowState": "minimized"}}}""")
-                            }
-                            return
-                        }
-
-                        // Dispatch fetch responses to waiting callers
-                        val deferred = session.pendingFetches[msgId]
-                        if (deferred != null) {
-                            val result = tree.get("result")
-                            if (result != null && result.has("result")) {
-                                deferred.complete(result.get("result").get("value")?.asText())
-                            } else if (result != null && result.has("exceptionDetails")) {
-                                val errorMsg = result.get("exceptionDetails")?.get("exception")?.get("description")?.asText() ?: "Unknown CDP error"
-                                AppLogger.e("$TAG: Fetch proxy JS error: $errorMsg")
-                                deferred.complete(null)
-                            } else {
-                                deferred.complete(null)
-                            }
-                            session.pendingFetches.remove(msgId)
-                        }
-                    } catch (e: Exception) {
-                        AppLogger.e("$TAG: Error parsing proxy CDP message: ${e.message}")
+        synchronized(session) {
+            if (session.closed || !session.process.isAlive) return false
+            if (session.webSocket != null) return true
+            if (pendingSession !== session && activeSessions[domain] !== session) return false
+            session.webSocket = client.newWebSocket(
+                wsReq,
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        if (!synchronized(session) { session.webSocket === webSocket }) return
+                        webSocket.send("""{"id": 1, "method": "Network.enable"}""")
+                        webSocket.send("""{"id": 2, "method": "Browser.getWindowForTarget"}""")
+                        webSocket.send("""{"id": 99999, "method": "Page.setBypassCSP", "params": {"enabled": true}}""")
+                        AppLogger.i("$TAG: Proxy WebSocket connected for $domain.")
                     }
-                }
 
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    AppLogger.e("$TAG: Proxy WebSocket failed for $domain: ${t.message}")
-                    session.webSocket = null
-                    session.pendingFetches.values.forEach { it.complete(null) }
-                    session.pendingFetches.clear()
-                    activeSessions.remove(domain)
-                }
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        synchronized(session) {
+                            if (session.webSocket !== webSocket) return
+                            try {
+                                val tree = mapper.readTree(text)
+                                if (tree.get("method")?.asText() == "Inspector.targetCrashed") {
+                                    AppLogger.e("$TAG: Proxy browser tab crashed!")
+                                    session.pendingFetches.values.forEach { it.complete(null) }
+                                    session.pendingFetches.clear()
+                                    return
+                                }
+                                val msgId = tree.get("id")?.asInt() ?: return
 
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    AppLogger.i("$TAG: Proxy WebSocket closed for $domain ($code: $reason)")
-                    session.webSocket = null
-                    session.pendingFetches.values.forEach { it.complete(null) }
-                    session.pendingFetches.clear()
-                    activeSessions.remove(domain)
-                }
-            },
-        )
+                                // Minimize the browser window once we have the window ID
+                                if (msgId == 2 && tree.has("result")) {
+                                    val windowId = tree.get("result")?.get("windowId")?.asInt()
+                                    if (windowId != null) {
+                                        webSocket.send("""{"id": 3, "method": "Browser.setWindowBounds", "params": {"windowId": $windowId, "bounds": {"windowState": "minimized"}}}""")
+                                    }
+                                    return
+                                }
 
-        session.lastActivity = System.currentTimeMillis()
-        activeSessions[domain] = session
-        if (pendingSession === session) {
-            pendingSession = null
+                                // Dispatch fetch responses to waiting callers
+                                val deferred = session.pendingFetches[msgId]
+                                if (deferred != null) {
+                                    val result = tree.get("result")
+                                    if (result != null && result.has("result")) {
+                                        deferred.complete(result.get("result").get("value")?.asText())
+                                    } else if (result != null && result.has("exceptionDetails")) {
+                                        AppLogger.e("$TAG: Fetch proxy JS error")
+                                        deferred.complete(null)
+                                    } else {
+                                        deferred.complete(null)
+                                    }
+                                    session.pendingFetches.remove(msgId)
+                                }
+                            } catch (e: Exception) {
+                                AppLogger.e("$TAG: Error parsing proxy CDP message (${e.javaClass.simpleName})")
+                            }
+                        }
+                    }
+
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        AppLogger.e("$TAG: Proxy WebSocket failed for $domain (${t.javaClass.simpleName})")
+                        releaseProxySocket(session, webSocket, activeSessions)
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        AppLogger.i("$TAG: Proxy WebSocket closed for $domain ($code)")
+                        releaseProxySocket(session, webSocket, activeSessions)
+                    }
+                },
+            )
+
+            session.lastActivity = System.currentTimeMillis()
+            activeSessions[domain] = session
+            pendingSessionRef.compareAndSet(session, null)
+            startWatchdog(session)
         }
-
-        startWatchdog(session)
         return true
+    }
+
+    internal fun releaseProxySocket(
+        session: ProxySession,
+        socket: WebSocket,
+        sessions: ConcurrentHashMap<String, ProxySession>,
+    ) {
+        synchronized(session) {
+            if (session.webSocket !== socket) return
+            session.webSocket = null
+            session.pendingFetches.values.forEach { it.complete(null) }
+            session.pendingFetches.clear()
+            removeOwnedBrowserSession(sessions, session.domain, session)
+            session.settledDomain?.let { removeOwnedBrowserSession(sessions, it, session) }
+        }
+    }
+
+    private fun removeOwnedBrowserSession(
+        sessions: ConcurrentHashMap<String, ProxySession>,
+        domain: String,
+        session: ProxySession,
+    ) {
+        sessions.computeIfPresent(domain) { _, current -> if (current === session) null else current }
     }
 
     private fun startWatchdog(session: ProxySession) {
@@ -1058,12 +1168,10 @@ object SystemBrowserCdpBypass {
             closeSession(session)
             return null
         }
-        val ws = session.webSocket ?: return null
         session.lastActivity = System.currentTimeMillis()
 
         val msgId = session.messageId.incrementAndGet()
         val deferred = CompletableDeferred<String?>()
-        session.pendingFetches[msgId] = deferred
 
         // Never forward browser-controlled or fingerprint-sensitive headers to fetch().
         // The browser's native Chromium engine manages these automatically to match its TLS session.
@@ -1082,7 +1190,7 @@ object SystemBrowserCdpBypass {
         if (!settledHost.isNullOrBlank() && host.equals(session.domain, ignoreCase = true) && !host.equals(settledHost, ignoreCase = true)) {
             val newUri = URI(uri.scheme, uri.userInfo, settledHost, uri.port, uri.path, uri.query, uri.fragment)
             targetFetchUrl = newUri.toString()
-            AppLogger.d("$TAG: Rewrote fetch URL origin from $host to settled domain $settledHost: $targetFetchUrl")
+            AppLogger.d("$TAG: Rewrote fetch URL origin from $host to settled domain $settledHost")
         }
 
         val requestPayload = mapper.writeValueAsString(
@@ -1113,16 +1221,15 @@ object SystemBrowserCdpBypass {
             ),
         )
 
-        ws.send(command)
+        if (!sendProxyCommand(session, msgId, deferred, command)) return null
 
         return try {
-            val resultJson = withTimeout(30_000) { deferred.await() } ?: return null
+            val resultJson = awaitProxyResponse(session, msgId, deferred, 30_000) ?: return null
             val resultTree = mapper.readTree(resultJson)
             val statusCode = resultTree.get("s")?.asInt() ?: 0
             val contentType = resultTree.get("ct")?.asText()?.ifBlank { null }
             if (statusCode == 0) {
-                val err = resultTree.get("err")?.asText() ?: resultTree.get("b")?.asText().orEmpty()
-                AppLogger.e("$TAG: fetchViaProxy error (HTTP 0) for $url: $err")
+                AppLogger.e("$TAG: fetchViaProxy error (HTTP 0)")
                 return null
             }
             if (isBinary) {
@@ -1141,8 +1248,7 @@ object SystemBrowserCdpBypass {
                 )
             } else {
                 val bodyText = resultTree.get("b")?.asText() ?: ""
-                val preview = bodyText.take(300).replace("\r", " ").replace("\n", " ")
-                AppLogger.i("$TAG: fetchViaProxy HTTP $statusCode ($contentType), body preview: $preview")
+                AppLogger.i("$TAG: fetchViaProxy HTTP $statusCode")
                 CdpFetchResult(
                     statusCode = statusCode,
                     contentType = contentType,
@@ -1150,18 +1256,19 @@ object SystemBrowserCdpBypass {
                     bodyBytes = null,
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            AppLogger.e("$TAG: fetchViaProxy failed: ${e.message}")
-            session.pendingFetches.remove(msgId)
+            AppLogger.e("$TAG: fetchViaProxy failed (${e.javaClass.simpleName})")
             null
+        } finally {
+            session.pendingFetches.remove(msgId, deferred)
         }
     }
 
     private suspend fun evaluateJs(session: ProxySession, expression: String, timeoutMs: Long = 5000L): String? {
-        val ws = session.webSocket ?: return null
         val msgId = session.messageId.incrementAndGet()
         val deferred = CompletableDeferred<String?>()
-        session.pendingFetches[msgId] = deferred
         val command = mapper.writeValueAsString(
             mapOf(
                 "id" to msgId,
@@ -1173,13 +1280,43 @@ object SystemBrowserCdpBypass {
                 ),
             ),
         )
-        ws.send(command)
+        if (!sendProxyCommand(session, msgId, deferred, command)) return null
         return try {
-            withTimeout(timeoutMs) { deferred.await() }
+            awaitProxyResponse(session, msgId, deferred, timeoutMs)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
-            session.pendingFetches.remove(msgId)
             null
         }
+    }
+
+    internal suspend fun awaitProxyResponse(
+        session: ProxySession,
+        msgId: Int,
+        deferred: CompletableDeferred<String?>,
+        timeoutMs: Long,
+    ): String? = try {
+        withTimeoutOrNull(timeoutMs) { deferred.await() }
+    } finally {
+        session.pendingFetches.remove(msgId, deferred)
+    }
+
+    internal fun sendProxyCommand(
+        session: ProxySession,
+        msgId: Int,
+        deferred: CompletableDeferred<String?>,
+        command: String,
+    ): Boolean = synchronized(session) {
+        if (session.closed) return false
+        val socket = session.webSocket ?: return false
+        session.pendingFetches[msgId] = deferred
+        val sent = try {
+            socket.send(command)
+        } catch (_: Exception) {
+            false
+        }
+        if (!sent) session.pendingFetches.remove(msgId, deferred)
+        sent
     }
 
     private suspend fun navigateSessionToUrl(session: ProxySession, targetUrl: String, host: String): Boolean {
@@ -1188,7 +1325,7 @@ object SystemBrowserCdpBypass {
         } else {
             "https://$host/"
         }
-        AppLogger.i("$TAG: Navigating active session to $rootUrl...")
+            AppLogger.i("$TAG: Navigating active session...")
         val navExpr = "(function(){ location.href = " + mapper.writeValueAsString(rootUrl) + "; return 'navigating'; })()"
         evaluateJs(session, navExpr, 3000L)
 
@@ -1208,7 +1345,7 @@ object SystemBrowserCdpBypass {
             val isSettled = !isChallenge && readyState == "complete" &&
                 (title.isNotEmpty() || currentUrl.contains("/api") || currentUrl != rootUrl)
             if (isSettled) {
-                AppLogger.i("$TAG: Navigated tab settled on: '$title' ($currentUrl)")
+                AppLogger.i("$TAG: Navigated tab settled")
                 val html = evaluateJs(session, "document.documentElement.outerHTML", 5000L)
                 if (!html.isNullOrBlank()) {
                     val ua = session.userAgent
@@ -1218,49 +1355,54 @@ object SystemBrowserCdpBypass {
                     if (currentUrl != targetUrl) {
                         SettledPageCache.put(currentUrl, html, ua)
                     }
-                    AppLogger.i("$TAG: Captured settled DOM HTML for $targetUrl via active session (length=${html.length})")
+                    AppLogger.i("$TAG: Captured settled DOM HTML via active session (length=${html.length})")
                     return true
                 }
             }
         }
-        AppLogger.w("$TAG: Active session navigation timed out or did not settle for $rootUrl")
+        AppLogger.w("$TAG: Active session navigation timed out or did not settle")
         return false
     }
 
     fun launchStandaloneIsolatedBrowser(url: String) {
-        val sessionDirName = "CloudStream_Sandbox_${System.currentTimeMillis()}"
-        val userDataDir = File(System.getProperty("java.io.tmpdir"), sessionDirName).apply { mkdirs() }
-
         val browserFile = resolveBrowserExecutable()
         if (browserFile == null) {
             AppLogger.e("$TAG: No Edge or Chrome found for standalone sandbox.")
             return
         }
 
-        AppLogger.i("$TAG: Launching standalone sandbox for $url")
-        val process = ProcessBuilder(
-            browserFile.absolutePath,
-            "--app=$url",
-            "--user-data-dir=${userDataDir.absolutePath}",
-            "--window-size=1280,720",
-            "--block-new-web-contents",
-            "--disable-popup-blocking=false",
-            "--disable-extensions",
-            "--disable-component-extensions-with-background-pages",
-            "--disable-background-networking",
-            "--disable-sync",
-            "--no-default-browser-check",
-            "--no-first-run",
-        ).start()
+        val userDataDir = BrowserWorkerDirectory.create().toFile()
+        val sessionDirName = userDataDir.name
+
+        AppLogger.i("$TAG: Launching standalone sandbox")
+        val process = try {
+            ProcessBuilder(
+                browserFile.absolutePath,
+                "--app=$url",
+                "--user-data-dir=${userDataDir.absolutePath}",
+                "--window-size=1280,720",
+                "--block-new-web-contents",
+                "--disable-popup-blocking=false",
+                "--disable-extensions",
+                "--disable-component-extensions-with-background-pages",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--no-default-browser-check",
+                "--no-first-run",
+            ).start()
+        } catch (error: Throwable) {
+            NoFollowTreeDeletion.deleteIfPossible(userDataDir.toPath())
+            throw error
+        }
 
         cdpScope.launch {
             try {
                 process.waitFor()
                 delay(1000)
-                userDataDir.deleteRecursively()
+                check(NoFollowTreeDeletion.deleteIfPossible(userDataDir.toPath())) { "Browser profile cleanup incomplete" }
                 AppLogger.i("$TAG: Standalone sandbox closed, cleaned up $sessionDirName")
             } catch (e: Exception) {
-                AppLogger.e("$TAG: Error cleaning up standalone sandbox: ${e.message}")
+                AppLogger.e("$TAG: Error cleaning up standalone sandbox (${e.javaClass.simpleName})")
             }
         }
     }

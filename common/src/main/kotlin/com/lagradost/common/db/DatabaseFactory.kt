@@ -38,9 +38,9 @@ object DatabaseFactory {
                         it.getInt(1)
                     }
                 }
-                check(version <= 5) { "This database belongs to a newer Auras Orbit version." }
-                if (version < 5 && dbFile.length() > 0) {
-                    val backup = File(dbFile.parentFile, dbFile.name + ".before-v5-" + System.currentTimeMillis() + ".bak")
+                check(version <= 6) { "This database belongs to a newer Auras Orbit version." }
+                if (version < 6 && dbFile.length() > 0) {
+                    val backup = File(dbFile.parentFile, dbFile.name + ".before-v6-" + System.currentTimeMillis() + ".bak")
                     val escaped = backup.absolutePath.replace("'", "''")
                     connection.createStatement().use { it.execute("VACUUM INTO '$escaped'") }
                 }
@@ -58,6 +58,7 @@ object DatabaseFactory {
                             "screenshotUrl" to "TEXT",
                             "episodeName" to "TEXT",
                             "episodeDescription" to "TEXT",
+                            "sourcePluginId" to "TEXT",
                         ),
                     )
                     additions.forEach { (table, columns) ->
@@ -140,7 +141,7 @@ object DatabaseFactory {
                         statement.setLong(1, System.currentTimeMillis() - 180L * 24L * 60L * 60L * 1000L)
                         statement.executeUpdate()
                     }
-                    connection.createStatement().use { it.execute("PRAGMA user_version = 5") }
+                    connection.createStatement().use { it.execute("PRAGMA user_version = 6") }
                     connection.commit()
                 } catch (failure: Exception) {
                     connection.rollback()

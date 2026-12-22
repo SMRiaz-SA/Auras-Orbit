@@ -96,9 +96,9 @@ fun ComposeHistoryScreen(
                     val resolved = if (com.lagradost.cloudstream3.desktop.ui.GlobalMediaLauncher.isNetworkStreamHistory(item)) {
                         null
                     } else {
-                        providers.firstOrNull {
-                            it.name == item.apiName && it.mainUrl.isNotBlank() && item.showUrl.startsWith(it.mainUrl)
-                        } ?: APIHolder.getApiFromNameNull(item.apiName)
+                        com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
+                            null, item.apiName, item.sourcePluginId, providers,
+                        )
                     }
                     item.parentId to resolved
                 }
@@ -151,6 +151,7 @@ fun ComposeHistoryScreen(
                                         targetEpisodeId = history.episodeId,
                                         targetEpisode = history.episode,
                                         playNextEpisode = autoPlay && history.duration == 0L && history.position == 0L,
+                                        sourcePluginId = history.sourcePluginId,
                                     ),
                                 )
                             } else {

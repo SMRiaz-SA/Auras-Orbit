@@ -172,7 +172,7 @@ internal object PluginFileUtils {
                 }
             }
         } catch (failure: Throwable) {
-            backupDir.deleteRecursively()
+            com.lagradost.runtime.loader.NoFollowTreeDeletion.deleteIfPossible(backupDir.toPath())
             throw failure
         }
 
@@ -229,7 +229,7 @@ internal object PluginFileUtils {
                 runCatching { PluginRecoveryJournal.retireOwnedTerminal(backupRoot, backupDir, checkpoint) }
                     .onFailure { AppLogger.w("Plugin transaction cleanup deferred: " + backupDir.name) }
             } else {
-                backupDir.deleteRecursively()
+                com.lagradost.runtime.loader.NoFollowTreeDeletion.deleteIfPossible(backupDir.toPath())
             }
         }
     }
@@ -420,7 +420,7 @@ internal object PluginFileUtils {
                     break
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    AppLogger.w("Failed to download '${plugin.internalName}' from $candidateUrl: ${e.message}. Trying next mirror if available...")
+                AppLogger.w("Plugin download failed (${e.javaClass.simpleName}). Trying next mirror if available...")
                 }
             }
 
@@ -483,7 +483,7 @@ internal object PluginFileUtils {
                     }
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    AppLogger.i("Failed to download pre-compiled JVM jar for ${plugin.internalName}: ${e.message}")
+                AppLogger.i("Failed to download pre-compiled JVM jar (${e.javaClass.simpleName})")
                 }
             }
 
@@ -528,7 +528,7 @@ internal object PluginFileUtils {
         } catch (e: ConversionFailure) {
             throw e
         } catch (e: Exception) {
-            AppLogger.e("Failed to download or unzip plugin ${plugin.url}", e)
+        AppLogger.e("Failed to download or unzip plugin (${e.javaClass.simpleName})")
             return@withContext null
         } finally {
             if (tempFile.exists()) tempFile.delete()
@@ -552,7 +552,7 @@ internal object PluginFileUtils {
             @Suppress("deprecation")
             System.runFinalization()
 
-            val deleted = repoDir.deleteRecursively()
+            val deleted = com.lagradost.runtime.loader.NoFollowTreeDeletion.deleteIfPossible(repoDir.toPath())
             AppLogger.i("Deleted physical repository directory '${repoDir.name}': ok=$deleted")
         }
     }

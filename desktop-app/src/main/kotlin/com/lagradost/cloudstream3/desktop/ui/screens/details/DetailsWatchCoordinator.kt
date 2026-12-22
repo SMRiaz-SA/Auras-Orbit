@@ -30,12 +30,16 @@ internal object DetailsWatchCoordinator {
         return patchedData
     }
 
-    fun buildWatchHistory(providerName: String, ep: Episode, data: LoadResponse): WatchHistory {
+    fun buildWatchHistory(provider: MainAPI, ep: Episode, data: LoadResponse): WatchHistory {
+        val providerName = provider.name
         val parentId = DesktopDataStore.watchHistoryId(
             apiName = providerName,
             showUrl = data.url,
+            sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider),
         )
+        val legacyId = if (com.lagradost.cloudstream3.APIHolder.allProviders.count { it.name == providerName } == 1) DesktopDataStore.watchHistoryId(providerName, data.url) else null
         val saved = DesktopDataStore.getEpisodeWatched(parentId, ep.data)
+            ?: legacyId?.let { DesktopDataStore.getEpisodeWatched(it, ep.data) }?.takeIf { it.sourcePluginId == null }
             ?: if (data is MovieLoadResponse && ep.data != data.url) {
                 DesktopDataStore.getEpisodeWatched(parentId, data.url)?.also { corrupted ->
                     DesktopDataStore.setLastWatched(
@@ -63,6 +67,7 @@ internal object DetailsWatchCoordinator {
             duration = saved?.duration ?: 0L,
             episodeName = if (isMovie) null else ep.name,
             episodeDescription = ep.description ?: data.plot,
+            sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider),
         )
     }
 
@@ -161,7 +166,7 @@ internal object DetailsWatchCoordinator {
     }
 
     suspend fun removeEpisodeWatched(
-        providerName: String,
+        provider: MainAPI,
         currentDataUrl: String,
         fallbackUrl: String,
         epData: String,
@@ -170,8 +175,10 @@ internal object DetailsWatchCoordinator {
         episode: Int? = null,
         extraEpisodeIds: List<String> = emptyList(),
     ) {
-        val currentParentId = DesktopDataStore.watchHistoryId(providerName, currentDataUrl)
-        val fallbackParentId = DesktopDataStore.watchHistoryId(providerName, fallbackUrl)
+        val providerName = provider.name
+        val sourceId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider)
+        val currentParentId = DesktopDataStore.watchHistoryId(providerName, currentDataUrl, sourcePluginId = sourceId)
+        val fallbackParentId = DesktopDataStore.watchHistoryId(providerName, fallbackUrl, sourcePluginId = sourceId)
 
         removeWatchHistory.awaitByEpisode(
             parentId = currentParentId,
@@ -192,7 +199,8 @@ internal object DetailsWatchCoordinator {
         cleanupOrphanWatchHistory(listOf(currentParentId, fallbackParentId))
     }
 
-    suspend fun queueNextEpisode(providerName: String, data: LoadResponse, ep: Episode, profileId: Int) {
+    suspend fun queueNextEpisode(provider: MainAPI, data: LoadResponse, ep: Episode, profileId: Int) {
+        val providerName = provider.name
         val allEpisodes = when (data) {
             is TvSeriesLoadResponse -> data.episodes
             is AnimeLoadResponse -> data.episodes.values.flatten()
@@ -201,12 +209,8 @@ internal object DetailsWatchCoordinator {
         val currentIndex = allEpisodes.indexOfFirst { it.data == ep.data }.takeIf { it >= 0 }
             ?: allEpisodes.indexOfFirst { it.season == ep.season && it.episode == ep.episode }.takeIf { it >= 0 }
             ?: return
-        val parentId = DesktopDataStore.watchHistoryId(providerName, data.url, profileId = profileId)
-        val watchedMarks = DesktopDataStore.getEpisodeWatchMarks(
-            profileId,
-            providerName,
-            data.url,
-        )
+        val parentId = DesktopDataStore.watchHistoryId(providerName, data.url, profileId = profileId, sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider))
+        val watchedMarks = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.marks(profileId, provider, data.url)
         val nextEpisode = allEpisodes.drop(currentIndex + 1).firstOrNull { candidate ->
             !candidate.data.startsWith("unreleased_") &&
                 !parseEpisodeReleaseStatus(candidate, providerName).isUnreleased &&
@@ -223,6 +227,7 @@ internal object DetailsWatchCoordinator {
                 showName = data.name,
                 showUrl = data.url,
                 apiName = providerName,
+                sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider),
                 posterUrl = data.posterUrl,
                 episodeThumbnailUrl = nextEpisode.posterUrl ?: data.posterUrl,
                 screenshotUrl = null,
@@ -249,20 +254,24 @@ internal object DetailsWatchCoordinator {
     }
 
     suspend fun toggleEpisodeWatched(
-        providerName: String,
+        provider: MainAPI,
         data: LoadResponse,
         fallbackUrl: String,
         ep: Episode,
         isWatched: Boolean,
         extraEpisodeIds: List<String> = emptyList(),
     ) {
+        val providerName = provider.name
+        val sourceId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider)
         val currentParentId = DesktopDataStore.watchHistoryId(
             apiName = providerName,
             showUrl = data.url,
+            sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider),
         )
         val fallbackParentId = DesktopDataStore.watchHistoryId(
             apiName = providerName,
             showUrl = fallbackUrl,
+            sourcePluginId = sourceId,
         )
 
         if (!isWatched) {
@@ -295,6 +304,7 @@ internal object DetailsWatchCoordinator {
             showName = data.name,
             showUrl = data.url,
             apiName = providerName,
+            sourcePluginId = sourceId,
             posterUrl = data.posterUrl,
             episodeThumbnailUrl = ep.posterUrl,
             screenshotUrl = saved?.screenshotUrl,
@@ -324,6 +334,7 @@ internal object DetailsWatchCoordinator {
                     showName = data.name,
                     showUrl = data.url,
                     apiName = providerName,
+                    sourcePluginId = sourceId,
                     posterUrl = data.posterUrl,
                     episodeThumbnailUrl = nextEp.posterUrl ?: data.posterUrl,
                     screenshotUrl = null,
@@ -352,7 +363,7 @@ internal object DetailsWatchCoordinator {
     }
 
     suspend fun toggleSeasonWatched(
-        providerName: String,
+        provider: MainAPI,
         data: LoadResponse,
         fallbackUrl: String,
         episodes: List<Episode>,
@@ -360,9 +371,11 @@ internal object DetailsWatchCoordinator {
         currentWatchHistory: Map<String, WatchHistory>,
         backupSeasonHistory: Map<String, WatchHistory>,
     ): Map<String, WatchHistory> {
+        val providerName = provider.name
+        val sourceId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider)
         val currentDataUrl = data.url
-        val currentParentId = DesktopDataStore.watchHistoryId(providerName, currentDataUrl)
-        val fallbackParentId = DesktopDataStore.watchHistoryId(providerName, fallbackUrl)
+        val currentParentId = DesktopDataStore.watchHistoryId(providerName, currentDataUrl, sourcePluginId = sourceId)
+        val fallbackParentId = DesktopDataStore.watchHistoryId(providerName, fallbackUrl, sourcePluginId = sourceId)
 
         if (isWatched) {
             val newBackupMap = mutableMapOf<String, WatchHistory>()
@@ -383,6 +396,7 @@ internal object DetailsWatchCoordinator {
                         showName = data.name,
                         showUrl = data.url,
                         apiName = providerName,
+                        sourcePluginId = sourceId,
                         posterUrl = data.posterUrl,
                         episodeThumbnailUrl = ep.posterUrl,
                         screenshotUrl = saved?.screenshotUrl,
@@ -416,6 +430,7 @@ internal object DetailsWatchCoordinator {
                                 showName = data.name,
                                 showUrl = data.url,
                                 apiName = providerName,
+                                sourcePluginId = sourceId,
                                 posterUrl = data.posterUrl,
                                 episodeThumbnailUrl = nextEp.posterUrl ?: data.posterUrl,
                                 screenshotUrl = null,
@@ -459,6 +474,7 @@ internal object DetailsWatchCoordinator {
                             showName = data.name,
                             showUrl = data.url,
                             apiName = providerName,
+                            sourcePluginId = sourceId,
                             posterUrl = data.posterUrl,
                             episodeThumbnailUrl = ep.posterUrl,
                             screenshotUrl = backup.screenshotUrl,

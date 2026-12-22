@@ -88,12 +88,16 @@ class DetailsViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             getWatchHistory.subscribeAll().collect {
                 val currentDataUrl = uiState.value.response?.url ?: url
-                val currentParentId = DesktopDataStore.watchHistoryId(provider.name, currentDataUrl)
-                val fallbackParentId = DesktopDataStore.watchHistoryId(provider.name, url)
+                val currentParentId = DesktopDataStore.watchHistoryId(provider.name, currentDataUrl, sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider))
+                val fallbackParentId = DesktopDataStore.watchHistoryId(provider.name, url, sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider))
 
+                val legacyHistory = if (com.lagradost.cloudstream3.APIHolder.allProviders.count { it.name == provider.name } == 1) {
+                    val legacyIds = listOf(currentDataUrl, url).distinct().map { DesktopDataStore.watchHistoryId(provider.name, it) }
+                    legacyIds.flatMap { getWatchHistory.awaitByParent(it) }.filter { it.sourcePluginId == null }
+                } else emptyList()
                 val historyMap = (
                     getWatchHistory.awaitByParent(currentParentId) +
-                        getWatchHistory.awaitByParent(fallbackParentId)
+                        getWatchHistory.awaitByParent(fallbackParentId) + legacyHistory
                     )
                     .distinctBy { it.episodeId }
                     .associateBy { it.episodeId ?: "" }
@@ -481,7 +485,7 @@ class DetailsViewModel(
             )
             if (targetEp != null) {
                 val patchedData = DetailsWatchCoordinator.patchEpisodeData(targetEp, resp)
-                val history = DetailsWatchCoordinator.buildWatchHistory(provider.name, targetEp, resp)
+                val history = DetailsWatchCoordinator.buildWatchHistory(provider, targetEp, resp)
                 handlePlayRequest(Triple(provider, patchedData, history), forceAutoPlay = true)
             }
         }
@@ -491,7 +495,7 @@ class DetailsViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             val data = uiState.value.response ?: return@launch
             val patchedData = DetailsWatchCoordinator.patchEpisodeData(ep, data)
-            val history = DetailsWatchCoordinator.buildWatchHistory(provider.name, ep, data)
+            val history = DetailsWatchCoordinator.buildWatchHistory(provider, ep, data)
             handlePlayRequest(Triple(provider, patchedData, history))
         }
     }
@@ -505,6 +509,7 @@ class DetailsViewModel(
             showName = data.name,
             showUrl = data.url,
             apiName = provider.name,
+            sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider),
             posterUrl = ep.posterUrl ?: data.posterUrl,
             episodeThumbnailUrl = ep.posterUrl ?: data.posterUrl,
             screenshotUrl = null,
@@ -542,7 +547,7 @@ class DetailsViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             val marks = if (isWatched) listOf(mark) else episodeWatchMarksForRemoval(listOf(ep), data, profileId)
             DesktopDataStore.setEpisodeWatchMarks(marks, watched = isWatched)
-            if (isWatched) DetailsWatchCoordinator.queueNextEpisode(provider.name, data, ep, profileId)
+            if (isWatched) DetailsWatchCoordinator.queueNextEpisode(provider, data, ep, profileId)
         }
     }
 
@@ -559,7 +564,7 @@ class DetailsViewModel(
             DesktopDataStore.setEpisodeWatchMarks(marksToPersist, watched = isWatched)
             if (isWatched) {
                 episodes.lastOrNull()?.let {
-                    DetailsWatchCoordinator.queueNextEpisode(provider.name, data, it, profileId)
+                    DetailsWatchCoordinator.queueNextEpisode(provider, data, it, profileId)
                 }
             }
         }
@@ -568,7 +573,7 @@ class DetailsViewModel(
     private fun episodeWatchMarksForRemoval(episodes: List<Episode>, data: LoadResponse, profileId: Int): List<EpisodeWatchMark> {
         val showUrls = setOf(data.url, url)
         val storedMarks = showUrls.flatMap { showUrl ->
-            DesktopDataStore.getEpisodeWatchMarks(profileId, provider.name, showUrl)
+            com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.marks(profileId, provider, showUrl)
         }
         val marksToRemove = episodes.flatMap { episode ->
             val matchingMarks = storedMarks.filter(episode::matchesWatchMark)
@@ -583,7 +588,7 @@ class DetailsViewModel(
         val key = if (ep.episode != null) "s$season:e$episodeNumber" else "data:${ep.data}"
         return EpisodeWatchMark(
             profileId = profileId,
-            providerName = provider.name,
+            providerName = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.markName(provider),
             showUrl = data.url,
             episodeKey = key,
             episodeId = ep.data,
@@ -597,8 +602,8 @@ class DetailsViewModel(
         val profileId = ProfileManager.activeProfileId
         val currentUrl = uiState.value.response?.url ?: showUrl
         val marks = (
-            DesktopDataStore.getEpisodeWatchMarks(profileId, provider.name, currentUrl) +
-                DesktopDataStore.getEpisodeWatchMarks(profileId, provider.name, url)
+            com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.marks(profileId, provider, currentUrl) +
+                com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.marks(profileId, provider, url)
             )
             .distinctBy { it.episodeKey }
             .associateBy { it.episodeKey }
@@ -723,6 +728,7 @@ class DetailsViewModel(
                         enrichedLogoUrl = uiState.value.enrichedLogoUrl,
                         enrichedBackdropUrl = uiState.value.enrichedBackdropUrl,
                         enrichedActors = effectiveActors,
+                        provider = data.first,
                     ),
                 ),
             )

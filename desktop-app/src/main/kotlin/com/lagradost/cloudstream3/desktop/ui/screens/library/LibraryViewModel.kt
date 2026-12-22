@@ -318,11 +318,11 @@ class LibraryViewModel(
             com.lagradost.cloudstream3.desktop.ui.GlobalMediaLauncher.playNetworkStreamBookmark(bookmark)
             return
         }
-        val provider = APIHolder.allProviders.firstOrNull {
-            it.name == bookmark.apiName && it.mainUrl.isNotBlank() && bookmark.url.startsWith(it.mainUrl)
-        } ?: APIHolder.getApiFromNameNull(bookmark.apiName)
+        val provider = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
+            null, bookmark.apiName, null, APIHolder.allProviders,
+        )
         if (provider != null) {
-            sendEffect(LibraryUiEffect.Navigate(Config.Details(provider.name, bookmark.url, null, null, null, false)))
+            sendEffect(LibraryUiEffect.Navigate(Config.Details(provider.name, bookmark.url, null, null, null, false, sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider))))
         } else {
             startReLink(bookmark)
         }

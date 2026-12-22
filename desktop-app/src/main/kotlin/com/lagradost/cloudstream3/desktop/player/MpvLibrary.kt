@@ -6,7 +6,23 @@ import com.lagradost.common.logging.AppLogger
 import com.sun.jna.Library
 import com.sun.jna.Pointer
 import com.sun.jna.Structure
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
+/** Resolve the Windows runtime from application resources without searching PATH or the working directory. */
+internal fun bundledWindowsMpv(resources: String?): File {
+    val root = resources?.takeIf(String::isNotBlank)?.let(::File)
+        ?: error("Windows MPV requires application resources")
+    require(root.isAbsolute) { "Application resources must be an absolute path" }
+    val directory = root.resolve("mpv")
+    val library = directory.resolve("libmpv-2.dll")
+    require(Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+        Files.isRegularFile(library.toPath(), LinkOption.NOFOLLOW_LINKS) && library.length() > 0) {
+        "Bundled Windows MPV runtime is missing"
+    }
+    return library.canonicalFile
+}
 interface MpvLibrary : Library {
     fun mpv_create(): Pointer?
     fun mpv_initialize(handle: Pointer): Int
@@ -102,6 +118,10 @@ interface MpvLibrary : Library {
         }
 
         val INSTANCE: MpvLibrary by lazy {
+            if (com.sun.jna.Platform.isWindows()) {
+                val library = bundledWindowsMpv(System.getProperty("compose.application.resources.dir"))
+                return@lazy com.sun.jna.Native.load(library.absolutePath, MpvLibrary::class.java)
+            }
             val targets = listOf("libmpv-2", "mpv-2", "mpv-1", "mpv", "libmpv", "libmpv.so.1", "libmpv.so.2", "mpv-3.dll")
             var loaded: MpvLibrary? = null
             for (target in targets) {

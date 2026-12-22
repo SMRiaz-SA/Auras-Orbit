@@ -102,6 +102,34 @@ internal class BoundedTtlByteArrayCache<K : Any>(
     }
 }
 
+internal data class ForbiddenRequestKey(val url: String, val range: String?)
+
+/** Short-lived, session-local suppression of repeatedly denied upstream requests. */
+internal class ForbiddenUrlCache(
+    private val ttlMillis: Long = 30_000,
+    private val maxEntries: Int = 256,
+    private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    private val entries = LinkedHashMap<ForbiddenRequestKey, Long>(16, 0.75f, true)
+
+    @Synchronized fun contains(url: ForbiddenRequestKey): Boolean {
+        val expires = entries[url] ?: return false
+        if (nowMillis() >= expires) {
+            entries.remove(url)
+            return false
+        }
+        return true
+    }
+
+    /** Returns true only for the first denial in the current interval. */
+    @Synchronized fun record(url: ForbiddenRequestKey): Boolean {
+        if (contains(url)) return false
+        if (maxEntries <= 0 || ttlMillis <= 0) return false
+        entries[url] = nowMillis() + ttlMillis
+        while (entries.size > maxEntries) entries.remove(entries.keys.first())
+        return true
+    }
+}
 private val ProxyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 suspend fun Call.await(): Response = suspendCancellableCoroutine { continuation ->
     // Converting callbacks to coroutines is always a nightmare. If OkHttp hangs here, good luck debugging it.
@@ -152,7 +180,9 @@ object LocalStreamProxy {
         val masterCache: java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<ByteArray>> = java.util.concurrent.ConcurrentHashMap(),
         val mpdCache: java.util.concurrent.ConcurrentHashMap<String, MpdCacheEntry> = java.util.concurrent.ConcurrentHashMap(),
         val interceptor: okhttp3.Interceptor? = null,
-    )
+    ) {
+        internal val forbiddenUrls = ForbiddenUrlCache()
+    }
 
     private const val INIT_CACHE_TTL_MS = 600_000L // 10 minutes
     private const val MAX_INIT_CACHE_BYTES = 128L * 1024 * 1024
@@ -468,7 +498,7 @@ object LocalStreamProxy {
                 val rewritten = HlsRewriter.rewriteM3u8(m3u8Content, finalUrl, sessionId, tracksListener)
                 rewritten.toByteArray(Charsets.UTF_8)
             } catch (e: Exception) {
-                AppLogger.e("Proxy:LocalStream", "Prefetch failed for $url", e)
+                AppLogger.w("Proxy:LocalStream", "Playlist prefetch failed")
                 ByteArray(0)
             }
         }
@@ -569,7 +599,7 @@ object LocalStreamProxy {
                 }
             }
 
-            com.lagradost.common.logging.AppLogger.d("Proxy:LocalStream", "Action=$action, rep=$rep")
+
 
             if (sessionId.isNullOrBlank() || encodedUrl.isNullOrBlank() || encodedUrl.length > MAX_ENCODED_PROXY_URL_LENGTH) {
                 call.respond(HttpStatusCode.BadRequest)
@@ -591,6 +621,14 @@ object LocalStreamProxy {
             val parsedUrl = url.toHttpUrlOrNull()
             if (parsedUrl == null || parsedUrl.scheme !in setOf("http", "https")) {
                 call.respond(HttpStatusCode.BadRequest)
+                return
+            }
+
+            val requestRange = call.request.headers["Range"] ?: session.headers.entries
+                .firstOrNull { it.key.equals("Range", ignoreCase = true) }?.value
+            val forbiddenKey = ForbiddenRequestKey(url, requestRange)
+            if (session.forbiddenUrls.contains(forbiddenKey)) {
+                call.respond(HttpStatusCode.Forbidden)
                 return
             }
 
@@ -676,14 +714,15 @@ object LocalStreamProxy {
             // Use completely async OkHttp fetch with internal retries to prevent ThreadPool exhaustion
             // and handle CDN connection drops smoothly without breaking FFmpeg.
             var response: okhttp3.Response? = null
-            var lastError: Exception? = null
             val client = getClientForSession(session)
             for (attempt in 1..4) {
                 try {
                     response = client.newCall(requestBuilder.build()).await()
                     if (response.isSuccessful || response.code in 400..499) break
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    lastError = e
+                    response = null
                 }
                 if (attempt < 4) {
                     response?.body?.close()
@@ -691,17 +730,19 @@ object LocalStreamProxy {
                 }
             }
 
+            var terminalForbidden = response?.code == 403 && mergedHeaders.keys.none { it.equals("Range", ignoreCase = true) }
+
             // If the request had a Range header and failed with 403, 400, 416, or 405 (method/range not allowed),
             // retry the request WITHOUT the Range header and let the proxy skip the bytes manually.
             // NOTE: Do NOT include 500 here — CDNs that return 500 do so regardless of Range headers,
             // so retrying without Range just wastes 3-4 extra seconds on a permanently dead segment.
-            if (response != null && !response.isSuccessful && mergedHeaders.containsKey("Range")) {
+            if (response != null && !response.isSuccessful && mergedHeaders.keys.any { it.equals("Range", ignoreCase = true) }) {
                 val code = response.code
                 if (code == 403 || code == 400 || code == 416 || code == 405) {
-                    AppLogger.w("Proxy:LocalStream", "Range request failed with HTTP $code, retrying WITHOUT Range header for URL: $url")
+                    AppLogger.d("Proxy:LocalStream", "Range request failed with HTTP $code, trying without Range")
                     response.body.close()
                     val retryHeaders = mergedHeaders.toMutableMap()
-                    retryHeaders.remove("Range")
+                    retryHeaders.keys.filter { it.equals("Range", ignoreCase = true) }.forEach { retryHeaders.remove(it) }
                     val retryBuilder = okhttp3.Request.Builder().url(url)
                     retryHeaders.forEach { (k, v) -> retryBuilder.header(k, v) }
 
@@ -710,14 +751,17 @@ object LocalStreamProxy {
                         try {
                             retryResponse = client.newCall(retryBuilder.build()).await()
                             if (retryResponse.isSuccessful || retryResponse.code in 400..499) break
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (e: Exception) {
-                            lastError = e
+                            retryResponse = null
                         }
                         if (attempt < 3) {
                             retryResponse?.body?.close()
                             kotlinx.coroutines.delay(200L * attempt)
                         }
                     }
+                    terminalForbidden = retryResponse?.code == 403 && code == 403
                     if (retryResponse != null && retryResponse.isSuccessful) {
                         response = retryResponse
                     } else {
@@ -727,13 +771,17 @@ object LocalStreamProxy {
             }
 
             if (response == null) {
-                AppLogger.e("Proxy:LocalStream", "Proxy Request Failed after 4 attempts! URL: $url Error: ${lastError?.message}")
+                AppLogger.w("Proxy:LocalStream", "Upstream request failed after bounded retries")
                 call.respond(HttpStatusCode.InternalServerError)
                 return
             }
 
             if (!response.isSuccessful) {
-                AppLogger.e("Proxy:LocalStream", "Proxy Request Failed! Code: ${response.code} URL: $url")
+                if (response.code == 403 && terminalForbidden && session.forbiddenUrls.record(forbiddenKey)) {
+                    AppLogger.w("Proxy:LocalStream", "Upstream denied access (HTTP 403)")
+                } else if (response.code != 403) {
+                    AppLogger.d("Proxy:LocalStream", "Upstream request failed with HTTP ${response.code}")
+                }
                 response.body.close()
                 call.respond(HttpStatusCode.fromValue(response.code))
                 return
@@ -793,7 +841,7 @@ object LocalStreamProxy {
                         initSegment = rawInitBytes,
                     )
                 } catch (e: Exception) {
-                    AppLogger.e("Proxy:LocalStream", "Decryption failed for $url: ${e.message}", e)
+                    AppLogger.w("Proxy:LocalStream", "Stream decryption failed")
                     mediaBytes
                 }
 
@@ -978,7 +1026,7 @@ object LocalStreamProxy {
                             val offset = findTsSyncOffset(peekBuf, n)
                             if (offset > 0) {
                                 detectedTsOffset = offset
-                                AppLogger.i("Proxy:LocalStream", "Stripping $detectedTsOffset bytes of prepended header from segment: $url")
+                                AppLogger.d("Proxy:LocalStream", "Stripping $detectedTsOffset bytes of prepended segment header")
                             }
                         }
                     } catch (_: Exception) {}
@@ -1052,7 +1100,7 @@ object LocalStreamProxy {
                                                 val expectedCl = currentResponse?.body?.contentLength() ?: -1L
                                                 val expectedBytes = if (expectedCl != -1L) (expectedCl - totalSkip) else -1L
                                                 if (expectedBytes != -1L && (totalBytesRead - skipBytes) < expectedBytes) {
-                                                    AppLogger.w("Proxy:LocalStream", "Premature EOF from CDN for $url at ${totalBytesRead - skipBytes}/$expectedBytes bytes")
+                                                    AppLogger.w("Proxy:LocalStream", "Premature EOF from CDN at ${totalBytesRead - skipBytes}/$expectedBytes bytes")
                                                     throw Exception("CDN_ERROR_PREMATURE_EOF")
                                                 }
                                                 break
@@ -1063,7 +1111,7 @@ object LocalStreamProxy {
                                                 ktorChannel.flush()
                                                 totalBytesRead += readBytes
                                             } catch (e: Exception) {
-                                                AppLogger.w("Proxy:LocalStream", "Write to MPV socket failed for $url at $totalBytesRead bytes: ${e.javaClass.simpleName}: ${e.message}")
+                                                AppLogger.d("Proxy:LocalStream", "Write to player socket failed at $totalBytesRead bytes")
                                                 throw Exception("CLIENT_DISCONNECT", e)
                                             }
                                         }
@@ -1074,7 +1122,7 @@ object LocalStreamProxy {
                                     break // EOF reached naturally
                                 } catch (e: Exception) {
                                     val cl = currentResponse?.body?.contentLength() ?: -1L
-                                    AppLogger.w("Proxy:LocalStream", "Stream transfer interrupted: $url at $totalBytesRead/$cl bytes. Exception: ${e.message}, Cause: ${e.cause?.javaClass?.simpleName}: ${e.cause?.message}, ChannelClosed=${ktorChannel.isClosedForWrite}")
+                                    AppLogger.d("Proxy:LocalStream", "Stream transfer interrupted at $totalBytesRead/$cl bytes")
                                     // If Ktor's channel is closed, or we specifically got a write error, the client (MPV) disconnected. Stop proxying.
                                     if (e.message == "CLIENT_DISCONNECT" || ktorChannel.isClosedForWrite) {
                                         break
@@ -1108,6 +1156,7 @@ object LocalStreamProxy {
                                     for (attempt in 1..3) {
                                         try {
                                             currentResponse = client.newCall(resumeBuilder.build()).await()
+                                            if (currentResponse.code in 400..499) break
                                             if (currentResponse.isSuccessful) {
                                                 streamSource = currentResponse.body.source()
                                                 if (currentResponse.code == 200 && totalBytesRead > 0) {
@@ -1152,6 +1201,10 @@ object LocalStreamProxy {
                                                     withContext(kotlinx.coroutines.Dispatchers.IO) {
                                                         fallbackResp.body.close()
                                                     }
+                                                    if (fallbackResp.code == 403 && currentResponse?.code == 403) {
+                                                        session.forbiddenUrls.record(forbiddenKey)
+                                                    }
+                                                    if (fallbackResp.code in 400..499) break
                                                 }
                                             } catch (_: Exception) {
                                                 kotlinx.coroutines.delay(300L * attempt)

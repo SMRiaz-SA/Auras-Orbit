@@ -1,26 +1,63 @@
 package com.lagradost.cloudstream3.desktop.player.webview
 
 import com.lagradost.common.logging.AppLogger
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.concurrent.atomic.AtomicBoolean
+
+/** Resolve the Windows bridge only from application resources. */
+internal fun bundledWindowsPlayerBridge(resources: String?): File {
+    val root = resources?.takeIf(String::isNotBlank)?.let(::File)
+        ?: error("Windows player bridge requires application resources")
+    require(root.isAbsolute) { "Application resources must be an absolute path" }
+    val directory = root.resolve("jni")
+    val library = directory.resolve("player_bridge.dll")
+    require(Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+        Files.isRegularFile(library.toPath(), LinkOption.NOFOLLOW_LINKS) && library.length() > 0) {
+        "Bundled Windows player bridge is missing"
+    }
+    return library.canonicalFile
+}
+
+/** Serializes native warmup with shutdown, including a preload that arrives late. */
+internal class WarmupLifecycle {
+    private var stopped = false
+
+    @Synchronized fun warmup(start: () -> Unit) {
+        if (!stopped) start()
+    }
+
+    @Synchronized fun shutdown(stop: () -> Unit) {
+        if (stopped) return
+        stopped = true
+        stop()
+    }
+}
 
 object NativePlayerBridge {
     private val preloadStarted = AtomicBoolean(false)
+    private val warmupLifecycle = WarmupLifecycle()
 
     init {
         try {
             val resourcesDir = System.getProperty("compose.application.resources.dir")
 
-            // Try absolute paths first (Release mode / AppImage)
-            val webviewDll = if (resourcesDir != null) java.io.File(resourcesDir, "jni/WebView2Loader.dll") else null
-            val playerDll = if (resourcesDir != null) java.io.File(resourcesDir, "jni/player_bridge.dll") else null
-
-            if (webviewDll?.exists() == true && playerDll?.exists() == true) {
-                System.load(webviewDll.absolutePath)
-                System.load(playerDll.absolutePath)
+            if (com.sun.jna.Platform.isWindows()) {
+                System.load(bundledWindowsPlayerBridge(resourcesDir).absolutePath)
             } else {
-                // Fallback to java.library.path (Dev mode)
-                System.loadLibrary("WebView2Loader")
-                System.loadLibrary("player_bridge")
+                // Try absolute paths first (Release mode / AppImage)
+                val webviewDll = if (resourcesDir != null) java.io.File(resourcesDir, "jni/WebView2Loader.dll") else null
+                val playerDll = if (resourcesDir != null) java.io.File(resourcesDir, "jni/player_bridge.dll") else null
+
+                if (webviewDll?.exists() == true && playerDll?.exists() == true) {
+                    System.load(webviewDll.absolutePath)
+                    System.load(playerDll.absolutePath)
+                } else {
+                    // Fallback to java.library.path (Dev mode)
+                    System.loadLibrary("WebView2Loader")
+                    System.loadLibrary("player_bridge")
+                }
             }
             AppLogger.i("Successfully loaded player_bridge native library")
         } catch (e: Throwable) {
@@ -116,6 +153,14 @@ object NativePlayerBridge {
     fun preloadAsync() {
         if (!preloadStarted.compareAndSet(false, true)) return
 
+        Runtime.getRuntime().addShutdownHook(
+            Thread {
+                warmupLifecycle.shutdown { runCatching { shutdownWebView2Warmup() } }
+            }.apply {
+                name = "cloudstream-webview2-warmup-shutdown"
+            },
+        )
+
         Thread {
             runCatching {
                 AppLogger.i("Starting NativePlayerBridge warmup...")
@@ -145,7 +190,7 @@ object NativePlayerBridge {
                     tempFile.writeText(htmlContent, Charsets.UTF_8)
                 }
                 val url = if (tempFile.exists()) tempFile.toURI().toString() else null
-                warmupWebView2(url)
+                warmupLifecycle.warmup { warmupWebView2(url) }
             }.onFailure {
                 AppLogger.e("Failed to warmup NativePlayerBridge: ${it.message}")
             }
@@ -155,13 +200,6 @@ object NativePlayerBridge {
             start()
         }
 
-        Runtime.getRuntime().addShutdownHook(
-            Thread {
-                runCatching { shutdownWebView2Warmup() }
-            }.apply {
-                name = "cloudstream-webview2-warmup-shutdown"
-            },
-        )
     }
 
     /**

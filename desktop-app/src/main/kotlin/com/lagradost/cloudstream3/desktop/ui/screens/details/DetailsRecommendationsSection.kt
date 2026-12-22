@@ -107,17 +107,19 @@ fun DetailsRecommendationsSection(
                 key = { index -> "${displayRecs[index].apiName}_${displayRecs[index].url}_$index" },
             ) { index ->
                 val rec = displayRecs[index]
-                val recProvider = com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(rec.apiName)
+                val recProvider = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
+                    null, rec.apiName, null, com.lagradost.cloudstream3.APIHolder.allProviders,
+                )
                 if (recProvider != null) {
                     PosterCard(
                         item = rec,
                         provider = recProvider,
                         itemWidth = 200.dp,
                         onClick = {
-                            onNavigate(Config.Details(recProvider.name, rec.url, rec.name, rec.posterUrl, null, false))
+                            onNavigate(Config.Details(recProvider.name, rec.url, rec.name, rec.posterUrl, null, false, sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(recProvider)))
                         },
                         onPlayClick = {
-                            onNavigate(Config.Details(recProvider.name, rec.url, rec.name, rec.posterUrl, null, true))
+                            onNavigate(Config.Details(recProvider.name, rec.url, rec.name, rec.posterUrl, null, true, sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(recProvider)))
                         },
                     )
                 }

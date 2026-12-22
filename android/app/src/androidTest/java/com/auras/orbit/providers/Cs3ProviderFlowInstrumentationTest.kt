@@ -909,58 +909,59 @@ class Cs3ProviderFlowInstrumentationTest {
                 await("TV initial catalog or continuation row appears for $providerId") {
                     tvHomeRows(activity).any { it.key == key || it.title == shelfTitle }
                 }
-                // Buffered Home may replace the continuation row while the fixture
-                // is scrolling to it. Observe the actual shelf or activate the
-                // still-present control in one main-thread transaction.
+                // Verify the exact provider boundary before injecting a real remote event.
                 val tag = "home_provider_continuation_$providerId"
-                var activated = false
-                await("TV continuation loads or remains remotely actionable for $providerId",
-                    failureDetails = {
-                        homeFeedFailureSummary(activity, profileId, selectedProviderIds, provider,
-                            secondaryProvider)
-                    }) {
-                    onMain {
-                        val adapter = readField(activity, "homeFeedRowsAdapter")
-                        val rows = adapter?.let { readField(it, "rows") as? List<*> }.orEmpty()
-                        if (rows.any { it != null && readField(it, "title") == shelfTitle }) {
-                            true
-                        } else if (activated) {
-                            false
-                        } else {
-                            val control = findTagged(activity, tag)
-                            if (control != null && control.isShown && control.isFocusable && control.isEnabled) {
-                                assertTrue("remote can focus the catalog continuation", control.requestFocus())
-                                activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER))
-                                activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER))
-                                activated = true
-                            } else {
-                                val index = rows.indexOfFirst { it != null && readField(it, "key") == key }
-                                val viewport = readField(activity, "homeFeedRowsViewport") as? RecyclerView
-                                if (index >= 0 && BuildConfig.META_LOOKAHEAD == "buffered") {
-                                    val previous = viewport?.findViewHolderForAdapterPosition(index - 1)?.itemView
-                                    val rail = previous?.let { findView(it) { v ->
-                                        v is RecyclerView && (v.layoutManager as? LinearLayoutManager)
-                                            ?.orientation == RecyclerView.HORIZONTAL
-                                    } } as? RecyclerView
-                                    val card = rail?.let { findView(it) { v ->
-                                        v !== rail && v.isShown && v.isFocusable && v.isClickable
-                                    } }
-                                    if (card != null && card.requestFocus()) {
-                                        activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN))
-                                        activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_DOWN))
-                                        activated = true
-                                    } else if (index > 0) {
-                                        (viewport?.layoutManager as? LinearLayoutManager)
-                                            ?.scrollToPositionWithOffset(index - 1, 0)
-                                    }
-                                } else if (index >= 0) {
-                                    (viewport?.layoutManager as? LinearLayoutManager)
-                                        ?.scrollToPositionWithOffset(index, 0)
-                                }
+                val expectedCard = expectedHomeShelves[if (providerId == selectedProviderIds[0]) 0 else 2].second
+                var keyToSend: Int? = null
+                var focusDiagnostic = ""
+                val diagnostics = {
+                    "$focusDiagnostic; " + homeFeedFailureSummary(activity, profileId,
+                        selectedProviderIds, provider, secondaryProvider)
+                }
+                await("TV continuation boundary is focused for $providerId",
+                    failureDetails = diagnostics) {
+                    val rows = tvHomeRows(activity)
+                    if (rows.any { it.title == shelfTitle }) {
+                        keyToSend = null
+                        true
+                    } else {
+                        val index = rows.indexOfFirst { it.key == key }
+                        val viewport = readField(activity, "homeFeedRowsViewport") as? RecyclerView
+                        val control = findTagged(activity, tag)
+                        val buffered = BuildConfig.META_LOOKAHEAD == "buffered"
+                        val targetIndex = if (buffered) index - 1 else index
+                        val row = if (targetIndex >= 0)
+                            viewport?.findViewHolderForAdapterPosition(targetIndex)?.itemView else null
+                        val target = if (buffered) row?.let { parent ->
+                            findView(parent) { v ->
+                                matchesExactShelfDescription(v.contentDescription?.toString(), expectedCard) &&
+                                    v.isFocusable && v.isClickable
                             }
+                        } else control
+                        focusDiagnostic = "index=$index targetIndex=$targetIndex rowAttached=${row != null} " +
+                            "target=${target?.contentDescription} visible=${isOnScreenLaidOut(target)}"
+                        if (index >= 0 && targetIndex >= 0 && target != null &&
+                            isOnScreenLaidOut(target) && target.isEnabled) {
+                            if (activity.currentFocus !== target) target.requestFocus()
+                            val focusedRow = viewport?.findContainingItemView(activity.currentFocus ?: target)
+                            val focusedIndex = focusedRow?.let { viewport.getChildAdapterPosition(it) }
+                            focusDiagnostic += " focused=$focusedIndex window=${activity.hasWindowFocus()}"
+                            if (activity.hasWindowFocus() && activity.currentFocus === target &&
+                                focusedIndex == targetIndex) {
+                                keyToSend = if (buffered) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_CENTER
+                                true
+                            } else false
+                        } else {
+                            if (targetIndex >= 0) (viewport?.layoutManager as? LinearLayoutManager)
+                                ?.scrollToPositionWithOffset(targetIndex, 0)
                             false
                         }
                     }
+                }
+                keyToSend?.let { instrumentation.sendKeyDownUpSync(it) }
+                await("TV continuation actually loads the exact provider shelf for $providerId",
+                    failureDetails = diagnostics) {
+                    tvHomeRows(activity).any { it.title == shelfTitle }
                 }
             }
         }
@@ -1850,10 +1851,14 @@ class Cs3ProviderFlowInstrumentationTest {
                 ?: throw AssertionError("Orbit Player must begin a deferred provider lookup")
             assertEquals("deferred playback retains the active fixture profile", profileId,
                 readField(deferredRequest, "profileId"))
-            assertEquals("deferred playback retains the movie's exact provider payload",
-                "fixture-movie-data:$movieAUrl", readField(deferredRequest, "providerItemId"))
+            // Continue Watching opens the player before resolving its saved locator.
             assertTrue("the provider link lookup starts after Orbit Player opens",
                 provider.linkResolutionStarted.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+            await("deferred playback resolves the movie's exact provider payload") {
+                val resolved = readField(playerActivity, "deferredProviderPlayback")
+                resolved != null && readField(resolved, "profileId") == profileId &&
+                    readField(resolved, "providerItemId") == "fixture-movie-data:$movieAUrl"
+            }
             assertTrue("the player shows its link-loading state before the first callback",
                 onMain {
                     readField(playerActivity, "request") == null
@@ -1928,7 +1933,7 @@ class Cs3ProviderFlowInstrumentationTest {
             provider.linkCalls == 1 && provider.completedLinkCallbacks == listOf(1)
                 && provider.emittedLinkUrls.size == 3
                 && readField(playerActivity, "deferredProviderPlayback") == null
-                && request?.sources?.size == 3
+                && request?.sources?.size == 2
         }
         assertEquals("in-player MainAPI.loadLinks receives the exact details payload",
             listOf("fixture-movie-data:$movieAUrl"), provider.linkRequestData)
@@ -1960,22 +1965,24 @@ class Cs3ProviderFlowInstrumentationTest {
         assertEquals("the request remains scoped to the active fixture profile", profileId, request.profileId)
         assertEquals("the request retains the Details item's stable ID",
             detailsItem.stableId, request.media.stableId)
-        assertEquals("the first provider callback remains the initial PlaybackRequest source",
-            "provider-source-0", request.defaultSourceId)
-        assertEquals("all provider candidates cross the player request contract in quality order",
-            listOf("provider-source-0", "provider-source-2", "provider-source-1"),
-            request.sources.map { it.id })
         assertEquals("PlaybackRequest retains every safe source URL in quality order",
-            listOf(selectedSourceUrl, queriedSourceUrl, mediaServer!!.url("first-source.mp4")),
+            listOf(selectedSourceUrl, mediaServer!!.url("first-source.mp4")),
             request.sources.map { it.uri })
-        assertEquals("the PlaybackRequest keeps the first loopback callback as its default",
+        assertFalse("the cleartext query candidate is rejected before playback admission",
+            request.sources.any { it.uri == queriedSourceUrl })
+        assertEquals("the highest-quality safe callback is the default",
             selectedSourceUrl, request.getDefaultSource().uri)
+        val ownerPrefix = "owned-" + java.util.UUID.nameUUIDFromBytes(
+            providerId.toByteArray(Charsets.UTF_8)) + "-"
         val sourcesById = request.sources.associateBy { it.id }
         val expectedProviderLinks = listOf(
-            "provider-source-0" to ("Fixture MP4 1080p" to "[1080p] Fixture - MP4"),
-            "provider-source-2" to ("Fixture MP4 720p Query" to "[720p] Fixture Query - MP4"),
-            "provider-source-1" to ("Fixture MP4 360p" to "[360p] Fixture - MP4"),
+            (ownerPrefix + "provider-source-0") to ("Fixture MP4 1080p" to "[1080p] Fixture - MP4"),
+            (ownerPrefix + "provider-source-1") to ("Fixture MP4 360p" to "[360p] Fixture - MP4"),
         )
+        assertEquals("the owner-bound safe candidates retain callback identities in quality order",
+            expectedProviderLinks.map { it.first }, request.sources.map { it.id })
+        assertEquals("the default source is the highest-quality owner-bound identity",
+            expectedProviderLinks.first().first, request.defaultSourceId)
         for ((sourceId, expectedLink) in expectedProviderLinks) {
             val source = sourcesById[sourceId]
                 ?: throw AssertionError("PlaybackRequest must retain $sourceId")
@@ -2214,7 +2221,10 @@ class Cs3ProviderFlowInstrumentationTest {
                 findTagged(activity, "provider_details_title")?.let {
                     (it as? TextView)?.text?.toString() == FIXTURE_SERIES_TITLE
                 } == true && findTagged(activity, "provider_episode_select_0") != null
-                    && findTagged(activity, "provider_episode_download_0") != null
+                    && if (readField(activity, "isTelevision") == true) {
+                        findTagged(activity, "provider_episode_select_0")?.isLongClickable == true
+                            && findTagged(activity, "provider_episode_download_0") == null
+                    } else findTagged(activity, "provider_episode_download_0") != null
             }
             val detailsItem = readField(activity, "providerDetailsItem") as? MediaItem
                 ?: throw AssertionError("the series Details item must be retained")
@@ -2248,9 +2258,6 @@ class Cs3ProviderFlowInstrumentationTest {
             expectedPlaybackTitle = detailsItem.title
             expectedPlaybackProviderId = providerId
             assertNoLibraryRowsForPlayback(profileId, detailsItem.stableId)
-            playbackExpectingAnotherLaunch = true
-            playbackLibraryMutationAllowed = true
-            playbackLaunchAttempted = true
             var episodeCard = findTagged(activity, "provider_episode_select_0")
                 ?: throw AssertionError("the tapped episode card must remain available in Details")
             bringIntoView(episodeCard)
@@ -2258,6 +2265,90 @@ class Cs3ProviderFlowInstrumentationTest {
                 ?: throw AssertionError("the episode card must remain in the current Details tree")
             assertTrue("the current episode card is attached and laid out before tapping",
                 isVisibleLaidOut(episodeCard))
+            if (readField(activity, "isTelevision") == true) {
+                // Search text entry can leave the emulator in touch mode. A remote
+                // cannot focus ordinary cards until directional input exits that mode.
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+                episodeCard = findTagged(activity, "provider_episode_select_0")
+                    ?: throw AssertionError("the episode card must remain after remote navigation")
+                bringIntoView(episodeCard)
+                onMain { assertTrue("TV episode card accepts focus", episodeCard.requestFocus()) }
+                await("TV episode card owns focus before long Select") {
+                    activity.hasWindowFocus() && activity.currentFocus === episodeCard
+                }
+                // Exercise the same key dispatch and long-press recognition as a TV remote.
+                val downTime = SystemClock.uptimeMillis()
+                fun injectSelect(action: Int, repeat: Int, flags: Int) {
+                    val event = KeyEvent(downTime, SystemClock.uptimeMillis(), action,
+                        KeyEvent.KEYCODE_DPAD_CENTER, repeat, 0, -1, 0, flags,
+                        android.view.InputDevice.SOURCE_DPAD)
+                    assertTrue("TV remote Select event was injected",
+                        instrumentation.uiAutomation.injectInputEvent(event, true))
+                }
+                injectSelect(KeyEvent.ACTION_DOWN, 0, 0)
+                try {
+                    SystemClock.sleep(android.view.ViewConfiguration.getLongPressTimeout() + 150L)
+                    injectSelect(KeyEvent.ACTION_DOWN, 1, KeyEvent.FLAG_LONG_PRESS)
+                } finally {
+                    injectSelect(KeyEvent.ACTION_UP, 0, 0)
+                }
+                // Inspect the actual in-process dialog root on API 29+; the shell can
+                // own window focus while UiAutomation has no active accessibility root.
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    var menuRoot: View? = null
+                    await("TV episode menu owns a focused window with Download action") {
+                        menuRoot = android.view.inspector.WindowInspector.getGlobalWindowViews()
+                            .firstOrNull { root ->
+                                root !== activity.window.decorView && root.isAttachedToWindow &&
+                                    root.hasWindowFocus() && findView(root) { v ->
+                                        v is TextView && v.text?.toString() == "Download episode" && v.isShown
+                                    } != null
+                            }
+                        menuRoot != null && !activity.hasWindowFocus()
+                    }
+                    val openedMenu = menuRoot ?: throw AssertionError("TV episode menu window is unavailable")
+                    instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                    await("TV Back removes the actual menu window and restores episode focus") {
+                        val card = findTagged(activity, "provider_episode_select_0")
+                        !openedMenu.isAttachedToWindow &&
+                            android.view.inspector.WindowInspector.getGlobalWindowViews().none { it === openedMenu } &&
+                            activity.hasWindowFocus() && isVisibleLaidOut(card) &&
+                            card != null && activity.currentFocus === card
+                    }
+                } else {
+                    val menuDeadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
+                    var menuWindowId: Int? = null
+                    while (SystemClock.uptimeMillis() < menuDeadline) {
+                        val root = instrumentation.uiAutomation.rootInActiveWindow
+                        if (root != null && root.findAccessibilityNodeInfosByText("Download episode").isNotEmpty() &&
+                            onMain { !activity.hasWindowFocus() }) {
+                            menuWindowId = root.windowId
+                            break
+                        }
+                        SystemClock.sleep(40L)
+                    }
+                    assertNotNull("TV episode menu must own a window with Download action", menuWindowId)
+                    instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                    val dismissDeadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
+                    var restored = false
+                    while (SystemClock.uptimeMillis() < dismissDeadline) {
+                        val activeWindow = instrumentation.uiAutomation.rootInActiveWindow
+                        restored = activeWindow?.windowId != menuWindowId && onMain {
+                            val card = findTagged(activity, "provider_episode_select_0")
+                            activity.hasWindowFocus() && isVisibleLaidOut(card) &&
+                                card != null && activity.currentFocus === card
+                        }
+                        if (restored) break
+                        SystemClock.sleep(40L)
+                    }
+                    assertTrue("TV Back must dismiss menu and restore episode focus", restored)
+                }
+                episodeCard = findTagged(activity, "provider_episode_select_0")
+                    ?: throw AssertionError("the episode card must survive closing its actions")
+            }
+            playbackExpectingAnotherLaunch = true
+            playbackLibraryMutationAllowed = true
+            playbackLaunchAttempted = true
             onMain {
                 assertTrue("tapping the episode card launches the actual Orbit player",
                     episodeCard.performClick())
@@ -2316,13 +2407,25 @@ class Cs3ProviderFlowInstrumentationTest {
             assertEquals("the provider link lookup remains non-casting",
                 listOf(false), provider.castingRequests)
 
+            val ownerPrefix = "owned-" + java.util.UUID.nameUUIDFromBytes(
+                providerId.toByteArray(Charsets.UTF_8)) + "-"
             await("the complete source list must recover from failed higher-priority sources",
-                PROGRESSIVE_PLAYBACK_TEST_TIMEOUT_MS) {
+                PROGRESSIVE_PLAYBACK_TEST_TIMEOUT_MS,
+                failureDetails = {
+                    onMain {
+                        val req = readField(playerActivity, "request") as? PlaybackRequest
+                        val active = readField(playerActivity, "currentSource") as? PlaybackRequest.Source
+                        val playback = readField(playerActivity, "player") as? Player
+                        "default=${req?.defaultSourceId} admitted=${req?.sources?.map { it.id }} " +
+                            "active=${active?.id} ready=${playback?.playbackState} playing=${playback?.isPlaying} " +
+                            "attempted=${readField(playerActivity, "attemptedSourceIds")}"
+                    }
+                }) {
                 val request = readField(playerActivity, "request") as? PlaybackRequest
                 val playback = readField(playerActivity, "player") as? Player
                 val current = readField(playerActivity, "currentSource") as? PlaybackRequest.Source
-                request != null && request.defaultSourceId == "provider-source-2"
-                    && current?.id == "provider-source-1"
+                request != null && request.getDefaultSource().uri == hlsFailureSourceUrl
+                    && current?.uri == selectedSourceUrl
                     && playback != null && playback.playbackState == Player.STATE_READY && playback.isPlaying
                     && readField(playerActivity, "sourcesDialog") == null
             }
@@ -2332,18 +2435,19 @@ class Cs3ProviderFlowInstrumentationTest {
                 detailsItem.stableId, request.media.stableId)
             assertEquals("the deferred player request keeps the tapped episode identity",
                 selectedEpisode.stableId, request.episode.id)
-            assertEquals("the completed discovery selects the highest-quality candidate",
-                "provider-source-2", request.defaultSourceId)
-            assertEquals("all safe episode links remain available in provider quality order",
-                listOf("provider-source-2", "provider-source-0", "provider-source-1"),
+            assertEquals("the completed discovery selects the highest-quality safe candidate",
+                ownerPrefix + "provider-source-0", request.defaultSourceId)
+            assertEquals("all safe episode links retain owner-bound callback identities in quality order",
+                listOf(ownerPrefix + "provider-source-0", ownerPrefix + "provider-source-1"),
                 request.sources.map { it.id })
-            val firstSourceAudio = request.sources.single { it.id == "provider-source-0" }
+            val firstSourceAudio = request.sources.single { it.id == ownerPrefix + "provider-source-0" }
                 .audioTracks.single()
             assertTrue("duplicate callbacks with nullable audio headers remain safe and unique",
                 firstSourceAudio.headers.isEmpty())
-            assertEquals("the query-bearing provider link keeps its source attribution and URI",
-                listOf(queriedSourceUrl, hlsFailureSourceUrl, selectedSourceUrl),
-                request.sources.map { it.uri })
+            assertEquals("cleartext query links are not admitted into the safe playback request",
+                listOf(hlsFailureSourceUrl, selectedSourceUrl), request.sources.map { it.uri })
+            assertTrue("the rejected cleartext query candidate is never requested",
+                mediaServer!!.requests().none { it.path == "/query-source.mp4" })
             assertTrue("the player does not show the old manual source chooser",
                 readField(playerActivity, "sourcesDialog") == null)
             assertNotNull("the failover source must be requested after the first source fails",
@@ -2392,7 +2496,8 @@ class Cs3ProviderFlowInstrumentationTest {
             assertNotNull("completed discovery is reusable for the exact registered episode",
                 coordinator.cachedPlaybackOutcome(registered, profileId, FIXTURE_EPISODE_DATA, true))
             coordinator.playbackLinkCache().invalidate(registered, profileId, FIXTURE_EPISODE_DATA)
-            provider.allFailingNextCall = true
+            // Keep all sources failing through the single authorized expiry refresh.
+            provider.allFailing = true
             val manifestsBeforeTerminalAttempt = mediaServer!!.requests().count {
                 (it.path == "/failing-source.m3u8" || it.path == "/failing-source-2.m3u8")
                     && it.status == 200
@@ -2448,8 +2553,8 @@ class Cs3ProviderFlowInstrumentationTest {
                         } > secondFailedSegmentsBeforeTerminalAttempt
                 }
             }
-            assertEquals("the terminal provider lookup must complete after the failed source",
-                listOf(1, 2), provider.completedLinkCallbacks)
+            assertEquals("terminal exhaustion follows exactly one owner expiry refresh",
+                listOf(1, 2, 3), provider.completedLinkCallbacks)
             assertNull("terminal source exhaustion must clear the deferred provider lookup",
                 readField(allFailingPlayer, "deferredProviderPlayback"))
             val terminalMediaRequests = mediaServer!!.requests()
@@ -2466,13 +2571,13 @@ class Cs3ProviderFlowInstrumentationTest {
                 setOf(hlsFailureSourceUrl, secondHlsFailureSourceUrl),
                 terminalRequest.sources.map { it.uri }.toSet())
             assertEquals("terminal exhaustion must attempt both provider source identities",
-                setOf("provider-source-0", "provider-source-1"),
+                setOf(ownerPrefix + "provider-source-0", ownerPrefix + "provider-source-1"),
                 readField(allFailingPlayer, "attemptedSourceIds"))
             assertEquals("terminal exhaustion must mark both provider source identities failed",
-                setOf("provider-source-0", "provider-source-1"),
+                setOf(ownerPrefix + "provider-source-0", ownerPrefix + "provider-source-1"),
                 readField(allFailingPlayer, "failedSourceIds"))
-            assertEquals("both playback attempts must remain bound to the same provider episode",
-                listOf(FIXTURE_EPISODE_DATA, FIXTURE_EPISODE_DATA), provider.linkRequestData)
+            assertEquals("initial lookup, fresh lookup and refresh preserve the same provider episode",
+                List(3) { FIXTURE_EPISODE_DATA }, provider.linkRequestData)
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
             await("Back returns from terminal source exhaustion to the tapped episode") {
                 (allFailingPlayer.isFinishing || allFailingPlayer.isDestroyed)
@@ -4822,7 +4927,7 @@ class Cs3ProviderFlowInstrumentationTest {
         val allowLinkResolutionReturn = CountDownLatch(1)
         val lateSubtitleCallbackDelivered = CountDownLatch(1)
         val allowNextLinkAfterLateSubtitle = CountDownLatch(1)
-        @Volatile var allFailingNextCall = false
+        @Volatile var allFailing = false
         @Volatile var linkCalls = 0
             private set
 
@@ -4864,8 +4969,7 @@ class Cs3ProviderFlowInstrumentationTest {
                 "fixture loadLinks must receive the selected episode's opaque provider data"
             }
             delay(EPISODE_LINK_CALLBACK_DELAY_MS)
-            if (allFailingNextCall) {
-                allFailingNextCall = false
+            if (allFailing) {
                 for ((index, failingUrl) in listOf(
                     hlsFailureSourceUrl, secondHlsFailureSourceUrl,
                 ).withIndex()) {

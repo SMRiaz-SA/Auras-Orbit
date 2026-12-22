@@ -2,6 +2,11 @@ package com.lagradost.runtime.loader
 
 import org.junit.jupiter.api.Test
 import org.objectweb.asm.MethodTooLargeException
+import com.googlecode.d2j.dex.writer.DexFileWriter
+import java.nio.file.Files
+import java.util.zip.ZipFile
+import kotlin.test.assertContentEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -10,6 +15,40 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class DexToJvmTranslatorTest {
+    @Test
+    fun singleDexPreservesClassBytesAndMultidexRejectsDuplicates() {
+        val directory = Files.createTempDirectory("orbit-dex-merge").toFile()
+        try {
+            fun dex(name: String, owner: String) = directory.resolve(name).also { file ->
+                val writer = DexFileWriter()
+                writer.visit(1, "L$owner;", "Ljava/lang/Object;", null).visitEnd()
+                writer.visitEnd()
+                file.writeBytes(writer.toByteArray())
+            }
+            fun entries(file: java.io.File): Map<String, ByteArray> = ZipFile(file).use { zip ->
+                zip.entries().asSequence().associate { entry ->
+                    entry.name to zip.getInputStream(entry).use { it.readBytes() }
+                }
+            }
+            val first = dex("first.dex", "fixture/First")
+            val second = dex("second.dex", "fixture/Second")
+            val single = directory.resolve("single.jar")
+            val multi = directory.resolve("multi.jar")
+            DexToJvmTranslator.translate(listOf(first), single)
+            DexToJvmTranslator.translate(listOf(first, second), multi)
+            val singleEntries = entries(single)
+            val multiEntries = entries(multi)
+            assertEquals(setOf("fixture/First.class"), singleEntries.keys)
+            assertEquals(setOf("fixture/First.class", "fixture/Second.class"), multiEntries.keys)
+            assertContentEquals(singleEntries.getValue("fixture/First.class"), multiEntries.getValue("fixture/First.class"))
+            val duplicate = directory.resolve("duplicate.jar")
+            assertFailsWith<IllegalStateException> { DexToJvmTranslator.translate(listOf(first, first), duplicate) }
+            assertFalse(duplicate.exists())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test
     fun identifiesJvmMethodSizeFailureAndKeepsTheDexMethodName() {
         val method = "Lcom/phisher98/StreamPlayExtractor;->invokeMovieBox()Ljava/lang/Object;"

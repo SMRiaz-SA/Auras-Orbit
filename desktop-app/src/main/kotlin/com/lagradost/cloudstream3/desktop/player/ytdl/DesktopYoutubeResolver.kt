@@ -7,9 +7,7 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.common.logging.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
 object DesktopYoutubeResolver {
@@ -73,6 +71,7 @@ object DesktopYoutubeResolver {
                 "--no-warnings",
                 "--playlist-end",
                 "50",
+                "--",
                 targetUrl,
             )
         } else {
@@ -80,37 +79,21 @@ object DesktopYoutubeResolver {
                 exe.absolutePath,
                 "--dump-single-json",
                 "--no-warnings",
+                "--",
                 targetUrl,
             )
         }
 
         try {
-            AppLogger.i("DesktopYoutubeResolver", "Resolving YouTube metadata via yt-dlp: $url")
-            val process = ProcessBuilder(args)
-                .redirectErrorStream(false)
-                .start()
-
-            val stdoutDeferred = async(Dispatchers.IO) {
-                process.inputStream.bufferedReader().use { it.readText() }
-            }
-            val stderrDeferred = async(Dispatchers.IO) {
-                process.errorStream.bufferedReader().use { it.readText() }
-            }
-
-            val completed = withTimeoutOrNull(25_000L) {
-                process.waitFor()
-            }
-
-            if (completed == null) {
-                process.destroyForcibly()
-                AppLogger.w("DesktopYoutubeResolver", "yt-dlp execution timed out after 25s for $url")
+            AppLogger.i("DesktopYoutubeResolver", "Resolving YouTube metadata via yt-dlp")
+            val result = BoundedProcessOutput.run(args, 25_000L)
+            if (result == null) {
+                AppLogger.w("DesktopYoutubeResolver", "yt-dlp timed out or exceeded its output limit")
                 return@withContext null
             }
-
-            val stdout = stdoutDeferred.await()
+            val stdout = result
             if (stdout.isBlank()) {
-                val stderr = stderrDeferred.await()
-                AppLogger.w("DesktopYoutubeResolver", "yt-dlp returned empty stdout. Stderr: $stderr")
+                AppLogger.w("DesktopYoutubeResolver", "yt-dlp returned empty metadata")
                 return@withContext null
             }
 
@@ -119,7 +102,7 @@ object DesktopYoutubeResolver {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            AppLogger.e("DesktopYoutubeResolver", "Failed to resolve YouTube metadata via yt-dlp", e)
+            AppLogger.e("DesktopYoutubeResolver", "Failed to resolve YouTube metadata via yt-dlp")
             null
         }
     }

@@ -26617,15 +26617,21 @@ public final class OrbitShellActivity extends Activity implements
             OrbitUpdateState.workerFinished(getApplicationContext(), failure);
         }, "orbit-app-update-download");
         worker.setDaemon(true);
-        worker.start();
+        try {
+            worker.start();
+        } catch (RuntimeException unavailable) {
+            OrbitUpdateState.workerFinished(getApplicationContext(),
+                    new IllegalStateException("Could not start the update download."));
+        }
     }
 
     private void refreshAppUpdateState() {
         if (isFinishing() || isDestroyed() || shellState == null) return;
-        String status = OrbitUpdateState.status(this);
+        OrbitUpdateState.Snapshot state = OrbitUpdateState.snapshot(this);
+        String status = state.status;
         if (status != null) appUpdateStatus = status;
-        if (updateUiResumed && OrbitUpdateState.needsDialog(this)) {
-            boolean busy = OrbitUpdateState.busy(this);
+        if (updateUiResumed && state.needsDialog) {
+            boolean busy = state.busy;
             if (!busy) updateProgressHidden = false;
             if (!updateProgressHidden) {
                 if (updateProgressDialog == null) {

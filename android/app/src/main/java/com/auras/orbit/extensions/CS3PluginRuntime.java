@@ -1158,7 +1158,8 @@ public final class CS3PluginRuntime {
                 appContext, file, appContext.getClassLoader(), admittedArchiveSha256);
         if (!preparation.isPrepared()) {
             Log.e("OrbitCS3", "CS3 DEX compatibility preparation failed for "
-                    + plugin.id + "; activation is blocked", preparation.failure);
+                    + plugin.id + "; activation is blocked ("
+                    + preparation.failure.getClass().getSimpleName() + ")");
             return activationFailure("CS3 DEX compatibility preparation failed; plugin activation is blocked.");
         }
         File codeArchive = preparation.codeArchive;

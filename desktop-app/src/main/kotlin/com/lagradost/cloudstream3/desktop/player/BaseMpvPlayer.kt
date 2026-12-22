@@ -16,6 +16,16 @@ import java.awt.Color
 import java.awt.event.*
 import java.io.File
 
+/** Only the explicit live flag controls playback lifecycle. Names may tune cache sizes. */
+internal data class MpvSourcePolicy(val live: Boolean, val liveCache: Boolean) {
+    companion object {
+        fun forLink(isLive: Boolean, name: String, url: String) = MpvSourcePolicy(
+            live = isLive,
+            liveCache = isLive || name.contains("live", ignoreCase = true) || url.contains("live", ignoreCase = true),
+        )
+    }
+}
+
 /** Do not reconfigure transport until the previous media is no longer active. */
 internal suspend fun awaitMpvIdle(readIdle: () -> String?, wait: suspend () -> Unit = { delay(50) }): Boolean {
     repeat(20) {
@@ -169,8 +179,8 @@ fun BaseMpvPlayer(
     subtitles: List<com.lagradost.cloudstream3.SubtitleFile>,
     startPositionMs: Long,
     shouldPauseForResume: Boolean = false,
-    onPlaybackReady: () -> Unit,
-    onPlaybackError: (String) -> Unit,
+    onPlaybackReady: (Long) -> Unit,
+    onPlaybackError: (Long, String) -> Unit,
     onFinished: () -> Unit,
     onPositionChange: (Long, Long) -> Unit,
     onCloseRequest: () -> Unit,
@@ -195,6 +205,7 @@ fun BaseMpvPlayer(
     var showShortcutsModal by remember { mutableStateOf(false) }
     var isEngineReady by remember { mutableStateOf(false) }
     var activeProxySessionId by remember { mutableStateOf<String?>(null) }
+    var torrentOwner by remember { mutableStateOf<com.lagradost.cloudstream3.desktop.torrent.TorrentStreamOwner?>(null) }
     var hasAttachedMpvPeer by remember { mutableStateOf(false) }
     var pendingPeerRestoreSnapshot by remember { mutableStateOf<MpvPlaybackStateSnapshot?>(null) }
     var lastLoadedLink by remember { mutableStateOf<ExtractorLink?>(null) }
@@ -202,6 +213,8 @@ fun BaseMpvPlayer(
 
     val currentOnPlaybackReady by rememberUpdatedState(onPlaybackReady)
     val currentOnPlaybackError by rememberUpdatedState(onPlaybackError)
+    val currentGeneration by rememberUpdatedState(playbackGeneration)
+    fun reportLoadError(reason: String) = currentOnPlaybackError(playbackGeneration, reason)
     val currentOnFinished by rememberUpdatedState(onFinished)
     val currentOnPositionChange by rememberUpdatedState(onPositionChange)
     val currentOnCloseRequest by rememberUpdatedState(onCloseRequest)
@@ -211,18 +224,19 @@ fun BaseMpvPlayer(
     fun createMpvEngine() = DesktopMpvEngine(
         scope = scope,
         playerState = playerState,
-        onPlaybackReady = { currentOnPlaybackReady() },
-        onPlaybackError = { currentOnPlaybackError(it) },
+        onPlaybackReady = { generation -> currentOnPlaybackReady(generation) },
+        onPlaybackError = { generation, reason ->
+            currentOnPlaybackError(generation.takeIf { it >= 0 } ?: currentGeneration, reason)
+        },
         onFinished = { currentOnFinished() },
         onPositionChange = { pos, dur -> currentOnPositionChange(pos, dur) },
         onEventLoopReady = onEventLoopReady,
-        isLive = isLive,
+        isLive = false,
     )
     var engine by remember { mutableStateOf(createMpvEngine()) }
 
-    LaunchedEffect(engine, playerState, isLive) {
+    LaunchedEffect(engine, playerState) {
         engine.playerState = playerState
-        engine.isLive = isLive
     }
 
     LaunchedEffect(engine, title, isEngineReady) {
@@ -236,26 +250,29 @@ fun BaseMpvPlayer(
         onDispose {
             activeProxySessionId?.let(com.lagradost.player.impl.proxy.LocalStreamProxy::unregisterSession)
             activeProxySessionId = null
-            com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.stopStream()
+            torrentOwner?.release()
+            torrentOwner = null
         }
     }
 
-    LaunchedEffect(engine, link, isEngineReady, playbackGeneration) {
+    LaunchedEffect(engine, link, isEngineReady, playbackGeneration, isLive) {
         if (!isEngineReady) return@LaunchedEffect
 
         // Retire the preceding transport before releasing its proxy or changing its options.
+        engine.retireSource()
         if (engine.executeCommand("stop") < 0 || !awaitMpvIdle({ engine.getPropertyString("idle-active") })) {
-            currentOnPlaybackError("Previous media did not stop safely")
+            reportLoadError("Previous media did not stop safely")
             return@LaunchedEffect
         }
         ensureActive()
         activeProxySessionId?.let(com.lagradost.player.impl.proxy.LocalStreamProxy::unregisterSession)
         activeProxySessionId = null
+        torrentOwner?.release()
+        torrentOwner = null
 
         if (link == null) {
             engine.playbackStateToRestore = null
             lastLoadedLink = null
-            com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.stopStream()
             engine.setPropertyString("pause", "yes")
             playerState?._isPaused?.value = true
             playerState?.reset()
@@ -269,17 +286,22 @@ fun BaseMpvPlayer(
         lastLoadedLink = link
         lastLoadedPlaybackGeneration = playbackGeneration
 
-        val resolvedLink = if (com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.isTorrentLink(link)) {
+        val owner = if (com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.isTorrentLink(link)) {
+            com.lagradost.cloudstream3.desktop.torrent.TorrentStreamOwner()
+        } else null
+        torrentOwner = owner
+        var loaded = false
+        try {
+        val resolvedLink = if (owner != null) {
             try {
-                com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.transformLink(link)
+                com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.transformLink(link, owner)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (e: Exception) {
-                currentOnPlaybackError("Torrent Stream Error: ${e.message}")
+                reportLoadError("Torrent Stream Error: ${e.message}")
                 return@LaunchedEffect
             }
         } else {
-            com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.stopStream()
             link
         }
 
@@ -294,20 +316,20 @@ fun BaseMpvPlayer(
                     val job = ytdlBinary.downloadWithManager()
                     job.join()
                     if (!ytdlBinary.isInstalled()) {
-                        currentOnPlaybackError("Failed to download yt-dlp Stream Resolver")
+                        reportLoadError("Failed to download yt-dlp Stream Resolver")
                         return@LaunchedEffect
                     }
                     engine.configureYtDlpIfInstalled()
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (e: Exception) {
-                    currentOnPlaybackError("Stream Resolver Error: ${e.message}")
+                    reportLoadError("Stream Resolver Error: ${e.message}")
                     return@LaunchedEffect
                 }
             } else {
                 engine.configureYtDlpIfInstalled()
             }
-            val isLiveStream = isLive || resolvedLink.name.contains("Live", ignoreCase = true) || resolvedLink.url.contains("live", ignoreCase = true)
+            val isLiveStream = isLive
             val ytdlFormat = when {
                 isLiveStream -> "best[protocol^=m3u8]/best"
                 resolvedLink.quality > 0 -> "bestvideo[height<=${resolvedLink.quality}][vcodec^=avc1]+bestaudio/bestvideo[height<=${resolvedLink.quality}][vcodec!*=?av01]+bestaudio/best[height<=${resolvedLink.quality}]/best"
@@ -321,7 +343,7 @@ fun BaseMpvPlayer(
         }
 
         val validated = PlayerLinkHandler.validate(resolvedLink, title).getOrElse {
-            currentOnPlaybackError(it.message ?: "Validation failed")
+            reportLoadError(it.message ?: "Validation failed")
             return@LaunchedEffect
         }
         activeProxySessionId = validated.proxySessionId
@@ -338,7 +360,9 @@ fun BaseMpvPlayer(
         engine.setPropertyString("demuxer-lavf-o", "")
         engine.setPropertyString("stream-lavf-o", "")
 
-        val isLiveStream = isLive || resolvedLink.name.contains("Live", ignoreCase = true) || resolvedLink.url.contains("live", ignoreCase = true)
+        val policy = MpvSourcePolicy.forLink(isLive, resolvedLink.name, resolvedLink.url)
+        val isLiveStream = policy.live
+        val liveCache = policy.liveCache
 
         if (isYouTube) {
             // YouTube / yt-dlp streams:
@@ -349,10 +373,10 @@ fun BaseMpvPlayer(
             engine.setPropertyString("cache", "yes")
             engine.setPropertyString("demuxer-max-bytes", "250000000")
             engine.setPropertyString("demuxer-max-back-bytes", "100000000")
-            engine.setPropertyString("cache-secs", if (isLiveStream) "15" else "60")
-            engine.setPropertyString("demuxer-readahead-secs", if (isLiveStream) "15" else "60")
+            engine.setPropertyString("cache-secs", if (liveCache) "15" else "60")
+            engine.setPropertyString("demuxer-readahead-secs", if (liveCache) "15" else "60")
             engine.setPropertyString("cache-pause-initial", "no")
-            engine.setPropertyString("cache-pause-wait", if (isLiveStream) "0.5" else "2")
+            engine.setPropertyString("cache-pause-wait", if (liveCache) "0.5" else "2")
             engine.setPropertyString("demuxer-seekable-cache", "yes")
             engine.setPropertyString("hr-seek", "yes")
             engine.setPropertyString("hr-seek-framedrop", "yes")
@@ -367,15 +391,15 @@ fun BaseMpvPlayer(
             when (validated.streamKind) {
                 PlayerLinkHandler.StreamKind.HLS -> {
                     engine.setPropertyString("hls-bitrate", "max")
-                    val forwardBuf = if (isLiveStream) "150000000" else "100000000"
-                    val backBuf = if (isLiveStream) "80000000" else "30000000"
+                    val forwardBuf = if (liveCache) "150000000" else "100000000"
+                    val backBuf = if (liveCache) "80000000" else "30000000"
                     engine.setPropertyString("demuxer-max-bytes", forwardBuf)
                     engine.setPropertyString("demuxer-max-back-bytes", backBuf)
                     engine.setPropertyString("cache", "yes")
-                    engine.setPropertyString("cache-secs", if (isLiveStream) "15" else "30")
-                    engine.setPropertyString("demuxer-readahead-secs", if (isLiveStream) "15" else "30")
+                    engine.setPropertyString("cache-secs", if (liveCache) "15" else "30")
+                    engine.setPropertyString("demuxer-readahead-secs", if (liveCache) "15" else "30")
                     engine.setPropertyString("cache-pause-initial", "no")
-                    engine.setPropertyString("cache-pause-wait", if (isLiveStream) "0.5" else "3")
+                    engine.setPropertyString("cache-pause-wait", if (liveCache) "0.5" else "3")
                     engine.setPropertyString(
                         "demuxer-lavf-o",
                         "extension_picky=0,http_persistent=0,fflags=+discardcorrupt,reconnect=1,reconnect_streamed=1,reconnect_delay_max=4",
@@ -465,15 +489,16 @@ fun BaseMpvPlayer(
         ensureActive()
 
         val cmdResult = try {
-            engine.executeCommandArray(arrayOf("loadfile", safeUrl, "replace", null))
+            engine.loadSource(isLiveStream, safeUrl, playbackGeneration)
         } catch (_: Throwable) {
             -1
         }
 
         if (cmdResult < 0) {
-            currentOnPlaybackError("MPV rejected the media load command")
+            reportLoadError("MPV rejected the media load command")
             return@LaunchedEffect
         }
+        loaded = true
 
         val shouldPause = restoreSnapshot?.isPaused ?: (shouldPauseForResume && startSec > 0)
         engine.setPropertyString("pause", if (shouldPause) "yes" else "no")
@@ -520,6 +545,12 @@ fun BaseMpvPlayer(
                 }
             }
         }
+        } finally {
+            if (!loaded) {
+                owner?.release()
+                if (torrentOwner === owner) torrentOwner = null
+            }
+        }
     }
 
     val videoCanvas = remember {
@@ -556,7 +587,7 @@ fun BaseMpvPlayer(
                 if (peerDisposed || !isDisplayable) return
                 if (!engine.isHandleValid() && nativeSurface != null && !nativeSurface.canOpen()) {
                     if (++peerWaitAttempts > 100) {
-                        currentOnPlaybackError("Previous native surface did not retire safely")
+                        reportLoadError("Previous native surface did not retire safely")
                         return
                     }
                     peerRetry?.stop()
@@ -595,7 +626,7 @@ fun BaseMpvPlayer(
                 val isWindows = System.getProperty("os.name").lowercase().contains("win")
                 val mpvExe = resolveMpvExecutable(isWindows)
                 if (mpvExe == null) {
-                    currentOnPlaybackError("MPV executable not found.")
+                    reportLoadError("MPV executable not found.")
                     return
                 }
                 val mpvDir = mpvExe.parentFile

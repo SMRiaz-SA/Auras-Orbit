@@ -17,6 +17,29 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.io.File
 
+internal object ActiveProviderIdentity {
+    fun key(api: MainAPI): String {
+        val src = api.sourcePlugin
+        if (!src.isNullOrBlank() && src != "built-in") {
+            val folder = File(src).parentFile?.name ?: ""
+            if (folder.isNotBlank()) return "$folder::${api.name}"
+        }
+        return api.name
+    }
+
+    fun matches(api: MainAPI, persistedKey: String): Boolean =
+        if ("::" in persistedKey) key(api) == persistedKey else api.name == persistedKey
+
+    fun resolve(all: List<MainAPI>, name: String, sourcePlugin: String?): MainAPI? =
+        all.firstOrNull { it.name == name && (sourcePlugin == null || it.sourcePlugin == sourcePlugin) }
+
+    fun sameOwner(first: MainAPI, second: MainAPI): Boolean =
+        first.name == second.name && first.sourcePlugin == second.sourcePlugin
+
+    fun shouldCloseProxy(previous: MainAPI?, next: MainAPI?): Boolean =
+        previous != null && (next == null || !sameOwner(previous, next))
+}
+
 class ActiveProviderRepositoryImpl(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) : ActiveProviderRepository {
@@ -56,18 +79,9 @@ class ActiveProviderRepositoryImpl(
         return true
     }
 
-    override fun getProviderKey(api: MainAPI): String {
-        val src = api.sourcePlugin
-        if (!src.isNullOrBlank() && src != "built-in") {
-            val folder = File(src).parentFile?.name ?: ""
-            if (folder.isNotBlank()) return "$folder::${api.name}"
-        }
-        return api.name
-    }
+    override fun getProviderKey(api: MainAPI): String = ActiveProviderIdentity.key(api)
 
-    override fun matchesKey(api: MainAPI, key: String): Boolean {
-        return getProviderKey(api) == key || api.name == key || api.name == key.substringAfter("::")
-    }
+    override fun matchesKey(api: MainAPI, key: String): Boolean = ActiveProviderIdentity.matches(api, key)
 
     override fun refreshProviders() {
         val allApis = APIHolder.allProviders.filter { isRealContentProvider(it) }
@@ -77,14 +91,19 @@ class ActiveProviderRepositoryImpl(
         val resolvedActive = currentKeys.mapNotNull { key ->
             allApis.firstOrNull { matchesKey(it, key) }
         }.ifEmpty {
-            allApis.take(1)
+            if (currentKeys.any { "::" in it }) emptyList() else allApis.take(1)
         }
 
         _activeProviders.value = resolvedActive
 
         val selected = _currentSelectedProvider.value
         if (selected == null || allApis.none { it.name == selected.name && it.sourcePlugin == selected.sourcePlugin }) {
-            _currentSelectedProvider.value = resolvedActive.firstOrNull() ?: allApis.firstOrNull()
+            val replacement = resolvedActive.firstOrNull()
+                ?: if (currentKeys.any { "::" in it }) null else allApis.firstOrNull()
+            if (ActiveProviderIdentity.shouldCloseProxy(selected, replacement)) {
+                com.lagradost.cloudstream3.desktop.network.SystemBrowserCdpBypass.closeProxySession()
+            }
+            _currentSelectedProvider.value = replacement
         }
     }
 
@@ -98,7 +117,7 @@ class ActiveProviderRepositoryImpl(
 
     override fun setSelectedProvider(api: MainAPI) {
         val previous = _currentSelectedProvider.value
-        if (previous != null && previous.name != api.name) {
+        if (ActiveProviderIdentity.shouldCloseProxy(previous, api)) {
             com.lagradost.cloudstream3.desktop.network.SystemBrowserCdpBypass.closeProxySession()
         }
         _currentSelectedProvider.value = api
@@ -110,9 +129,7 @@ class ActiveProviderRepositoryImpl(
 
     override fun setSelectedProviderByName(name: String, sourcePlugin: String?) {
         val all = _allRealProviders.value
-        val matched = all.firstOrNull {
-            it.name == name && (sourcePlugin == null || it.sourcePlugin == sourcePlugin)
-        } ?: all.firstOrNull { it.name == name }
+        val matched = ActiveProviderIdentity.resolve(all, name, sourcePlugin)
         if (matched != null) {
             setSelectedProvider(matched)
         }

@@ -35,10 +35,14 @@ class GetContinueWatching(
                 it.apiName != "Offline" && !it.parentId.startsWith("offline") && it.parentId != "local"
             }
             val grouped = valid.groupBy { it.parentId }
+            val providerCounts = com.lagradost.cloudstream3.APIHolder.allProviders.groupingBy { it.name }.eachCount()
             return grouped.mapNotNull { (_, histories) ->
                 val first = histories.first()
+                val scoped = com.lagradost.common.storage.EpisodeMarkOwner.name(first.apiName, first.sourcePluginId)
+                val uniqueProvider = providerCounts[first.apiName] == 1
                 val showMarks = watchedEpisodes.filter {
-                    it.providerName == first.apiName && it.showUrl == first.showUrl
+                    val legacy = it.providerName == first.apiName && uniqueProvider
+                    ((first.sourcePluginId != null && it.providerName == scoped) || legacy) && it.showUrl == first.showUrl
                 }
                 val hasAnyCompleted = showMarks.isNotEmpty() || histories.any {
                     it.duration > 0L && PlayerLinkHandler.isCompleted(it.position, it.duration)

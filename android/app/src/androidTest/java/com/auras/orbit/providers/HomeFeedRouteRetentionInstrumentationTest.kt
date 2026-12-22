@@ -3161,10 +3161,21 @@ class HomeFeedRouteRetentionInstrumentationTest {
             readField(shell!!, "expandedHomeRailDialog") == null
         }
 
-        clickRoute("nav_SEARCH", ShellRoute.SEARCH)
-        clickRoute("nav_LIBRARY", ShellRoute.LIBRARY)
-        clickRoute("nav_HOME", ShellRoute.HOME)
-        assertHomeFeedStillRetained(initialBatch)
+        val routeCycles = InstrumentationRegistry.getArguments().getString("orbitRouteCycles", "1").toInt()
+        require(routeCycles in 1..200)
+        val routeBegin = SystemClock.elapsedRealtime()
+        val pssBefore = android.os.Debug.getPss()
+        var peakPss = pssBefore
+        repeat(routeCycles) { cycle ->
+            clickRoute("nav_SEARCH", ShellRoute.SEARCH)
+            clickRoute("nav_LIBRARY", ShellRoute.LIBRARY)
+            clickRoute("nav_HOME", ShellRoute.HOME)
+            assertHomeFeedStillRetained(initialBatch)
+            if ((cycle + 1) % 10 == 0 || cycle + 1 == routeCycles) {
+                peakPss = maxOf(peakPss, android.os.Debug.getPss())
+            }
+        }
+        Log.i("OrbitRouteEndurance", "cycles=$routeCycles elapsedMs=${SystemClock.elapsedRealtime()-routeBegin} pssBeforeKb=$pssBefore peakSampledPssKb=$peakPss pssAfterKb=${android.os.Debug.getPss()} requests=${fixtureApi.homeRequests.size}")
 
         // Exercise the ordinary stop/start path used when Orbit loses the foreground. onStop
         // clears pending UI callbacks, so onStart must refresh the retained batch snapshot.
@@ -3453,10 +3464,25 @@ class HomeFeedRouteRetentionInstrumentationTest {
         val activity = shell ?: throw AssertionError("the isolated shell must remain open")
         setField(activity, "isTelevision", false)
         onMain { invokeRender(activity) }
-        val phoneSaveCue = findView(activity.window.decorView) {
-            it is Button && it.contentDescription?.toString()
-                ?.startsWith("Save or organize $TITLE 0") == true
-        } ?: throw AssertionError("phone Home retains the poster save button")
+        var settledPhoneSaveCue: View? = null
+        await("phone Home binds an attached and enabled accessible save button") {
+            onMainValue {
+                val candidate = findViewOnUi(activity.window.decorView) {
+                    it is Button && it.contentDescription?.toString()
+                        ?.startsWith("Save or organize $TITLE 0") == true
+                }
+                if (candidate != null && candidate.isAttachedToWindow && candidate.isShown
+                    && candidate.isLaidOut && candidate.isEnabled && !candidate.isLayoutRequested) {
+                    val node = candidate.createAccessibilityNodeInfo()
+                    if (node.isClickable && node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }) {
+                        settledPhoneSaveCue = candidate
+                    }
+                }
+                settledPhoneSaveCue != null
+            }
+        }
+        val phoneSaveCue = settledPhoneSaveCue
+            ?: throw AssertionError("phone Home retains the poster save button")
         assertTrue("phone Home keeps its save button focusable", phoneSaveCue.isFocusable)
         assertTrue("phone Home keeps its save button clickable", phoneSaveCue.isClickable)
         assertTrue("phone Home keeps the save button in accessibility traversal",

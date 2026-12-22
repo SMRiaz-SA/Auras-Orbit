@@ -347,6 +347,10 @@ public final class OrbitPlayerActivity extends Activity {
     private MediaProvider playbackProviderRegistration;
     private PlaybackRequest.Source currentSource;
     private PlaybackRequest.Source dialogSource;
+    private long sourceAttemptStartedMs;
+    private long sourceAttemptSequence;
+    private boolean sourceAttemptReadyLogged;
+    private boolean sourceAttemptFrameLogged;
     private final Set<String> attemptedSourceIds = new HashSet<>();
     private final Set<String> failedSourceIds = new HashSet<>();
     private boolean sourceFailoverPending;
@@ -2241,6 +2245,10 @@ public final class OrbitPlayerActivity extends Activity {
         providerResolutionTerminal = true;
         DeferredProviderPlayback pending = deferredProviderPlayback;
         List<PlaybackRequest.Source> sources = PlaybackRequest.ownedSources(frozen);
+        if (!sources.isEmpty() && !firstDeferredProviderLinkMarked) {
+            firstDeferredProviderLinkMarked = true;
+            OrbitStartupDiagnostics.mark(OrbitStartupDiagnostics.InstantStage.PLAYER_FIRST_PROVIDER_LINK);
+        }
         PlaybackDiscoveryPresentation presentation=PlaybackDiscoveryPresentation.from(frozen,sources,skipped);
         reportDiscovery(presentation,"initial");
         if (sources.isEmpty()) {
@@ -3164,6 +3172,9 @@ public final class OrbitPlayerActivity extends Activity {
         trackSelector = new DefaultTrackSelector(this);
         player = new ExoPlayer.Builder(this)
                 .setTrackSelector(trackSelector)
+                // A shared player can switch to torrent sources with a 120s read timeout.
+                .setStuckBufferingDetectionTimeoutMs(PlaybackRecoveryPolicy.NATIVE_BUFFERING_LIMIT_MS)
+                .setStuckPlayingDetectionTimeoutMs(PlaybackRecoveryPolicy.NATIVE_PLAYING_LIMIT_MS)
                 .build();
         playerView.setPlayer(player);
         player.addAnalyticsListener(new AnalyticsListener() {
@@ -3204,6 +3215,11 @@ public final class OrbitPlayerActivity extends Activity {
             @Override public void onLoadError(AnalyticsListener.EventTime eventTime,
                     LoadEventInfo loadEventInfo, MediaLoadData mediaLoadData, IOException error,
                     boolean wasCanceled) {
+                if (!wasCanceled && isCurrentAttemptEvent(eventTime)
+                        && mediaLoadData != null && (mediaLoadData.dataType == C.DATA_TYPE_MEDIA
+                                || mediaLoadData.dataType == C.DATA_TYPE_MANIFEST)) {
+                    logSourceAttempt("load_error", PlaybackRecoveryPolicy.httpStatus(error));
+                }
                 if (mediaLoadData != null
                         && (mediaLoadData.dataType == C.DATA_TYPE_MEDIA
                                 || mediaLoadData.dataType == C.DATA_TYPE_MANIFEST)) {
@@ -3225,6 +3241,10 @@ public final class OrbitPlayerActivity extends Activity {
 
             @Override public void onRenderedFirstFrame(AnalyticsListener.EventTime eventTime,
                     Object output, long renderTimeMs) {
+                if (!sourceAttemptFrameLogged && isCurrentAttemptEvent(eventTime)) {
+                    sourceAttemptFrameLogged = true;
+                    logSourceAttempt("first_frame", 0);
+                }
                 OrbitStartupDiagnostics.AsyncToken token = firstRenderedFrameTrace;
                 firstRenderedFrameTrace = null;
                 if (token != null) token.finish();
@@ -3240,6 +3260,10 @@ public final class OrbitPlayerActivity extends Activity {
                         firstMediaReadyMarked = true;
                         OrbitStartupDiagnostics.mark(
                                 OrbitStartupDiagnostics.InstantStage.PLAYER_MEDIA_READY);
+                    }
+                    if (!sourceAttemptReadyLogged && isPlayerErrorForCurrentSource()) {
+                        sourceAttemptReadyLogged = true;
+                        logSourceAttempt("ready", 0);
                     }
                     pendingSourceFailureMessage = null;
                     retryingSourceFailureMessage = null;
@@ -3290,6 +3314,7 @@ public final class OrbitPlayerActivity extends Activity {
                 if (!isPlayerErrorForCurrentSource()) return;
                 if (playerErrorHandledForCurrentLoad) return;
                 playerErrorHandledForCurrentLoad = true;
+                logSourceAttempt("terminal_error", error.errorCode);
                 if (currentSource != null) {
                     String ownerDigest = currentSource.playbackOwner == null ? ""
                             : currentSource.playbackOwner.provider.registeredPluginArchiveSha256();
@@ -3479,8 +3504,32 @@ public final class OrbitPlayerActivity extends Activity {
         pendingLiveRetryPositionMs = 0L;
     }
 
+    // Numeric, session-local diagnostics: never log URLs, provider payloads or headers.
+    private void logSourceAttempt(String event, int code) {
+        if (sourceAttemptStartedMs == 0) return;
+        android.util.Log.i("OrbitSourceRecovery", "attempt=" + sourceAttemptSequence
+                + " event=" + event + " elapsed_ms="
+                + Math.max(0L, SystemClock.elapsedRealtime() - sourceAttemptStartedMs)
+                + " code=" + code);
+    }
+
+    private boolean isCurrentAttemptEvent(AnalyticsListener.EventTime eventTime) {
+        if (currentSource == null || eventTime == null || eventTime.timeline.isEmpty()
+                || eventTime.windowIndex < 0 || eventTime.windowIndex >= eventTime.timeline.getWindowCount()
+                || eventTime.realtimeMs < sourceAttemptStartedMs) {
+            return false;
+        }
+        return currentSource.id.equals(eventTime.timeline.getWindow(eventTime.windowIndex,
+                new androidx.media3.common.Timeline.Window()).mediaItem.mediaId);
+    }
+
     private void loadSource(PlaybackRequest.Source source, long resumePositionMs, boolean playWhenReady) {
         if (player == null || source == null) return;
+        sourceAttemptStartedMs = SystemClock.elapsedRealtime();
+        sourceAttemptSequence++;
+        sourceAttemptReadyLogged = false;
+        sourceAttemptFrameLogged = false;
+        logSourceAttempt("prepare", 0);
         if (source.playbackOwner != null) {
             ResolvedProviderTarget owner = source.playbackOwner;
             try {
@@ -3649,6 +3698,13 @@ public final class OrbitPlayerActivity extends Activity {
         androidx.media3.datasource.DataSource.Factory dataSources = isolatedPlayback == null
                 ? new DefaultDataSource.Factory(this, httpFactory) : isolatedPlayback.dataSourceFactory();
         DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(dataSources);
+        // Preserve default retry behavior for live, local, torrent and isolated playback.
+        boolean boundedVodRetries = request != null && isolatedPlayback == null
+                && !isLoopbackTorrentStreamUrl(source.uri) && selectedOrigin != null
+                && ("http".equals(selectedOrigin.scheme) || "https".equals(selectedOrigin.scheme))
+                && ("MOVIE".equalsIgnoreCase(request.media.mediaType)
+                        || "SERIES".equalsIgnoreCase(request.media.mediaType));
+        if (boundedVodRetries) mediaSourceFactory.setLoadErrorHandlingPolicy(new PlaybackRecoveryPolicy());
         mediaSourceFactory.setSubtitleParserFactory(new SubtitleOffsetParserFactory(
                 new DefaultSubtitleParserFactory(), () -> subtitleDelayMs,
                 subtitleId -> reportUnrecognizedProviderSubtitle(source.id, subtitleId)));
@@ -3783,6 +3839,7 @@ public final class OrbitPlayerActivity extends Activity {
         sourceFailoverPending = true;
         pendingSourceFailoverPositionMs = Math.max(0L, resumePositionMs);
         pendingSourceFailureMessage = failureMessage;
+        logSourceAttempt("failover_pending", 0);
         if (currentSource != null) failedSourceIds.add(currentSource.id);
         final PlaybackRequest expectedRequest = request;
         final PlaybackRequest.Source expectedSource = currentSource;
@@ -3810,6 +3867,7 @@ public final class OrbitPlayerActivity extends Activity {
         if (!sourceFailoverPending) return;
         PlaybackRequest.Source next = nextUnattemptedSourceAfterCurrent();
         if (next != null) {
+            logSourceAttempt("switch", 0);
             long resumePositionMs = pendingSourceFailoverPositionMs;
             sourceFailoverPending = false;
             pendingSourceFailoverPositionMs = 0L;

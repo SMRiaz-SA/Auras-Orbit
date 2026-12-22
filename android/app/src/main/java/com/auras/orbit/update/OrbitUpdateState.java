@@ -18,11 +18,14 @@ public final class OrbitUpdateState {
     private static final String PREFS = "orbit_app_update";
     private static final String PROCESS_ID = UUID.randomUUID().toString();
     private static boolean workerLive;
+    private static boolean failureVersionChecked;
     private static int downloadPercent = -1;
     private static Intent pendingConfirmation;
     private static int pendingSession = -1;
     private static WeakReference<Activity> foreground = new WeakReference<>(null);
     private static WeakReference<Runnable> listener = new WeakReference<>(null);
+    private static final UpdateNotificationCoalescer NOTIFICATIONS = new UpdateNotificationCoalescer(
+            task -> new Handler(Looper.getMainLooper()).post(task), OrbitUpdateState::deliver);
 
     private OrbitUpdateState() { }
 
@@ -66,11 +69,13 @@ public final class OrbitUpdateState {
         } else if (failure != null && "committing".equals(prefs(context).getString("phase", ""))) {
             fail(context, failure.getMessage());
         }
+        reconcile(context);
         changed();
     }
 
     public static synchronized void progress(Context context, int percent) {
         if (!workerLive || !"downloading".equals(prefs(context).getString("phase", ""))) return;
+        if (!UpdateReconciliation.shouldPublishProgress(downloadPercent, percent)) return;
         downloadPercent = percent;
         changed();
     }
@@ -83,8 +88,13 @@ public final class OrbitUpdateState {
             String message, Intent confirmation) {
         SharedPreferences p = prefs(context);
         if (session < 0 || p.getInt("session", -1) != session) return;
-        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+        boolean pendingAction = status == PackageInstaller.STATUS_PENDING_USER_ACTION;
+        if (!UpdateReconciliation.acceptInstallerStatus(p.getString("phase", ""), pendingAction)) return;
+        if (pendingAction) {
             if (confirmation == null) {
+                // No way to complete this session; retire it rather than leave an orphan.
+                try { context.getPackageManager().getPackageInstaller().abandonSession(session); }
+                catch (RuntimeException ignored) { }
                 fail(context, "Android did not provide an installation confirmation.");
             } else {
                 p.edit().putString("phase", "confirmation").putBoolean("confirmationLaunched", false)
@@ -104,6 +114,7 @@ public final class OrbitUpdateState {
 
     private static void fail(Context context, String message) {
         clearConfirmation();
+        failureVersionChecked = false;
         prefs(context).edit().putString("phase", "failed")
                 .putString("error", message == null ? "Installation did not complete." : message).apply();
     }
@@ -116,20 +127,25 @@ public final class OrbitUpdateState {
     public static synchronized void reconcile(Context context) {
         SharedPreferences p = prefs(context);
         String phase = p.getString("phase", "");
-        if (phase.isEmpty()) return;
+        boolean failed = "failed".equals(phase);
+        if (failed && failureVersionChecked) return;
+        if (!failed && !UpdateReconciliation.needsInstallerReconciliation(phase, workerLive)) return;
+        if (failed) failureVersionChecked = true;
         long installed = 0;
         try {
             PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
             installed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? info.getLongVersionCode() : info.versionCode;
         } catch (android.content.pm.PackageManager.NameNotFoundException ignored) { }
         int session = p.getInt("session", -1);
-        PackageInstaller.SessionInfo info = session >= 0
+        PackageInstaller.SessionInfo info = !failed && session >= 0
                 ? context.getPackageManager().getPackageInstaller().getSessionInfo(session) : null;
         boolean live = info != null;
         String resolved = UpdateReconciliation.resolve(phase, p.getLong("target", 0), installed, live, workerLive);
         if (!"success".equals(resolved) && "committing".equals(phase) && live) {
-            boolean committed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                    ? info.isCommitted() : info.isSealed();
+            // A sealed session is already owned by the installer. Its committed
+            // flag can lag the synchronous commit call on some Android builds.
+            boolean committed = info.isSealed()
+                    || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isCommitted());
             if (UpdateReconciliation.commitOrphaned(workerLive, committed)) resolved = "failed";
         }
         if (!"success".equals(resolved) && "confirmation".equals(phase)
@@ -152,9 +168,29 @@ public final class OrbitUpdateState {
         }
     }
 
-    public static synchronized String status(Context context) {
-        reconcile(context);
+    public static final class Snapshot {
+        public final String status;
+        public final boolean busy, needsDialog;
+        private Snapshot(String status, boolean busy, boolean needsDialog) {
+            this.status = status;
+            this.busy = busy;
+            this.needsDialog = needsDialog;
+        }
+    }
+
+    /** All three UI values describe one reconciled installer state. */
+    public static synchronized Snapshot snapshot(Context context) {
         SharedPreferences p = prefs(context);
+        String phase = p.getString("phase", "");
+        return new Snapshot(formatStatus(p), isBusyPhase(phase),
+                !p.getBoolean("acknowledged", false) && !phase.isEmpty());
+    }
+
+    public static synchronized String status(Context context) {
+        return snapshot(context).status;
+    }
+
+    private static String formatStatus(SharedPreferences p) {
         String version = p.getString("version", "");
         switch (p.getString("phase", "")) {
             case "downloading": return "Downloading and verifying version " + version + "…"
@@ -168,13 +204,14 @@ public final class OrbitUpdateState {
     }
 
     public static synchronized boolean busy(Context context) {
-        reconcile(context);
-        String phase = prefs(context).getString("phase", "");
+        return isBusyPhase(prefs(context).getString("phase", ""));
+    }
+
+    private static boolean isBusyPhase(String phase) {
         return "downloading".equals(phase) || "committing".equals(phase) || "confirmation".equals(phase);
     }
 
     public static synchronized boolean needsDialog(Context context) {
-        reconcile(context);
         SharedPreferences p = prefs(context);
         return !p.getBoolean("acknowledged", false) && !p.getString("phase", "").isEmpty();
     }
@@ -198,7 +235,7 @@ public final class OrbitUpdateState {
     }
 
     private static void changed() {
-        new Handler(Looper.getMainLooper()).post(OrbitUpdateState::deliver);
+        NOTIFICATIONS.request();
     }
 
     private static synchronized void deliver() {

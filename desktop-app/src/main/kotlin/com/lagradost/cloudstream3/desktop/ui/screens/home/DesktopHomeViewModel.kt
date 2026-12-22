@@ -508,7 +508,12 @@ class DesktopHomeViewModel(
                 !isHiddenHomeCatalogTitle(label)
             }
         val items = visibleSections.flatMap { section ->
-            section.list.map { HomeDiscoveryItem(source.provider.name, it) }
+            section.list.map {
+                HomeDiscoveryItem(
+                    source.provider.name, it,
+                    com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(source.provider),
+                )
+            }
         }
         val pageSources = if (response?.hasNext == true) {
             visibleSections.filter { it.list.isNotEmpty() }.map { section ->

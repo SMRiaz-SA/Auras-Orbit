@@ -12,8 +12,9 @@ internal object WatchHistoryKey {
         season: Int? = null,
         episode: Int? = null,
         episodeData: String? = null,
+        sourcePluginId: String? = null,
     ): String {
-        val base = base(profileId, apiName, showUrl)
+        val base = base(profileId, apiName, showUrl, sourcePluginId)
         return if (season != null || episode != null || !episodeData.isNullOrBlank()) {
             "${base}_s${season ?: 0}_e${episode ?: 0}_${digest(episodeData.orEmpty())}"
         } else {
@@ -55,8 +56,10 @@ internal object WatchHistoryKey {
     private fun hasLegacyKeyBoundary(parentId: String, prefix: String): Boolean =
         parentId == prefix || parentId.startsWith("${prefix}_")
 
-    private fun base(profileId: Int, apiName: String, showUrl: String): String =
-        "p${profileId}_${digest("$apiName\u0000$showUrl")}"
+    private fun base(profileId: Int, apiName: String, showUrl: String, sourcePluginId: String? = null): String {
+        val identity = if (sourcePluginId == null) "$apiName\u0000$showUrl" else "$apiName\u0000$showUrl\u0000$sourcePluginId"
+        return "p${profileId}_${digest(identity)}"
+    }
 
     private fun digest(value: String): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(StandardCharsets.UTF_8))

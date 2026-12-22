@@ -528,7 +528,7 @@ fun ComposeSearchScreen(
                         },
                         onItemClick = { provider, item, backdrop, autoPlay ->
                             onNavigate(
-                                Config.Details(provider.name, item.url, item.name, item.posterUrl, backdrop, autoPlay),
+                                Config.Details(provider.name, item.url, item.name, item.posterUrl, backdrop, autoPlay, sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider)),
                             )
                         },
                     )

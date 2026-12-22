@@ -51,6 +51,7 @@ data class WatchHistory(
     val updateTime: Long = System.currentTimeMillis(),
     val episodeName: String? = null,
     val episodeDescription: String? = null,
+    val sourcePluginId: String? = null,
 )
 
 data class FollowedShow(
@@ -276,7 +277,7 @@ object DesktopDataStore {
                                                 h.parentId, h.episodeId ?: "", h.showName, h.showUrl, h.apiName, h.posterUrl,
                                                 h.episodeThumbnailUrl, h.screenshotUrl,
                                                 h.episode?.toLong(), h.season?.toLong(), h.position, h.duration, h.updateTime,
-                                                h.episodeName, h.episodeDescription,
+                                                h.episodeName, h.episodeDescription, h.sourcePluginId,
                                             )
                                         }
                                     } catch (e: Exception) {
@@ -568,7 +569,7 @@ object DesktopDataStore {
                 }
 
                 history.forEach { imported ->
-                    val parentId = watchHistoryId(imported.apiName, imported.showUrl, profileId = profileId)
+                    val parentId = watchHistoryId(imported.apiName, imported.showUrl, profileId = profileId, sourcePluginId = imported.sourcePluginId)
                     val episodeId = imported.episodeId.orEmpty()
                     val existing = queries.selectWatchHistoryByEpisode(parentId, episodeId).executeAsOneOrNull()
                     if (existing != null && existing.updateTime >= imported.updateTime) {
@@ -594,6 +595,7 @@ object DesktopDataStore {
                         updateTime = imported.updateTime,
                         episodeName = imported.episodeName,
                         episodeDescription = imported.episodeDescription,
+                        sourcePluginId = imported.sourcePluginId,
                     )
                     if (existing == null) historyAdded++ else historyUpdated++
                     if (duration > 0 && position.toDouble() / duration >= 0.9 &&
@@ -601,7 +603,7 @@ object DesktopDataStore {
                     ) {
                         legacyCompletedMarks += EpisodeWatchMark(
                             profileId = profileId,
-                            providerName = imported.apiName,
+                            providerName = EpisodeMarkOwner.name(imported.apiName, imported.sourcePluginId),
                             showUrl = imported.showUrl,
                             episodeKey = "s${imported.season}:e${imported.episode}",
                             episodeId = episodeId,
@@ -848,7 +850,7 @@ object DesktopDataStore {
         val episode = history.episode ?: return
         val episodeId = history.episodeId?.takeIf { it.isNotBlank() } ?: return
         val profileId = Regex("^p(\\d+)_").find(history.parentId)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        if (getEpisodeWatchMarks(profileId, history.apiName, history.showUrl).any {
+        if (getEpisodeWatchMarks(profileId, EpisodeMarkOwner.name(history.apiName, history.sourcePluginId), history.showUrl).any {
                 it.episodeId == episodeId ||
                     (it.seasonNumber == season && it.episodeNumber == episode)
             }
@@ -859,7 +861,7 @@ object DesktopDataStore {
             listOf(
                 EpisodeWatchMark(
                     profileId = profileId,
-                    providerName = history.apiName,
+                    providerName = EpisodeMarkOwner.name(history.apiName, history.sourcePluginId),
                     showUrl = history.showUrl,
                     episodeKey = "s$season:e$episode",
                     episodeId = episodeId,
@@ -1139,6 +1141,7 @@ object DesktopDataStore {
                     updateTime = it.updateTime,
                     episodeName = it.episodeName,
                     episodeDescription = it.episodeDescription,
+                    sourcePluginId = it.sourcePluginId,
                 )
             }
     }
@@ -1249,8 +1252,9 @@ object DesktopDataStore {
         episode: Int? = null,
         episodeData: String? = null,
         profileId: Int = activeProfileId,
+        sourcePluginId: String? = null,
     ): String {
-        return WatchHistoryKey.create(profileId, apiName, showUrl, season, episode, episodeData)
+        return WatchHistoryKey.create(profileId, apiName, showUrl, season, episode, episodeData, sourcePluginId)
     }
 
     @Synchronized
@@ -1280,6 +1284,7 @@ object DesktopDataStore {
                 updateTime = history.updateTime.takeIf { it > 0 } ?: System.currentTimeMillis(),
                 episodeName = history.episodeName,
                 episodeDescription = history.episodeDescription,
+                sourcePluginId = history.sourcePluginId,
             )
             notifyHistoryChanged(force = forceNotify)
         }
@@ -1315,6 +1320,7 @@ object DesktopDataStore {
                         updateTime = history.updateTime.takeIf { it > 0 } ?: System.currentTimeMillis(),
                         episodeName = history.episodeName,
                         episodeDescription = history.episodeDescription,
+                        sourcePluginId = history.sourcePluginId,
                     )
                 }
             }
@@ -1344,6 +1350,7 @@ object DesktopDataStore {
                     updateTime = it.updateTime,
                     episodeName = it.episodeName,
                     episodeDescription = it.episodeDescription,
+                    sourcePluginId = it.sourcePluginId,
                 )
             }
     }
@@ -1369,6 +1376,7 @@ object DesktopDataStore {
                     updateTime = it.updateTime,
                     episodeName = it.episodeName,
                     episodeDescription = it.episodeDescription,
+                    sourcePluginId = it.sourcePluginId,
                 )
             }
     }
@@ -1394,6 +1402,7 @@ object DesktopDataStore {
                     updateTime = it.updateTime,
                     episodeName = it.episodeName,
                     episodeDescription = it.episodeDescription,
+                    sourcePluginId = it.sourcePluginId,
                 )
             }
     }
@@ -1423,6 +1432,7 @@ object DesktopDataStore {
                     updateTime = it.updateTime,
                     episodeName = it.episodeName,
                     episodeDescription = it.episodeDescription,
+                    sourcePluginId = it.sourcePluginId,
                 )
             }
     }

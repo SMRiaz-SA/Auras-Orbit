@@ -4,6 +4,19 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
+Local stabilization candidate 1.0.0.35 (not published).
+
+- Android: require HTTPS for Jellyfin credentials and playback except on literal loopback addresses.
+
+- Android: validate update download size and digest before syncing the installer session.
+- Android: coalesce update notifications, reject duplicate progress and avoid redundant installer reconciliation while downloading.
+- Android: use one reconciled update UI snapshot and recover worker startup failure.
+- Android: signal shared Stremio extraction subscribers on progress, completion and cancellation instead of polling every 50 ms.
+- Android: bound repeated remote VOD HTTP failures, detect stuck playback and measure source recovery without logging stream URLs.
+- Android TV: respect logical rail and sidebar directions in right-to-left layouts.
+- Android: reject duplicate and stale installer callbacks and abandon sessions with missing confirmation.
+- Documentation: reconcile Android download links with published 1.0.0.34.
+
 ## [1.0.0.34](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.34) — 2026-12-20
 
 - Android: reduce blocking update-state writes and refresh supporting libraries.

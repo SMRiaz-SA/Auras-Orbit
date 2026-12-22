@@ -16,6 +16,29 @@ import kotlin.test.assertTrue
 
 class DexConversionWorkerTest {
     @Test
+    fun cleanupDoesNotListAWindowsJunctionAsWorkRoot() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("os.name").startsWith("Windows"))
+        val root = Files.createTempDirectory("orbit-conversion-cleanup-")
+        try {
+            val outside = Files.createDirectory(root.resolve("outside"))
+            val sentinel = Files.writeString(outside.resolve("sentinel"), "keep")
+            val marker = Files.writeString(outside.resolve(PluginArchiveFilter.TRANSIENT_WORK_MARKER), "keep")
+            val junction = root.resolve("work")
+            val process = ProcessBuilder(
+                "cmd.exe", "/c", "mklink", "/J", junction.toString(), outside.toString(),
+            ).redirectErrorStream(true).start()
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            check(process.waitFor() == 0) { output }
+            DexConversionWorker.cleanWorkDirectory(junction.toFile())
+            assertTrue(Files.notExists(junction, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            assertEquals("keep", Files.readString(sentinel))
+            assertEquals("keep", Files.readString(marker))
+        } finally {
+            NoFollowTreeDeletion.deleteIfPossible(root)
+        }
+    }
+
+    @Test
     fun isolatedConversionProducesExecutableClassAndLeavesOriginalUnchanged() {
         val dir = Files.createTempDirectory("orbit conversion fixture ").toFile()
         try {

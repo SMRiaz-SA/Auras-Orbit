@@ -158,6 +158,13 @@ public final class OrbitAppUpdater {
         Digest digest = Digest.parse(update.digest);
         URL apkUrl = new URL(update.downloadUrl);
         HttpURLConnection connection = openReleaseDownload(apkUrl);
+        installFromConnection(activity, update, digest, connection, progress);
+    }
+
+    // The public entry point admits only a verified release connection. Tests supply a
+    // controlled connection here to exercise real installer-session failure cleanup.
+    static void installFromConnection(Context activity, Update update, Digest digest,
+            HttpURLConnection connection, ProgressListener progress) throws Exception {
         int sessionId = -1;
         try {
             int responseCode = connection.getResponseCode();
@@ -184,32 +191,12 @@ public final class OrbitAppUpdater {
             sessionId = packageInstaller.createSession(params);
             OrbitUpdateState.sessionCreated(activity, sessionId);
 
-            long transferred = 0L;
-            MessageDigest verifier = MessageDigest.getInstance(digest.algorithm);
             try (InputStream input = connection.getInputStream();
                  PackageInstaller.Session session = packageInstaller.openSession(sessionId);
                  OutputStream output = session.openWrite("base.apk", 0L, contentLength > 0L ? contentLength : -1L)) {
-                byte[] buffer = new byte[32 * 1024];
-                int read;
-                while ((read = input.read(buffer)) != -1) {
-                    if (read == 0) throw new IOException("The release APK download made no progress.");
-                    if (read > MAX_APK_BYTES - transferred
-                            || (contentLength >= 0L && read > contentLength - transferred)) {
-                        throw new IOException("The release APK exceeds the expected download size.");
-                    }
-                    output.write(buffer, 0, read);
-                    verifier.update(buffer, 0, read);
-                    transferred += read;
-                    if (progress != null) progress.onProgress(transferred, contentLength);
-                }
+                copyVerifiedApk(input, output, contentLength, digest, progress);
                 output.flush();
                 session.fsync(output);
-                if (contentLength >= 0L && transferred != contentLength) {
-                    throw new IOException("The downloaded APK size does not match GitHub release metadata.");
-                }
-                if (!MessageDigest.isEqual(verifier.digest(), digest.bytes)) {
-                    throw new DigestException("The downloaded APK " + digest.algorithm + " does not match the GitHub release digest.");
-                }
             }
 
             Intent receiverIntent = new Intent(activity, PackageInstallerStatusReceiver.class);
@@ -232,6 +219,32 @@ public final class OrbitAppUpdater {
             throw failure;
         } finally {
             connection.disconnect();
+        }
+    }
+
+    /** Copies into an uncommitted session. The caller owns cleanup and commits only after success. */
+    static void copyVerifiedApk(InputStream input, OutputStream output, long contentLength,
+            Digest digest, ProgressListener progress) throws IOException, java.security.GeneralSecurityException {
+        MessageDigest verifier = MessageDigest.getInstance(digest.algorithm);
+        long transferred = 0L;
+        byte[] buffer = new byte[32 * 1024];
+        int read;
+        while ((read = input.read(buffer)) != -1) {
+            if (read == 0) throw new IOException("The release APK download made no progress.");
+            if (read > MAX_APK_BYTES - transferred
+                    || (contentLength >= 0L && read > contentLength - transferred)) {
+                throw new IOException("The release APK exceeds the expected download size.");
+            }
+            output.write(buffer, 0, read);
+            verifier.update(buffer, 0, read);
+            transferred += read;
+            if (progress != null) progress.onProgress(transferred, contentLength);
+        }
+        if (contentLength >= 0L && transferred != contentLength) {
+            throw new IOException("The downloaded APK size does not match GitHub release metadata.");
+        }
+        if (!MessageDigest.isEqual(verifier.digest(), digest.bytes)) {
+            throw new DigestException("The downloaded APK " + digest.algorithm + " does not match the GitHub release digest.");
         }
     }
 

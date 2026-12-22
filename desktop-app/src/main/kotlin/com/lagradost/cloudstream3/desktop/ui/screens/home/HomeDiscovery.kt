@@ -20,6 +20,7 @@ enum class HomeDiscoveryKind {
 data class HomeDiscoveryItem(
     val providerName: String,
     val response: SearchResponse,
+    val sourcePluginId: String? = null,
 )
 
 data class HomeDiscoverySectionState(

@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"flag"
 	"fmt"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
@@ -17,19 +19,56 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"sync"
+	"time"
 )
 
-type seedStorage struct{ data []byte }
+// readGate controls fixture payload reads only. Tracker and peer addresses stay fixed.
+type readGate struct {
+	mode    string
+	resume  chan struct{}
+	once    sync.Once
+	start   sync.Once
+	blocked sync.Once
+}
+
+type seedStorage struct {
+	data []byte
+	gate *readGate
+}
 
 func (s *seedStorage) OpenTorrent(*metainfo.Info, metainfo.Hash) (storage.TorrentImpl, error) {
 	return s, nil
 }
 func (s *seedStorage) Close() error { return nil }
 func (s *seedStorage) Piece(p metainfo.Piece) storage.PieceImpl {
-	return &seedPiece{io.NewSectionReader(bytes.NewReader(s.data), p.Offset(), p.Length())}
+	return &seedPiece{io.NewSectionReader(bytes.NewReader(s.data), p.Offset(), p.Length()), s.gate}
 }
 
-type seedPiece struct{ *io.SectionReader }
+type seedPiece struct {
+	*io.SectionReader
+	gate *readGate
+}
+
+func (p *seedPiece) ReadAt(b []byte, offset int64) (int, error) {
+	if p.gate.mode != "healthy" {
+		p.gate.blocked.Do(func() { fmt.Println("ORBIT_PAYLOAD_BLOCKED") })
+		if p.gate.mode == "delay" {
+			p.gate.start.Do(func() {
+				time.AfterFunc(10*time.Second, func() {
+					p.gate.once.Do(func() { close(p.gate.resume) })
+				})
+			})
+		}
+		select {
+		case <-p.gate.resume:
+		case <-time.After(180 * time.Second):
+			return 0, errors.New("fixture read gate timed out")
+		}
+	}
+	return p.SectionReader.ReadAt(b, offset)
+}
 
 func (*seedPiece) WriteAt([]byte, int64) (int, error) { return 0, errors.New("read-only fixture") }
 func (*seedPiece) MarkComplete() error                { return nil }
@@ -38,6 +77,29 @@ func (*seedPiece) Completion() storage.Completion {
 	return storage.Completion{Complete: true, Ok: true}
 }
 func main() {
+	mode := flag.String("mode", "healthy", "healthy, delay, or stall")
+	nonce := flag.String("nonce", "", "optional local fixture identity")
+	flag.Parse()
+	if len(*nonce) > 32 || (*nonce != "" && !regexp.MustCompile("^[a-z0-9]+$").MatchString(*nonce)) {
+		log.Fatal("invalid fixture identity")
+	}
+	if *mode != "healthy" && *mode != "delay" && *mode != "stall" {
+		log.Fatal("invalid fixture mode")
+	}
+	gate := &readGate{mode: *mode, resume: make(chan struct{})}
+	stop := make(chan struct{})
+	go func() {
+		scanner := bufio.NewScanner(os.Stdin)
+		for scanner.Scan() {
+			if scanner.Text() == "resume" {
+				gate.once.Do(func() { close(gate.resume) })
+			}
+			if scanner.Text() == "stop" {
+				close(stop)
+				return
+			}
+		}
+	}()
 	dir, err := os.MkdirTemp("", "orbit-private-fixture-")
 	if err != nil {
 		log.Fatal(err)
@@ -57,7 +119,11 @@ func main() {
 	}
 	var info []byte
 	// Construct canonical bencoding without whitespace.
-	info = []byte(fmt.Sprintf("d6:lengthi%de4:name11:fixture.mp412:piece lengthi16384e6:pieces%d:", len(data), len(pieces)))
+	identity := ""
+	if *nonce != "" {
+		identity = fmt.Sprintf("5:nonce%d:%s", len(*nonce), *nonce)
+	}
+	info = []byte(fmt.Sprintf("d6:lengthi%de4:name11:fixture.mp4%s12:piece lengthi16384e6:pieces%d:", len(data), identity, len(pieces)))
 	info = append(info, pieces...)
 	info = append(info, []byte("7:privatei1ee")...)
 	tracker := "http://10.0.2.2:18764/announce"
@@ -70,7 +136,7 @@ func main() {
 	}
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DataDir = dir
-	cfg.DefaultStorage = &seedStorage{data: data}
+	cfg.DefaultStorage = &seedStorage{data: data, gate: gate}
 	cfg.Seed = true
 	cfg.NoDHT = true
 	cfg.DisableIPv6 = true
@@ -114,6 +180,9 @@ func main() {
 	}()
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt)
-	<-interrupt
+	select {
+	case <-interrupt:
+	case <-stop:
+	}
 	listener.Close()
 }

@@ -73,6 +73,66 @@ class LocalStreamProxyTest {
     }
 
     @Test
+    fun repeatedForbiddenRequestsAreSuppressedAfterRangeFallback() {
+        val denied = AtomicInteger()
+        val ranged = AtomicInteger()
+        val payload = "range-fallback-video".toByteArray()
+        val origin = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            createContext("/denied") { exchange ->
+                denied.incrementAndGet()
+                exchange.sendResponseHeaders(HttpURLConnection.HTTP_FORBIDDEN, -1)
+                exchange.close()
+            }
+            createContext("/range-required") { exchange ->
+                if (exchange.requestHeaders.getFirst("Range") == null) {
+                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_FORBIDDEN, -1)
+                    exchange.close()
+                } else {
+                    exchange.responseHeaders.add("Content-Type", "video/mp2t")
+                    exchange.responseHeaders.add("Content-Range", "bytes 0-${payload.size - 1}/${payload.size}")
+                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_PARTIAL, payload.size.toLong())
+                    exchange.responseBody.use { it.write(payload) }
+                }
+            }
+            createContext("/fallback") { exchange ->
+                ranged.incrementAndGet()
+                if (exchange.requestHeaders.getFirst("Range") != null) {
+                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_FORBIDDEN, -1)
+                    exchange.close()
+                } else {
+                    exchange.responseHeaders.add("Content-Type", "video/mp2t")
+                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_OK, payload.size.toLong())
+                    exchange.responseBody.use { it.write(payload) }
+                }
+            }
+            start()
+        }
+        val session = LocalStreamProxy.registerSession(emptyMap())
+        try {
+            val base = "http://127.0.0.1:${origin.address.port}"
+            val deniedUrl = LocalStreamProxy.buildProxyUrl(session, "$base/denied")
+            repeat(3) {
+                assertEquals(HttpURLConnection.HTTP_FORBIDDEN, request(deniedUrl, "bytes=0-").first)
+            }
+            assertEquals(2, denied.get(), "Only the original Range request and no-Range fallback should reach the origin")
+            val fallbackUrl = LocalStreamProxy.buildProxyUrl(session, "$base/fallback")
+            repeat(2) {
+                val (status, body) = request(fallbackUrl, "bytes=0-")
+                assertTrue(status in 200..299)
+                assertContentEquals(payload, body)
+            }
+            assertEquals(4, ranged.get(), "A successful no-Range fallback must not be suppressed")
+            val rangeRequired = LocalStreamProxy.buildProxyUrl(session, "$base/range-required")
+            assertEquals(HttpURLConnection.HTTP_FORBIDDEN, request(rangeRequired).first)
+            val (rangeStatus, rangeBody) = request(rangeRequired, "bytes=0-")
+            assertEquals(HttpURLConnection.HTTP_PARTIAL, rangeStatus)
+            assertContentEquals(payload, rangeBody)
+        } finally {
+            LocalStreamProxy.unregisterSession(session)
+            origin.stop(0)
+        }
+    }
+    @Test
     fun validSessionStreamsAndRedirectLoopsTerminateWithinBoundedRetries() {
         val redirectCount = AtomicInteger()
         val payload = "local-video-fixture".toByteArray()
@@ -201,8 +261,9 @@ class LocalStreamProxyTest {
         }
     }
 
-    private fun request(url: String): Pair<Int, ByteArray> {
+    private fun request(url: String, range: String? = null): Pair<Int, ByteArray> {
         val connection = URI(url).toURL().openConnection() as HttpURLConnection
+        if (range != null) connection.setRequestProperty("Range", range)
         connection.connectTimeout = 2_000
         connection.readTimeout = 5_000
         connection.instanceFollowRedirects = false

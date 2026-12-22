@@ -1,4 +1,5 @@
 import org.gradle.api.tasks.Copy
+import java.security.MessageDigest
 
 plugins {
     kotlin("jvm")
@@ -213,6 +214,7 @@ tasks.named<Copy>("processResources") {
 
 tasks.register<Test>("nativeTest") {
     dependsOn("compileNativeBridge")
+    dependsOn("prepareRuntimeResources")
     dependsOn("testControlsUrlPolicy")
     description = "Runs native MPV integration checks with bundled runtime libraries."
     group = "verification"
@@ -221,6 +223,7 @@ tasks.register<Test>("nativeTest") {
     useJUnitPlatform { includeTags("native") }
     systemProperty("jna.library.path", project.file("appResources/windows/mpv").absolutePath)
     systemProperty("java.library.path", project.file("build/native/jni").absolutePath)
+    systemProperty("compose.application.resources.dir", layout.buildDirectory.dir("generated/appResources/windows").get().asFile.absolutePath)
 }
 
 tasks.register<Exec>("testControlsUrlPolicy") {
@@ -268,7 +271,36 @@ val compilePluginBrowserHosts by tasks.registering(Exec::class) {
     )
 }
 
+// Keep in sync with .github/scripts/fetch-mpv.ps1 and THIRD-PARTY-NOTICES.md.
+val verifyPinnedWindowsMpv by tasks.registering {
+    val dll = project.file("appResources/windows/mpv/libmpv-2.dll")
+    val expected = "0CDEA144D82472C0FA7B74E6184D30CBEA123D2BCAD9F4F8DEC9BDED4FCCB62A"
+    inputs.property("expectedSha256", expected)
+    inputs.files(dll)
+    doLast {
+        check(dll.isFile) {
+            "Required pinned Windows MPV runtime is missing: $dll. Run .github/scripts/fetch-mpv.ps1 before packaging."
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        dll.inputStream().buffered().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02X".format(it) }
+        check(actual == expected) {
+            "Windows MPV runtime SHA-256 mismatch: expected $expected, received $actual. Run .github/scripts/fetch-mpv.ps1 before packaging."
+        }
+    }
+}
+
 val prepareRuntimeResources by tasks.registering(Sync::class) {
+    if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
+        dependsOn(verifyPinnedWindowsMpv)
+    }
     dependsOn(compilePluginBrowserHosts)
     from(layout.buildDirectory.dir("native/plugin-browser")) {
         into("windows/plugin-browser")
@@ -346,6 +378,13 @@ tasks.matching { it.name == "createDistributable" || it.name == "prepareAppResou
         inputs.dir(layout.buildDirectory.dir("generated/appResources"))
         finalizedBy(copyDistributionLegalNotices)
     }
+}
+
+// Compose's implementation task owns the image outputs. Fingerprint the generated
+// resources there as well so an incremental build includes updated native libraries.
+tasks.matching { it.name == "createDistributableImpl" }.configureEach {
+    dependsOn(prepareRuntimeResources)
+    inputs.dir(layout.buildDirectory.dir("generated/appResources"))
 }
 
 tasks.named<Test>("test") {

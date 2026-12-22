@@ -79,7 +79,7 @@ final class TvDirectionalFocusController {
             if (vertical) {
                 View target = alignedVertical(sidebar, focused, direction, anchor);
                 if (target != null) move(target, false);
-            } else if (direction == View.FOCUS_RIGHT) {
+            } else if (direction == towardContentDirection()) {
                 if (within(content, lastContentFocus) && lastContentFocus.isAttachedToWindow()
                         && lastContentFocus.isShown() && lastContentFocus.getGlobalVisibleRect(new Rect())
                         && move(lastContentFocus, true)) return true;
@@ -133,24 +133,22 @@ final class TvDirectionalFocusController {
                 if (rail != null) {
                     View target = focused.focusSearch(direction);
                     if (target != focused && within(rail, target)) move(target, true);
-                    else if (direction == View.FOCUS_LEFT && atRailStart(rail, focused)) {
-                        View nav = sidebarDestination(focused);
+                    else if (atRailStart(rail, focused)
+                            && direction == logicalStartDirection(rail)) {
+                        // Rail layout managers own their logical start/end semantics.
+                        // Honor their explicit sidebar destination in either direction.
+                        View nav = within(sidebar, target) && target.isShown()
+                                && target.isEnabled() && target.isFocusable()
+                                ? target : sidebarDestination(focused);
                         if (nav != null) move(nav, true);
-                    }
-                    // The heading action is deliberately reachable from the right edge,
-                    // not selected accidentally by a vertical move.
-                    else if (direction == View.FOCUS_RIGHT && target == focused) {
-                        lastFocus = focused;
-                    }
-                    else lastFocus = focused;
+                    } else lastFocus = focused;
                     return true;
                 }
                 moveWithin(row, focused, direction, false);
                 return true;
             }
         }
-        // Keep ordinary page navigation inside the content region; preserve existing
-        // RecyclerView virtual-child attachment and only permit an explicit left exit.
+        // Keep ordinary page navigation inside content, with a logical start exit.
         moveWithin(content, focused, direction, vertical);
         return true;
     }
@@ -191,7 +189,7 @@ final class TvDirectionalFocusController {
             if (Math.abs(delta) < distance) { best = candidate; distance = Math.abs(delta); }
         }
         if (best != null) move(best, true);
-        else if (direction == View.FOCUS_LEFT) {
+        else if (direction == logicalStartDirection(root)) {
             View target = sidebarDestination(focused);
             if (target != null) move(target, true);
             else lastFocus = focused;
@@ -321,6 +319,16 @@ final class TvDirectionalFocusController {
             if (d < distance) { best = candidate; distance = d; }
         }
         return best;
+    }
+
+    private int towardContentDirection() {
+        return logicalStartDirection(root) == View.FOCUS_LEFT
+                ? View.FOCUS_RIGHT : View.FOCUS_LEFT;
+    }
+
+    private static int logicalStartDirection(View view) {
+        return view.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL
+                ? View.FOCUS_RIGHT : View.FOCUS_LEFT;
     }
 
     private View sidebarDestination(View current) {

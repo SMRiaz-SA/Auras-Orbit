@@ -154,6 +154,97 @@ public final class PlaybackExtractionFlightsTest {
         } finally { releaseSubscriber.countDown();flights.close();waiter.shutdownNow(); }
     }
 
+    @Test public void tenThousandSubscribersSurviveContentionCancellationAndRevocation() throws Exception {
+        final int rounds = 1000, width = 10;
+        PlaybackExtractionFlights flights = new PlaybackExtractionFlights(pool());
+        ExecutorService waiters = Executors.newFixedThreadPool(width);
+        AtomicInteger calls = new AtomicInteger();
+        int successes = 0, cancellations = 0;
+        long begin = System.nanoTime();
+        try {
+            for (int round = 0; round < rounds; round++) {
+                final String payload = "stress-" + round;
+                final boolean revoke = round % 4 == 0;
+                final java.util.concurrent.atomic.AtomicBoolean current =
+                        new java.util.concurrent.atomic.AtomicBoolean(true);
+                MediaProvider owner = new MediaProvider() {
+                    @Override public ProviderDescriptor descriptor() { return OWNER.descriptor(); }
+                    @Override public String profileScopeId() { return "profile"; }
+                    @Override public boolean isRegistrationCurrent() { return current.get(); }
+                };
+                CountDownLatch observed = new CountDownLatch(width);
+                CountDownLatch release = new CountDownLatch(1);
+                CountDownLatch cancelledWaiters = new CountDownLatch(2);
+                ProviderLinkResult result = links(payload);
+                PlaybackExtractionFlights.Operation operation = progress -> {
+                    calls.incrementAndGet();
+                    progress.onProgress(result);
+                    release.await();
+                    return result;
+                };
+                java.util.List<Future<ProviderLinkResult>> futures = new java.util.ArrayList<>();
+                try {
+                    for (int n = 0; n < width; n++) {
+                        final int index = n;
+                        futures.add(waiters.submit(() -> {
+                            try {
+                                return flights.execute(owner, "profile", payload, false,
+                                        operation, partial -> {
+                                            assertSame(result, partial);
+                                            observed.countDown();
+                                        });
+                            } finally {
+                                if (index < 2) cancelledWaiters.countDown();
+                            }
+                        }));
+                    }
+                    assertTrue("all subscribers admitted, round " + round,
+                            observed.await(5, TimeUnit.SECONDS));
+                    assertEquals("one real extraction per round", round + 1, calls.get());
+                    if (revoke) {
+                        // Exercise explicit profile cancellation and external registration revocation.
+                        if (round % 100 == 0) current.set(false);
+                        else flights.cancelProfile("profile");
+                    } else {
+                        assertTrue(futures.get(0).cancel(true));
+                        assertTrue(futures.get(1).cancel(true));
+                        assertTrue("interrupted subscribers actually exit",
+                                cancelledWaiters.await(5, TimeUnit.SECONDS));
+                        release.countDown();
+                    }
+                    for (int n = 0; n < width; n++) {
+                        try {
+                            ProviderLinkResult actual = futures.get(n).get(5, TimeUnit.SECONDS);
+                            assertFalse("revoked or cancelled result escaped", revoke || n < 2);
+                            assertSame(result, actual);
+                            successes++;
+                        } catch (CancellationException cancelled) {
+                            assertTrue(revoke || n < 2);
+                            cancellations++;
+                        } catch (ExecutionException failed) {
+                            assertTrue("expected cancellation, not provider failure: " + failed,
+                                    (revoke || n < 2) && failed.getCause() instanceof CancellationException);
+                            cancellations++;
+                        }
+                    }
+                } finally {
+                    release.countDown();
+                    for (Future<?> future : futures) if (!future.isDone()) future.cancel(true);
+                }
+            }
+            assertEquals(1000, calls.get());
+            assertEquals(6000, successes);
+            assertEquals(4000, cancellations);
+            System.out.println("EXTRACTION_STRESS rounds=" + rounds + " subscribers=" + (rounds * width)
+                    + " calls=" + calls.get() + " success=" + successes + " cancelled=" + cancellations
+                    + " elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin));
+        } finally {
+            flights.close();
+            waiters.shutdownNow();
+            assertTrue(waiters.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
     @Test public void castingModeNeverSharesNonCastingExtraction() throws Exception {
         PlaybackExtractionFlights flights=new PlaybackExtractionFlights(pool());
         ExecutorService waiters=Executors.newFixedThreadPool(2);

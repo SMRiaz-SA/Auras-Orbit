@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.common.db.DatabaseFactory
 import com.lagradost.common.logging.AppLogger
 import com.lagradost.common.platform.PlatformPaths
+import com.lagradost.runtime.loader.NoFollowTreeDeletion
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -67,55 +68,42 @@ object DesktopDownloadManager {
         return staging
     }
 
-    /** Never follow links or recursively sweep directories with unknown ownership. */
-    private fun cleanTaskStaging(task: DownloadTask): Long {
-        val folder = stagingDirectoryFor(task) ?: return 0L
-        val root = folder.toPath().toAbsolutePath().normalize()
-        if (!Files.isDirectory(root, java.nio.file.LinkOption.NOFOLLOW_LINKS) ||
-            root.toRealPath() != root
-        ) {
-            return 0L
-        }
-        var reclaimed = 0L
-        Files.walkFileTree(
-            root,
-            object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+    /** Delete only the validated task staging tree using the no-follow deletion helper. */
+    internal fun cleanTaskStaging(task: DownloadTask): Long {
+        val root = runCatching { stagingDirectoryFor(task)?.toPath()?.toAbsolutePath()?.normalize() }
+            .getOrNull() ?: return 0L
+        if (!runCatching {
+                NoFollowTreeDeletion.isDirectoryWithoutLinks(root) && root.toRealPath() == root
+            }.getOrDefault(false)
+        ) return 0L
+
+        // Count regular files for the storage display. Deletion itself uses locked,
+        // no-follow traversal, independently of this best-effort measurement.
+        var bytes = 0L
+        runCatching {
+            Files.walkFileTree(root, object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
                 override fun preVisitDirectory(
                     dir: java.nio.file.Path,
                     attrs: java.nio.file.attribute.BasicFileAttributes,
-                ): java.nio.file.FileVisitResult {
-                    return if (dir.toRealPath() == dir && dir.startsWith(root)) {
+                ): java.nio.file.FileVisitResult =
+                    if (NoFollowTreeDeletion.isDirectoryWithoutLinks(dir)) {
                         java.nio.file.FileVisitResult.CONTINUE
                     } else {
                         java.nio.file.FileVisitResult.SKIP_SUBTREE
                     }
-                }
+
                 override fun visitFile(
                     file: java.nio.file.Path,
                     attrs: java.nio.file.attribute.BasicFileAttributes,
                 ): java.nio.file.FileVisitResult {
-                    if (attrs.isRegularFile && file.startsWith(root) && file.toRealPath() == file) {
-                        if (Files.deleteIfExists(file)) reclaimed += attrs.size()
-                    }
+                    if (attrs.isRegularFile && !attrs.isSymbolicLink) bytes += attrs.size()
                     return java.nio.file.FileVisitResult.CONTINUE
                 }
-                override fun postVisitDirectory(
-                    dir: java.nio.file.Path,
-                    exc: java.io.IOException?,
-                ): java.nio.file.FileVisitResult {
-                    if (exc != null) throw exc
-                    if (dir.startsWith(root) && dir.toRealPath() == dir) {
-                        try {
-                            Files.deleteIfExists(dir)
-                        } catch (_: java.nio.file.DirectoryNotEmptyException) { }
-                    }
-                    return java.nio.file.FileVisitResult.CONTINUE
-                }
-            },
-        )
-        return reclaimed
+            })
+        }.getOrElse { bytes = 0L }
+        NoFollowTreeDeletion.delete(root)
+        return bytes
     }
-
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val cancelledTasks = ConcurrentHashMap.newKeySet<String>()
 
@@ -123,7 +111,8 @@ object DesktopDownloadManager {
     private val pendingAdmissions = LinkedHashMap<String, DownloadTask>()
     private val replacementAdmissions = HashMap<String, String>()
     private val deletingTasks = HashSet<String>()
-    private fun isReserved(taskId: String): Boolean = taskId in deletingTasks || taskId in replacementAdmissions.values
+    private val cleaningTasks = HashSet<String>()
+    private fun isReserved(taskId: String): Boolean = taskId in deletingTasks || taskId in cleaningTasks || taskId in replacementAdmissions.values
     private var initialized = false
     private var bulkCancellation = false
 
@@ -473,25 +462,31 @@ object DesktopDownloadManager {
 
             try {
                 val success = if (isTorrent) {
-                    val resolved = DesktopTorrentEngine.transformLink(
-                        com.lagradost.cloudstream3.utils.newExtractorLink(
-                            source = currentTask.apiName,
-                            name = currentTask.showName,
-                            url = streamUrl,
-                            type = ExtractorLinkType.TORRENT,
-                        ),
-                    )
-                    getTurboDownloader().download(
-                        url = resolved.url,
-                        headers = currentTask.headers,
-                        destinationFile = destination,
-                        tempPartFile = tempPart,
-                        totalBytesEstimated = currentTask.totalBytes,
-                        onProgress = { dl, total, speed ->
-                            updateProgress(taskId, dl, total, speed)
-                        },
-                        isCancelled = { cancelledTasks.contains(taskId) },
-                    )
+                    val owner = com.lagradost.cloudstream3.desktop.torrent.TorrentStreamOwner()
+                    try {
+                        val resolved = DesktopTorrentEngine.transformLink(
+                            com.lagradost.cloudstream3.utils.newExtractorLink(
+                                source = currentTask.apiName,
+                                name = currentTask.showName,
+                                url = streamUrl,
+                                type = ExtractorLinkType.TORRENT,
+                            ),
+                            owner,
+                        )
+                        getTurboDownloader().download(
+                            url = resolved.url,
+                            headers = currentTask.headers,
+                            destinationFile = destination,
+                            tempPartFile = tempPart,
+                            totalBytesEstimated = currentTask.totalBytes,
+                            onProgress = { dl, total, speed ->
+                                updateProgress(taskId, dl, total, speed)
+                            },
+                            isCancelled = { cancelledTasks.contains(taskId) },
+                        )
+                    } finally {
+                        owner.release()
+                    }
                 } else {
                     getTurboDownloader().download(
                         url = streamUrl,
@@ -644,12 +639,19 @@ object DesktopDownloadManager {
             updateTaskStatus(taskId, DownloadStatus.CANCELLED)
             activeJob?.cancel()
         }
+        cleaningTasks.add(taskId)
         val cleanupJob = scope.launch(Dispatchers.IO) {
             activeJob?.join()
             try {
                 cleanTaskStaging(task)
             } catch (e: Exception) {
                 AppLogger.w("DesktopDownloadManager: Error cleaning files on cancel: ${e.message}")
+            }
+        }
+        cleanupJob.invokeOnCompletion {
+            synchronized(this@DesktopDownloadManager) {
+                cleaningTasks.remove(taskId)
+                dispatchNextTasks()
             }
         }
         recalculateTotalSpeed()
@@ -671,13 +673,7 @@ object DesktopDownloadManager {
                 val file = File(task.filePath)
                 try {
                     if (!file.isAbsolute || file.canonicalFile != file.absoluteFile) return@withContext false
-                    if (file.exists()) {
-                        val ok = file.delete()
-                        if (!ok && file.exists()) {
-                            fileDeleted = false
-                            AppLogger.w("DesktopDownloadManager: Could not delete ${file.absolutePath}, file may be locked by a video player.")
-                        }
-                    }
+                    NoFollowTreeDeletion.deleteRegularFile(file.toPath())
                 } catch (e: Exception) {
                     fileDeleted = false
                     AppLogger.w("DesktopDownloadManager: Error deleting file: ${e.message}")

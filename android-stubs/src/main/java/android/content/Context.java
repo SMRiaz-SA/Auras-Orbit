@@ -1,5 +1,6 @@
 package android.content;
 
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Resources;
 import java.io.File;
@@ -18,6 +19,7 @@ public class Context {
     private final File cacheDir;
     private final Resources resources = new Resources();
     private final PackageManager packageManager = new PackageManager();
+    private final ApplicationInfo applicationInfo = new ApplicationInfo();
     private final android.view.WindowManager windowManager = new android.view.DesktopWindowManager();
     private final Map<String, SharedPreferences> preferences = new ConcurrentHashMap<>();
 
@@ -27,6 +29,7 @@ public class Context {
 
     public Context(File baseDir) {
         this.baseDir = baseDir;
+        this.applicationInfo.dataDir = baseDir.getAbsolutePath();
         if (!this.baseDir.exists()) {
             this.baseDir.mkdirs();
         }
@@ -70,6 +73,11 @@ public class Context {
 
     public PackageManager getPackageManager() {
         return packageManager;
+    }
+
+    public ApplicationInfo getApplicationInfo() {
+        applicationInfo.packageName = getPackageName();
+        return applicationInfo;
     }
 
     public String getPackageName() {

@@ -21,6 +21,7 @@ import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.common.logging.AppLogger
 import com.lagradost.common.platform.PlatformPaths
 import com.lagradost.common.storage.DesktopDataStore
+import com.lagradost.runtime.loader.NoFollowTreeDeletion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import java.io.File
@@ -345,8 +346,15 @@ class SettingsViewModel : BaseMviViewModel<SettingsUiState, SettingsUiEvent, Set
                 StorageCacheType.LOGS -> logsDir to "Logs"
             }
             try {
-                if (dir.exists()) {
-                    dir.listFiles()?.forEach { it.deleteRecursively() }
+                val path = dir.toPath()
+                if (!java.nio.file.Files.notExists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    if (NoFollowTreeDeletion.isDirectoryWithoutLinks(path)) {
+                        java.nio.file.Files.newDirectoryStream(path).use { children ->
+                            for (child in children) NoFollowTreeDeletion.delete(child)
+                        }
+                    } else {
+                        NoFollowTreeDeletion.delete(path)
+                    }
                 }
                 sendEffect(SettingsUiEffect.ShowToast("$label cleared"))
             } catch (e: Exception) {
@@ -408,32 +416,14 @@ class SettingsViewModel : BaseMviViewModel<SettingsUiState, SettingsUiEvent, Set
 
     private fun factoryReset() {
         viewModelScope.launch(Dispatchers.IO) {
-            val target = PlatformPaths.appDataDir
+            try {
+                com.lagradost.cloudstream3.desktop.reset.FactoryResetWorker.start()
+            } catch (failure: Exception) {
+                sendEffect(SettingsUiEffect.ShowToast("Factory reset could not start: ${failure.message}", isError = true))
+                return@launch
+            }
             try {
                 com.lagradost.runtime.loader.ExtensionLoader.unloadAllPlugins()
-            } catch (_: Throwable) {}
-
-            if (target.exists()) {
-                try {
-                    target.deleteRecursively()
-                } catch (_: Throwable) {}
-            }
-
-            try {
-                val isWindows = PlatformPaths.currentOS == PlatformPaths.OS.WINDOWS
-                if (isWindows) {
-                    ProcessBuilder(
-                        "cmd.exe",
-                        "/c",
-                        "timeout /t 1 /nobreak > nul & rmdir /s /q \"${target.absolutePath}\"",
-                    ).start()
-                } else {
-                    ProcessBuilder(
-                        "sh",
-                        "-c",
-                        "sleep 1 && rm -rf \"${target.absolutePath}\"",
-                    ).start()
-                }
             } catch (_: Throwable) {}
 
             kotlin.system.exitProcess(0)

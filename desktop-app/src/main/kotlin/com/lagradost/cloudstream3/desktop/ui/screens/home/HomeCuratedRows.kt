@@ -296,6 +296,7 @@ fun HomeDashboardRows(
                     homeItem.response.posterUrl,
                     null,
                     autoPlay,
+                    sourcePluginId = homeItem.sourcePluginId,
                 ),
             )
         }
@@ -313,17 +314,23 @@ fun HomeDashboardRows(
                     refreshError = uiState.upcomingRefreshError,
                     onRefresh = { viewModel.onEvent(HomeUiEvent.OnRefreshUpcoming) },
                     onOpenEpisode = { episode ->
-                        onNavigate(
-                            Config.Details(
-                                providerName = episode.providerName,
-                                url = episode.showUrl,
-                                preloadedName = episode.showName,
-                                preloadedPoster = episode.posterUrl,
-                                autoPlay = false,
-                                targetSeason = episode.seasonNumber,
-                                targetEpisode = episode.episodeNumber,
-                            ),
+                        val provider = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
+                            null, episode.providerName, null, APIHolder.allProviders,
                         )
+                        if (provider != null) {
+                            onNavigate(
+                                Config.Details(
+                                    providerName = episode.providerName,
+                                    url = episode.showUrl,
+                                    preloadedName = episode.showName,
+                                    preloadedPoster = episode.posterUrl,
+                                    autoPlay = false,
+                                    targetSeason = episode.seasonNumber,
+                                    targetEpisode = episode.episodeNumber,
+                                    sourcePluginId = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(provider),
+                                ),
+                            )
+                        }
                     },
                 )
                 HomeFeedSectionKey.LIBRARY -> Box(Modifier.fillMaxWidth().padding(start = safeStart, end = safeEnd)) {
@@ -402,6 +409,7 @@ fun HomeContinueWatchingRow(
                 targetEpisodeId = history.episodeId,
                 targetEpisode = history.episode,
                 playNextEpisode = autoPlay && history.duration == 0L && history.position == 0L,
+                sourcePluginId = history.sourcePluginId,
             ),
         )
     }

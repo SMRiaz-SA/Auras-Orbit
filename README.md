@@ -1,6 +1,6 @@
 # Auras Orbit
 
-**Release version:** 1.0.0.34. Android baseline currently requires API 26 due to maintained dependencies; API 23 restoration is not yet qualified.
+**Release version:** 1.0.0.34. **Local development:** 1.0.0.35 (unpublished). Android baseline currently requires API 26 due to maintained dependencies; API 23 restoration is not yet qualified.
 
 The Windows portable installation of AurasRepo and StreamplayForAuras was verified in a fresh profile for 1.0.0.34.
 

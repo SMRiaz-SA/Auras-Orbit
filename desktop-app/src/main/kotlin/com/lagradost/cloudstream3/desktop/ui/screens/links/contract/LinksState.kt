@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.desktop.ui.screens.StreamFormatFilter
 import com.lagradost.cloudstream3.utils.ExtractorLink
 
 data class LinksUiState(
+    val provider: com.lagradost.cloudstream3.MainAPI? = null,
     val links: List<ExtractorLink> = emptyList(),
     val subtitles: List<SubtitleFile> = emptyList(),
     val statusText: String = "",

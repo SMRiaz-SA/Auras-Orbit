@@ -3373,13 +3373,6 @@
     // call executeScript("window.playerUpdate(...)") directly
     window.playerUpdate = handleMessage;
 
-    if (window.chrome && window.chrome.webview) {
-        window.chrome.webview.addEventListener('message', e => {
-            // e.data from PostWebMessageAsJson is already parsed in WebView2
-            handleMessage(e.data);
-        });
-    }
-
     // Subtitle Search Modal
     // ── Subtitle Search Modal & Custom Dropdown ──────────────────────────────
     const ALL_SUB_LANGUAGES = [
@@ -6260,44 +6253,25 @@
         });
     });
 
-    // Ready
+    // Ready only after the DOM and bridge are available. Repeated handshakes
+    // can replay an older native state over newer source lists.
     let _uiReadyDispatched = false;
+    let _readyRetryInterval;
     const notifyReady = () => {
-        if (_uiReadyDispatched) return;
+        const bridge = window.chrome && window.chrome.webview;
+        if (_uiReadyDispatched || document.readyState === 'loading' || !bridge) return;
+        if (!window._msgListenerAttached) {
+            bridge.addEventListener('message', e => handleMessage(e.data));
+            window._msgListenerAttached = true;
+        }
         _uiReadyDispatched = true;
+        if (_readyRetryInterval !== undefined) clearInterval(_readyRetryInterval);
         send('ui_ready');
     };
-
-    if (window.chrome && window.chrome.webview) {
-        if (!window._msgListenerAttached) {
-            window._msgListenerAttached = true;
-            window.chrome.webview.addEventListener('message', e => {
-                handleMessage(e.data);
-            });
-        }
-    }
-
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', notifyReady);
-    } else {
-        notifyReady();
     }
-
-    // Safety fallback: if WebView bridge initialization was delayed, retry handshake
-    let _readyRetryCount = 0;
-    const _readyRetryInterval = setInterval(() => {
-        _readyRetryCount++;
-        if (_readyRetryCount > 20) {
-            clearInterval(_readyRetryInterval);
-            return;
-        }
-        if (window.chrome && window.chrome.webview) {
-            if (!window._msgListenerAttached) {
-                window._msgListenerAttached = true;
-                window.chrome.webview.addEventListener('message', e => {
-                    handleMessage(e.data);
-                });
-            }
-            send('ui_ready');
-        }
-    }, 250);
+    notifyReady();
+    if (!_uiReadyDispatched) {
+        _readyRetryInterval = setInterval(notifyReady, 250);
+    }

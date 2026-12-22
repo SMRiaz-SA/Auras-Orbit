@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.desktop.downloader
 
+import com.lagradost.runtime.loader.NoFollowTreeDeletion
 import com.lagradost.common.logging.AppLogger
 import com.lagradost.player.impl.proxy.CrossOriginRedirectHeaderInterceptor
 import kotlinx.coroutines.*
@@ -16,6 +17,9 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.util.concurrent.TimeUnit
@@ -89,6 +93,12 @@ class TurboChunkDownloader(
         onProgress: (downloadedBytes: Long, totalBytes: Long, speedBytesSec: Long) -> Unit,
         isCancelled: () -> Boolean,
     ): Boolean = withContext(Dispatchers.IO) {
+        // Reject pre-existing redirected staging files before any reads or writes.
+        // This pathname check does not protect against concurrent replacement.
+        val stagingParent = tempPartFile.absoluteFile.parentFile ?: throw IOException("Download has no staging directory")
+        if (stagingParent.canonicalFile != stagingParent) throw IOException("Redirected download staging directory")
+        if (!stagingParent.isDirectory && !stagingParent.mkdirs()) throw IOException("Cannot create download staging directory")
+        validateStagingFiles(tempPartFile)
         val probe = probe(url, headers)
         val knownTotalBytes = probe.totalBytes.takeIf { it > 0L }
         val totalBytes = knownTotalBytes ?: totalBytesEstimated
@@ -249,11 +259,8 @@ class TurboChunkDownloader(
         onProgress: (Long, Long, Long) -> Unit,
         isCancelled: () -> Boolean,
     ): Boolean = coroutineScope {
-        // Clean up any legacy chunk directory from older versions
-        val legacyChunkDir = File(tempFile.parentFile, "${tempFile.name}.chunks")
-        if (legacyChunkDir.exists()) {
-            legacyChunkDir.deleteRecursively()
-        }
+        // Never traverse a legacy chunk junction or symlink during cleanup.
+        deleteLegacyChunkDirectory(tempFile)
 
         val stateFile = File(tempFile.parentFile, "${tempFile.name}.download.meta")
         val legacyStateFile = File(tempFile.parentFile, "${tempFile.name}.offsets")
@@ -804,4 +811,35 @@ class TurboChunkDownloader(
         const val INCOMPLETE_RESPONSE_IDENTITY = "incomplete-response"
         val CONTENT_RANGE = Regex("^bytes (\\d+)-(\\d+)/(\\d+)$")
     }
+}
+
+internal fun validateStagingFiles(part: File) {
+    val absolute = part.absoluteFile
+    val parent = absolute.parentFile ?: throw IOException("Download has no staging directory")
+    if (parent.canonicalFile != parent || !NoFollowTreeDeletion.isDirectoryWithoutLinks(parent.toPath())) {
+        throw IOException("Redirected download staging directory")
+    }
+    for (suffix in listOf("", ".identity", ".identity.tmp", ".complete", ".complete.tmp", ".download.meta", ".download.meta.tmp", ".offsets")) {
+        val file = File(absolute.path + suffix)
+        val attrs = try {
+            Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            continue
+        }
+        val reparse = if (com.sun.jna.Platform.isWindows()) {
+            val flags = com.sun.jna.platform.win32.Kernel32.INSTANCE.GetFileAttributes(file.path)
+            if (flags == -1) throw IOException("Cannot inspect download staging file")
+            flags and com.sun.jna.platform.win32.WinNT.FILE_ATTRIBUTE_REPARSE_POINT != 0
+        } else false
+        if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.isOther || reparse || file.canonicalFile != file) {
+            throw IOException("Redirected download staging file: $file")
+        }
+    }
+}
+
+internal fun deleteLegacyChunkDirectory(tempFile: File) {
+    val parent = tempFile.absoluteFile.parentFile
+        ?: throw IOException("Download has no parent directory")
+    val legacy = File(parent, "${tempFile.name}.chunks")
+    NoFollowTreeDeletion.delete(legacy.toPath())
 }

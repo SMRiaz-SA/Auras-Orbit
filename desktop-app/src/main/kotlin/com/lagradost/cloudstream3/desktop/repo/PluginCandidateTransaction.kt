@@ -1,5 +1,6 @@
 package com.lagradost.cloudstream3.desktop.repo
 
+import com.lagradost.runtime.loader.NoFollowTreeDeletion
 import com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -9,45 +10,15 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.channels.FileChannel
-import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
-import java.nio.file.Path
-import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardOpenOption
-import java.nio.file.attribute.BasicFileAttributes
 
 /** Private, short-lived app data for candidate workers. Never follows links on cleanup. */
 private class CandidateValidationData : AutoCloseable {
     val directory: File = BrowserWorkerDirectory.create().toFile()
 
-    override fun close() {
-        Files.walkFileTree(
-            directory.toPath(),
-            object : SimpleFileVisitor<Path>() {
-                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    // Windows junctions can be reported as directories and traversed
-                    // even without FOLLOW_LINKS. Delete the reparse point itself.
-                    if (attrs.isOther || attrs.isSymbolicLink) {
-                        Files.delete(dir)
-                        return FileVisitResult.SKIP_SUBTREE
-                    }
-                    return FileVisitResult.CONTINUE
-                }
-
-                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    Files.delete(file)
-                    return FileVisitResult.CONTINUE
-                }
-
-                override fun postVisitDirectory(dir: Path, failure: java.io.IOException?): FileVisitResult {
-                    if (failure != null) throw failure
-                    Files.delete(dir)
-                    return FileVisitResult.CONTINUE
-                }
-            },
-        )
-    }
+    override fun close() = NoFollowTreeDeletion.delete(directory.toPath())
 }
 
 /**
@@ -183,7 +154,7 @@ internal object PluginCandidateTransaction {
             }
         } finally {
             // Only a directory allocated by this transaction; no live profile.
-            stage.deleteRecursively()
+            NoFollowTreeDeletion.deleteIfPossible(stage.toPath())
         }
     }
 }

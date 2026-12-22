@@ -2,8 +2,10 @@ package com.lagradost.cloudstream3.desktop.init
 
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.classic.spi.IThrowableProxy
+import ch.qos.logback.classic.spi.ThrowableProxy
 import ch.qos.logback.core.LayoutBase
 import com.lagradost.common.logging.LogBuffer
+import com.lagradost.common.logging.SanitizedLogThrowable
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -22,6 +24,11 @@ class PrivateLogLayout : LayoutBase<ILoggingEvent>() {
         val visited = Collections.newSetFromMap(IdentityHashMap<IThrowableProxy, Boolean>())
         fun appendFailure(failure: IThrowableProxy, prefix: String) {
             if (!visited.add(failure)) return
+            val sanitized = (failure as? ThrowableProxy)?.throwable as? SanitizedLogThrowable
+            if (sanitized != null) {
+                append(prefix).appendLine(sanitized.diagnosticTrace)
+                return
+            }
             append(prefix).append(failure.className).appendLine(": [message redacted]")
             failure.stackTraceElementProxyArray?.forEach { frame ->
                 append("\tat ").appendLine(LogBuffer.sanitize(frame.stackTraceElement.toString()))

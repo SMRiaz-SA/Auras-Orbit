@@ -115,11 +115,11 @@ class DetailsComponent(
     componentContext: ComponentContext,
     val config: Config.Details,
 ) : ComponentContext by componentContext {
-    val api: MainAPI? = APIHolder.allProviders.firstOrNull {
-        it.name == config.providerName && it.mainUrl.isNotBlank() && config.url.startsWith(it.mainUrl)
-    } ?: APIHolder.getApiFromNameNull(config.providerName)
+    val api: MainAPI? = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
+        null, config.providerName, config.sourcePluginId, APIHolder.allProviders,
+    )
 
-    val viewModel = instanceKeeper.getOrCreate(key = "Details_${config.url}") {
+    val viewModel = instanceKeeper.getOrCreate(key = "Details_${config.providerName}_${config.sourcePluginId}_${config.url}") {
         if (api != null) {
             DetailsViewModel(
                 provider = api,
@@ -135,7 +135,7 @@ class DetailsComponent(
         } else {
             // Dummy or throw, but UI handles api == null
             DetailsViewModel(
-                provider = APIHolder.allProviders.firstOrNull() ?: object : MainAPI() {
+                provider = object : MainAPI() {
                     override var name = "NONE"
                 },
                 url = config.url,

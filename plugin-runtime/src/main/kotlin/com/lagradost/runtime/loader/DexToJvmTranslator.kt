@@ -67,7 +67,7 @@ object DexToJvmTranslator {
         require(dexFiles.isNotEmpty()) { "The plugin archive contains no DEX files." }
         require(dexFiles.all(File::isFile)) { "One or more extracted DEX files are missing." }
 
-        val workDir = Files.createTempDirectory(outputJar.parentFile.toPath(), "auras-dex-translate-").toFile()
+        val workDir = Files.createTempDirectory(outputJar.parentFile.toPath().toRealPath(), "auras-dex-translate-").toFile()
         val stagedJar = File(workDir, "translated.jar")
         val translatedJars = mutableListOf<File>()
 
@@ -79,7 +79,11 @@ object DexToJvmTranslator {
                 translatedJars += dexJar
             }
 
-            ZipOutputStream(stagedJar.outputStream().buffered()).use { output ->
+            if (translatedJars.size == 1) {
+                // A single translated JAR already contains only class entries.
+                // Avoid inflating and recompressing every entry a second time.
+                Files.move(translatedJars.single().toPath(), stagedJar.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } else ZipOutputStream(stagedJar.outputStream().buffered()).use { output ->
                 val writtenEntries = mutableSetOf<String>()
                 translatedJars.forEach { translatedJar ->
                     ZipFile(translatedJar).use { zip ->
@@ -103,13 +107,13 @@ object DexToJvmTranslator {
             outputJar.delete()
             throw failure
         } finally {
-            workDir.deleteRecursively()
+            NoFollowTreeDeletion.deleteIfPossible(workDir.toPath())
         }
     }
 
     fun translateArchive(sourceArchive: File, outputJar: File) {
         require(sourceArchive.isFile) { "The Android plugin archive does not exist." }
-        val extractionDir = Files.createTempDirectory(outputJar.parentFile.toPath(), "auras-plugin-dex-").toFile()
+        val extractionDir = Files.createTempDirectory(outputJar.parentFile.toPath().toRealPath(), "auras-plugin-dex-").toFile()
         try {
             val dexFiles = ZipFile(sourceArchive).use { zip ->
                 val dexEntries = zip.entries().asSequence()
@@ -133,7 +137,7 @@ object DexToJvmTranslator {
             if (isFatalFailure(failure)) throw failure
             throw failure
         } finally {
-            extractionDir.deleteRecursively()
+            NoFollowTreeDeletion.deleteIfPossible(extractionDir.toPath())
         }
     }
 

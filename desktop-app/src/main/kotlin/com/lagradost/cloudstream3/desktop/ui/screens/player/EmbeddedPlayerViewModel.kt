@@ -1,6 +1,5 @@
 package com.lagradost.cloudstream3.desktop.ui.screens.player
 
-import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
@@ -32,6 +31,18 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+internal fun PlayerPhase.isCurrentSource(url: String): Boolean = when (this) {
+    is PlayerPhase.Probing -> link.url == url
+    is PlayerPhase.Playing -> link.url == url
+    else -> false
+}
+
+internal fun PlayerUiState.acceptsPlaybackAttempt(generation: Long): Boolean =
+    playbackGeneration == generation && (phase is PlayerPhase.Probing || phase is PlayerPhase.Playing)
+
+internal fun PlayerUiState.isCurrentProbe(generation: Long, url: String): Boolean =
+    playbackGeneration == generation && (phase as? PlayerPhase.Probing)?.link?.url == url
+
 class EmbeddedPlayerViewModel(
     private val savePlaybackProgress: SavePlaybackProgress = SavePlaybackProgress(),
 ) : BaseMviViewModel<PlayerUiState, PlayerUiEvent, PlayerUiEffect>(
@@ -53,6 +64,7 @@ class EmbeddedPlayerViewModel(
     private val scrapeAttemptGeneration = AtomicLong(0L)
 
     private val linkRetries = mutableMapOf<String, Int>()
+    @Volatile private var pendingFailureGeneration: Long? = null
     companion object {
         private const val MAX_RETRIES = 2
         private const val STREAM_UPDATE_BATCH_MS = 50L
@@ -222,9 +234,9 @@ class EmbeddedPlayerViewModel(
             is PlayerUiEvent.OnCancelScraping -> cancelScraping()
             is PlayerUiEvent.OnSavePosition -> savePosition(event.history)
             is PlayerUiEvent.OnSelectShader -> selectShader(event.shaderName)
-            is PlayerUiEvent.OnPlaybackError -> handlePlaybackError(event.failedUrl, event.reason)
+            is PlayerUiEvent.OnPlaybackError -> handlePlaybackError(event.generation, event.failedUrl, event.reason)
             is PlayerUiEvent.OnLinkChange -> handleLinkChange(event.url)
-            is PlayerUiEvent.OnPlaybackReady -> handlePlaybackReady()
+            is PlayerUiEvent.OnPlaybackReady -> handlePlaybackReady(event.generation)
             is PlayerUiEvent.OnPlaybackFinished -> handlePlaybackFinished()
             is PlayerUiEvent.OnCancelCountdown -> cancelCountdown()
             is PlayerUiEvent.OnRetryPlayback -> retryPlayback()
@@ -241,8 +253,7 @@ class EmbeddedPlayerViewModel(
                 nextEpisodeError = null,
             )
         }
-        val apiName = currentData.loadResponse?.apiName ?: currentData.history.apiName
-        val provider = com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(apiName)
+        val provider = ProviderOwnership.resolve(currentData)
         val targetEp = currentData.episodes.find { it.data == epId }
         if (provider != null && epId != null) {
             LinkCache.remove(LinkCache.Key(provider, ProfileManager.activeProfileId, currentData.history.showUrl, epId))
@@ -274,14 +285,19 @@ class EmbeddedPlayerViewModel(
         return sortLinks(available, startPositionMs).firstOrNull()
     }
 
+    @Synchronized
     private fun updatePhase(phase: PlayerPhase, newFailedLinks: Map<String, String>? = null) {
         countdownJob?.cancel()
+        val previousPhase = uiState.value.phase
+        val newAttempt = phase is PlayerPhase.Probing && (
+            previousPhase !is PlayerPhase.Probing || previousPhase.link.url != phase.link.url || phase.isRetry
+        )
+        val attemptGeneration = uiState.value.playbackGeneration + if (newAttempt) 1L else 0L
+        if (newAttempt) pendingFailureGeneration = null
 
         // Timeout job is ONLY scheduled when we enter Probing phase.
         if (phase is PlayerPhase.Probing) {
-            val isNewProbing = uiState.value.phase !is PlayerPhase.Probing ||
-                (uiState.value.phase as? PlayerPhase.Probing)?.link?.url != phase.link.url ||
-                phase.isRetry
+            val isNewProbing = newAttempt
             if (isNewProbing) {
                 timeoutJob?.cancel()
                 val timedOutUrl = phase.link.url
@@ -291,10 +307,7 @@ class EmbeddedPlayerViewModel(
                 val timeoutMs = if (isP2p) 35_000L else baseTimeoutMs
                 timeoutJob = viewModelScope.launch {
                     delay(timeoutMs)
-                    if (uiState.value.phase is PlayerPhase.Probing && (uiState.value.phase as? PlayerPhase.Probing)?.link?.url == timedOutUrl) {
-                        AppLogger.w("EmbeddedPlayerViewModel", "Stream connection timed out after ${timeoutMs}ms, advancing to next candidate: ${timedOutUrl.take(80)}")
-                        handlePlaybackError(timedOutUrl, "Connection Timed Out (${timeoutMs / 1000}s)")
-                    }
+                    handleProbeTimeout(attemptGeneration, timedOutUrl, timeoutMs)
                 }
             }
         } else {
@@ -313,14 +326,28 @@ class EmbeddedPlayerViewModel(
                 launchData = newLaunch,
                 // A probing transition is a new native load attempt, including retries
                 // of the same URL. BaseMpvPlayer keys its load effect on this generation.
-                playbackGeneration = playbackGeneration + if (phase is PlayerPhase.Probing) 1L else 0L,
+                playbackGeneration = if (newAttempt) attemptGeneration else playbackGeneration,
                 countdownToNextEpisode = null,
                 failedLinks = newFailedLinks ?: failedLinks,
             )
         }
     }
 
-    private fun handlePlaybackReady() {
+    @Synchronized
+    private fun handleProbeTimeout(generation: Long, url: String, timeoutMs: Long) {
+        if (!uiState.value.isCurrentProbe(generation, url)) return
+        AppLogger.w("EmbeddedPlayerViewModel", "Stream connection timed out after ${timeoutMs}ms, advancing to next candidate: ${url.take(80)}")
+        handlePlaybackError(generation, url, "Connection Timed Out (${timeoutMs / 1000}s)")
+    }
+
+    @Synchronized
+    fun isCurrentAttempt(generation: Long): Boolean {
+        return pendingFailureGeneration != generation && uiState.value.acceptsPlaybackAttempt(generation)
+    }
+
+    @Synchronized
+    private fun handlePlaybackReady(generation: Long) {
+        if (!isCurrentAttempt(generation)) return
         timeoutJob?.cancel()
         val currentPhase = uiState.value.phase
         if (currentPhase is PlayerPhase.Probing && !currentPhase.isInitial) {
@@ -398,8 +425,10 @@ class EmbeddedPlayerViewModel(
         scraper.preScrapeNextEpisode(nextEp, state.launchData)
     }
 
-    private fun handlePlaybackError(failedUrl: String, reason: String) {
+    @Synchronized
+    private fun handlePlaybackError(generation: Long, failedUrl: String, reason: String) {
         val currentState = uiState.value
+        if (!isCurrentAttempt(generation)) return
         val currentPhase = currentState.phase
 
         // If the error arrived for a link that isn't the currently probing/playing link, ignore.
@@ -408,8 +437,8 @@ class EmbeddedPlayerViewModel(
             is PlayerPhase.Playing -> currentPhase.link
             else -> null
         }
-        if (currentLink != null && currentLink.url != failedUrl) {
-            AppLogger.d("EmbeddedPlayerViewModel", "Ignoring error for stale link: $failedUrl (current is ${currentLink.url})")
+        if (currentLink == null || currentLink.url != failedUrl) {
+            AppLogger.d("EmbeddedPlayerViewModel", "Ignoring error for stale link: $failedUrl")
             return
         }
 
@@ -438,6 +467,7 @@ class EmbeddedPlayerViewModel(
         val next = pickBestActiveLink(links, newFailed.keys, startPos)
 
         if (next != null) {
+            pendingFailureGeneration = generation
             val failedLinkName = currentState.launchData?.links?.find { it.url == failedUrl }?.name ?: "Source"
             val nextQual = if (next.quality > 0) " (${com.lagradost.cloudstream3.desktop.player.QualityDataHelper.formatQuality(next.quality)})" else ""
             sendEffect(PlayerUiEffect.ShowToast("$failedLinkName failed ($reason). Falling back to ${next.name}$nextQual..."))
@@ -450,7 +480,11 @@ class EmbeddedPlayerViewModel(
             viewModelScope.launch {
                 // Graceful 500ms breather so the UI can highlight the failed item in red with its reason
                 delay(500)
-                updatePhase(PlayerPhase.Probing(next, uiState.value.isScrapingLinks, isInitial = false), newFailed)
+                synchronized(this@EmbeddedPlayerViewModel) {
+                    if (uiState.value.playbackGeneration == generation && pendingFailureGeneration == generation) {
+                        updatePhase(PlayerPhase.Probing(next, uiState.value.isScrapingLinks, isInitial = false), newFailed)
+                    }
+                }
             }
         } else if (currentState.isScrapingLinks) {
             // Still scraping, wait for scrapers to produce more links.
@@ -493,11 +527,13 @@ class EmbeddedPlayerViewModel(
         }
     }
 
-    private fun handleLinkChange(url: String) {
-        linkRetries.clear()
+    @Synchronized
+    private fun handleLinkChange(url: String): Boolean {
         val currentState = uiState.value
+        if (currentState.phase.isCurrentSource(url)) return false
         val link = currentState.launchData?.links?.find { it.url == url }
         if (link != null) {
+            linkRetries.clear()
             val qualStr = if (link.quality > 0) " (${com.lagradost.cloudstream3.desktop.player.QualityDataHelper.formatQuality(link.quality)})" else ""
             sendEffect(PlayerUiEffect.ShowToast("Switching to ${link.name}$qualStr..."))
             val currentPos = playerState.positionMs.value
@@ -506,8 +542,12 @@ class EmbeddedPlayerViewModel(
                 copy(launchData = launchData?.copy(startPositionMs = startPos))
             }
             updatePhase(PlayerPhase.Probing(link, currentState.isScrapingLinks, isInitial = false), emptyMap())
+            return true
         }
+        return false
     }
+
+    fun selectSource(url: String): Boolean = handleLinkChange(url)
 
     private fun selectShader(shaderName: String) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -560,9 +600,7 @@ class EmbeddedPlayerViewModel(
         }
         // Fast-path: Check EnrichedDetailsCache for immediately available logo, backdrop, or actors
         val showUrl = adjustedData.loadResponse?.url ?: adjustedData.history.showUrl
-        val cacheOwnerName = adjustedData.loadResponse?.apiName ?: adjustedData.history.apiName
-        val cacheOwner = com.lagradost.cloudstream3.APIHolder.apis
-            .filter { it.name == cacheOwnerName }.singleOrNull()
+        val cacheOwner = ProviderOwnership.resolve(adjustedData)
         val cachedState = if (showUrl.isNotBlank() && cacheOwner != null) {
             com.lagradost.cloudstream3.desktop.ui.screens.details.EnrichedDetailsCache.get(cacheOwner, showUrl)
         } else {
@@ -599,10 +637,7 @@ class EmbeddedPlayerViewModel(
                 // 1. Ensure loadResponse is loaded
                 var effectiveResp = currentLaunch.loadResponse
                 if (effectiveResp == null) {
-                    val apiName = currentLaunch.history.apiName
-                    val provider = com.lagradost.cloudstream3.APIHolder.allProviders.firstOrNull {
-                        it.name == apiName && it.mainUrl.isNotBlank() && currentShowUrl.startsWith(it.mainUrl)
-                    } ?: com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(apiName)
+                    val provider = ProviderOwnership.resolve(currentLaunch)
 
                     if (provider != null) {
                         val res = SafePluginInvoker.invokeOrNull(
@@ -691,11 +726,7 @@ class EmbeddedPlayerViewModel(
 
         // Auto-scrape initial episode if links are empty
         if (hydratedData.links.isEmpty() && hydratedData.history.episodeId != null) {
-            val apiName = hydratedData.loadResponse?.apiName ?: hydratedData.history.apiName
-            val showUrl = hydratedData.loadResponse?.url ?: hydratedData.history.showUrl
-            val provider = com.lagradost.cloudstream3.APIHolder.allProviders.firstOrNull {
-                it.name == apiName && it.mainUrl.isNotBlank() && showUrl.startsWith(it.mainUrl)
-            } ?: com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(apiName)
+            val provider = ProviderOwnership.resolve(hydratedData)
             if (provider != null) {
                 val targetEp = provider.newEpisode(hydratedData.history.episodeId!!) {
                     this.name = hydratedData.history.showName
@@ -717,7 +748,7 @@ class EmbeddedPlayerViewModel(
             } else {
                 // Plugin not installed or apiName unknown — can't scrape, can't play.
                 // Surface an error immediately rather than leaving the player on a blank screen.
-                AppLogger.e("EmbeddedPlayerViewModel", "Provider not found for apiName='$apiName'. Cannot scrape links.")
+                AppLogger.e("EmbeddedPlayerViewModel", "Provider missing or ambiguous for this history entry. Cannot scrape links.")
                 sendEffect(PlayerUiEffect.ShowError("Plugin not found — cannot load video."))
                 sendEffect(PlayerUiEffect.ClosePlayer)
             }
@@ -807,8 +838,7 @@ class EmbeddedPlayerViewModel(
             )
         }
 
-        val apiName = currentData.loadResponse?.apiName ?: currentData.history.apiName
-        val provider = APIHolder.getApiFromNameNull(apiName)
+        val provider = ProviderOwnership.resolve(currentData)
 
         if (provider != null) {
             loadLinksJob = viewModelScope.launch(Dispatchers.IO) {

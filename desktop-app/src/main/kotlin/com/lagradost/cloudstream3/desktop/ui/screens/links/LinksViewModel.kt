@@ -85,6 +85,7 @@ class LinksViewModel : BaseMviViewModel<LinksUiState, LinksUiEvent, LinksUiEffec
 
         updateState {
             copy(
+                provider = provider,
                 links = emptyList(),
                 subtitles = emptyList(),
                 isScraping = true,
@@ -247,6 +248,7 @@ class LinksViewModel : BaseMviViewModel<LinksUiState, LinksUiEvent, LinksUiEffec
         } else {
             val initialIndex = state.links.indexOfFirst { it.url == link.url }.coerceAtLeast(0)
             val launchData = com.lagradost.cloudstream3.desktop.ui.VideoLaunchData(
+                provider = state.provider,
                 links = state.links,
                 initialIndex = initialIndex,
                 title = displayTitle,

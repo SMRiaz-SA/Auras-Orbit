@@ -40,4 +40,14 @@ class WatchHistoryKeyTest {
             ),
         )
     }
+    @Test
+    fun providerOwnersHaveDistinctKeysAndLegacyKeysRemainStable() {
+        val url = "https://fixture.invalid/shared"
+        val legacy = WatchHistoryKey.create(7, "StreamPlay", url)
+        val first = WatchHistoryKey.create(7, "StreamPlay", url, sourcePluginId = "first")
+        val second = WatchHistoryKey.create(7, "StreamPlay", url, sourcePluginId = "second")
+        assertNotEquals(first, second)
+        assertNotEquals(legacy, first)
+        assertEquals(legacy, WatchHistoryKey.create(7, "StreamPlay", url, sourcePluginId = null))
+    }
 }

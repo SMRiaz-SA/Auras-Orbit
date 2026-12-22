@@ -270,7 +270,7 @@ object MetadataPipeline {
                     rawUrl = if (isDummy) "dummy_$urlClean" else urlClean,
                     isDummy = isDummy,
                     fetchCast = fetchCast,
-                    directImdbId = activeMatch?.imdbId ?: directImdbId,
+                    directImdbId = directImdbId ?: activeMatch?.imdbId,
                     directTmdbId = activeMatch?.tmdbId ?: directTmdbId,
                 )
 

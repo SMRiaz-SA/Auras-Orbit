@@ -13,6 +13,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 
+internal fun acceptsTvMazeIdentity(
+    directImdbId: String?,
+    candidateImdbId: String?,
+    expectedYear: Int?,
+    candidateYear: Int?,
+): Boolean {
+    if (!directImdbId.isNullOrBlank() && !directImdbId.equals(candidateImdbId, ignoreCase = true)) return false
+    return expectedYear == null || candidateYear == null || kotlin.math.abs(expectedYear - candidateYear) <= 1
+}
+
 /**
  * Universal TVmaze Metadata Provider.
  * Delivers zero-key, high-speed enrichment for Western TV series, cartoons, and documentaries.
@@ -166,12 +176,15 @@ object TvMazeMetadataProvider : MetadataProvider {
                     if (cand != null) {
                         val candName = cand.name ?: ""
                         val candYear = cand.premiered?.substringBefore("-")?.toIntOrNull()
-                        if (StringUtils.isTitleMatch(cleanName, candName, targetYear, candYear, isTv = true)) {
+                        if (acceptsTvMazeIdentity(null, cand.externals?.imdb, targetYear, candYear) &&
+                            StringUtils.isTitleMatch(cleanName, candName, targetYear, candYear, isTv = true)) {
                             show = cand
                         } else {
                             show = null
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {}
 
                 // 2. Multi-search fallback if single search missed or rejected
@@ -189,6 +202,7 @@ object TvMazeMetadataProvider : MetadataProvider {
                             val candName = candShow.name ?: continue
                             val candYear = candShow.premiered?.substringBefore("-")?.toIntOrNull()
 
+                            if (!acceptsTvMazeIdentity(null, candShow.externals?.imdb, targetYear, candYear)) continue
                             if (!StringUtils.isTitleMatch(cleanName, candName, targetYear, candYear, isTv = true)) {
                                 continue
                             }
@@ -265,22 +279,29 @@ object TvMazeMetadataProvider : MetadataProvider {
                 var showData = match?.rawData as? TvMazeShow
 
                 val imdb = context.directImdbId ?: match?.imdbId
+                fun accepts(show: TvMazeShow): Boolean = acceptsTvMazeIdentity(
+                    imdb, show.externals?.imdb, loaded.year, show.premiered?.substringBefore("-")?.toIntOrNull(),
+                )
+                if (showData != null && !accepts(showData)) showData = null
                 if (!imdb.isNullOrBlank()) {
                     if (showData == null || showData.embedded == null) {
                         try {
                             val lookupUrl = "$TVMAZE_API_URL/lookup/shows?imdb=$imdb"
                             val res = app.get(lookupUrl, timeout = 4000L).text
                             val partial = tryParseJson<TvMazeShow>(res)
-                            if (partial != null) {
+                            if (partial != null && accepts(partial)) {
                                 val fullUrl = "$TVMAZE_API_URL/shows/${partial.id}?embed[]=episodes&embed[]=cast&embed[]=nextepisode"
                                 val fullRes = app.get(fullUrl, timeout = 4000L).text
-                                showData = tryParseJson<TvMazeShow>(fullRes) ?: partial
+                                val full = tryParseJson<TvMazeShow>(fullRes) ?: partial
+                                if (accepts(full)) showData = full
                             }
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (_: Exception) {}
                     }
                 } else if (showData == null) {
                     val resolved = resolve(loaded.name, loaded.year, loaded.type, context.rawUrl)
-                    showData = resolved?.rawData as? TvMazeShow
+                    showData = (resolved?.rawData as? TvMazeShow)?.takeIf { accepts(it) }
                 }
 
                 if (showData == null) return@withContext false
@@ -299,6 +320,8 @@ object TvMazeMetadataProvider : MetadataProvider {
                             tvmazeBackdrop = imgList.firstOrNull { it.type.equals("background", ignoreCase = true) }?.resolutions?.original?.url
                             tvmazeLogo = imgList.firstOrNull { it.type.equals("typography", ignoreCase = true) }?.resolutions?.original?.url
                         }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {}
                 }
 
@@ -433,7 +456,7 @@ object TvMazeMetadataProvider : MetadataProvider {
                                             val parsed = java.time.LocalDate.parse(dateStr.take(10))
                                             val now = java.time.LocalDate.now(java.time.ZoneOffset.UTC)
                                             parsed.isAfter(now)
-                                        } catch (_: Exception) {
+                                        } catch (_: java.time.format.DateTimeParseException) {
                                             false
                                         }
                                     } ?: false

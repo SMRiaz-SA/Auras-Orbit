@@ -21,6 +21,14 @@ import static org.junit.Assert.*;
 @RunWith(AndroidJUnit4.class)
 public final class TvDirectionalFocusInstrumentationTest {
     @Test public void nestedRailHeadingIsReachableAndReturnsToTheSameCard() throws Exception {
+        verifyNestedRailDirection(false);
+    }
+
+    @Test public void rtlRailAndSidebarNavigateInBothDirections() throws Exception {
+        verifyNestedRailDirection(true);
+    }
+
+    private void verifyNestedRailDirection(boolean rtl) throws Exception {
         Instrumentation i = InstrumentationRegistry.getInstrumentation();
         assertTrue("isolated TV test application required",
                 java.util.Arrays.asList("com.auras.orbit.meta", "com.auras.orbit.queuerender")
@@ -34,6 +42,7 @@ public final class TvDirectionalFocusInstrumentationTest {
             TvDirectionalFocusController controller = (TvDirectionalFocusController) field.get(activity);
             i.runOnMainSync(() -> {
                 LinearLayout root = new LinearLayout(activity);
+                root.setLayoutDirection(rtl ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR);
                 LinearLayout sidebar = new LinearLayout(activity);
                 Button nav = new Button(activity);
                 nav.setTag("nav");
@@ -86,6 +95,12 @@ public final class TvDirectionalFocusInstrumentationTest {
             awaitFocus(i, activity, "card_1");
             press(i, activity, KeyEvent.KEYCODE_DPAD_UP, "view_all");
             press(i, activity, KeyEvent.KEYCODE_DPAD_DOWN, "card_1");
+            int start = rtl ? KeyEvent.KEYCODE_DPAD_RIGHT : KeyEvent.KEYCODE_DPAD_LEFT;
+            int end = rtl ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT;
+            press(i, activity, start, "card_0");
+            press(i, activity, start, "nav");
+            press(i, activity, end, "card_0");
+            press(i, activity, end, "card_1");
         } finally {
             i.runOnMainSync(activity::finish);
         }

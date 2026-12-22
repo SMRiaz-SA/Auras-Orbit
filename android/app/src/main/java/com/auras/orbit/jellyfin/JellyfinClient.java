@@ -57,7 +57,7 @@ public final class JellyfinClient implements AutoCloseable {
         workers = new BoundedFutureExecutor("orbit-jellyfin-io", 3, 64);
     }
 
-    /** Authenticates only to the user-entered HTTP(S) server URL. The password is not retained. */
+    /** Authenticates to the configured HTTPS server or a literal loopback HTTP address. */
     public Future<Connection> authenticate(String serverUrl, String username, String password) {
         return submit(() -> authenticateBlocking(serverUrl, username, password));
     }
@@ -282,7 +282,14 @@ public final class JellyfinClient implements AutoCloseable {
             String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(java.util.Locale.ROOT);
             if (!("http".equals(scheme) || "https".equals(scheme)) || isBlank(uri.getHost())
                     || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null) {
-                throw new IOException("Use a server URL with HTTP or HTTPS and no embedded credentials or query.");
+                throw new IOException("Use an HTTPS server URL with no embedded credentials or query.");
+            }
+            // Never resolve hostnames to decide whether cleartext is safe. DNS can change between
+            // validation and connection. Permit only the literal loopback addresses used by tests.
+            String host = uri.getHost();
+            boolean loopback = "127.0.0.1".equals(host) || "[::1]".equals(host) || "::1".equals(host);
+            if ("http".equals(scheme) && !loopback) {
+                throw new IOException("Use HTTPS for Jellyfin sign-in and playback. HTTP is only allowed for literal loopback addresses.");
             }
             int port = uri.getPort();
             if (port == 0 || port > 65535) throw new IOException("The Jellyfin server port is invalid.");

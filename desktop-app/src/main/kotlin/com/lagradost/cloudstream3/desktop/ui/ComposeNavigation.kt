@@ -57,6 +57,7 @@ data class VideoLaunchData(
     val enrichedLogoUrl: String? = null,
     val enrichedBackdropUrl: String? = null,
     val enrichedActors: List<com.lagradost.cloudstream3.ActorData>? = null,
+    val provider: com.lagradost.cloudstream3.MainAPI? = null,
 )
 
 val LocalVideoPlayer = androidx.compose.runtime.staticCompositionLocalOf<(VideoLaunchData?) -> Unit> { { } }
@@ -535,7 +536,9 @@ fun CloudstreamApp(rootComponent: RootComponent) {
                                                         )
                                                     }
                                                     is RootComponent.Child.CategoryGrid -> {
-                                                        val api = com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(child.component.providerName)
+                                                        val api = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
+                                                            null, child.component.providerName, null, com.lagradost.cloudstream3.APIHolder.allProviders,
+                                                        )
                                                         if (api != null) {
                                                             val content = com.lagradost.cloudstream3.desktop.ui.screens.CategoryGridCache.getContent(child.component.providerName, child.component.title)
                                                                 ?: com.lagradost.cloudstream3.desktop.ui.screens.CategoryGridContent(emptyList())

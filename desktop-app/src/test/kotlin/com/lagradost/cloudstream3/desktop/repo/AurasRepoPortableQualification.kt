@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.desktop.repo
 
 import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.desktop.init.initPlugins
 import com.lagradost.cloudstream3.desktop.pluginworker.WorkerBackedMainAPI
 import com.lagradost.common.platform.PlatformPaths
@@ -46,14 +47,18 @@ object AurasRepoPortableQualification {
                 manager.initialize()
                 check(manager.getSavedRepositories().isEmpty())
                 initPlugins()
+                val repoStart = System.nanoTime()
                 checkNotNull(
                     manager.addRepositoryFromInput(
                         "https://raw.githubusercontent.com/SMRiaz-SA/Auras-Orbit-Extensions/builds/repo.json",
                     ),
                 ) { "Repository addition failed" }
+                val repositoryMs = (System.nanoTime() - repoStart) / 1_000_000
                 val (repositoryName, plugin) = manager.getAllPlugins()
                     .single { it.second.internalName == "StreamplayForAuras" }
+                val installStart = System.nanoTime()
                 val installed = checkNotNull(manager.installCandidate(repositoryName, plugin, null)) { "Install failed" }
+                val installMs = (System.nanoTime() - installStart) / 1_000_000
                 try {
                     PluginFileUtils.requireCandidateIdentity(installed, plugin.internalName)
                     check(installed.canonicalFile.toPath().startsWith(PlatformPaths.extensionsDir.canonicalFile.toPath()))
@@ -61,10 +66,33 @@ object AurasRepoPortableQualification {
                     val providers = APIHolder.allProviders.filterIsInstance<WorkerBackedMainAPI>()
                         .filter { it.sourcePlugin?.let(::File)?.canonicalFile == installed.canonicalFile }
                     check(providers.isNotEmpty()) { "No worker-backed provider registered" }
+                    val liveReport = StringBuilder()
+                    liveReport.appendLine("RepositoryMs: $repositoryMs")
+                    liveReport.appendLine("InstallMs: $installMs")
+                    if (System.getenv("AURAS_LIVE_CATALOGUE") == "1") {
+                        val provider = providers.first { it.hasMainPage && it.mainPage.isNotEmpty() }
+                        val page = provider.mainPage.first()
+                        val start = System.nanoTime()
+                        val home = checkNotNull(provider.getMainPage(1, MainPageRequest(page.name, page.data, page.horizontalImages)))
+                        val items = home.items.flatMap { it.list }
+                        check(items.isNotEmpty()) { "Live catalogue empty" }
+                        liveReport.appendLine("HomeMs: ${(System.nanoTime() - start) / 1_000_000}")
+                        liveReport.appendLine("HomeRows: ${home.items.size}")
+                        liveReport.appendLine("HomeItems: ${items.size}")
+                        val searchStart = System.nanoTime()
+                        val hits = checkNotNull(provider.search(items.first().name, 1)).items
+                        check(hits.isNotEmpty()) { "Live search empty" }
+                        liveReport.appendLine("SearchMs: ${(System.nanoTime() - searchStart) / 1_000_000}")
+                        liveReport.appendLine("SearchItems: ${hits.size}")
+                        val detailStart = System.nanoTime()
+                        checkNotNull(provider.load(items.first().url)) { "Live details empty" }
+                        liveReport.appendLine("DetailsMs: ${(System.nanoTime() - detailStart) / 1_000_000}")
+                        liveReport.appendLine("LiveCatalogue: PASS")
+                    }
                     profile.resolve("qualification-result.txt").writeText(
                         "PASS\nRepository: $repositoryName\nIdentity: ${plugin.internalName}\nVersion: ${plugin.version}\n" +
                             "Archive: $installed\nSHA-256: ${PluginFileUtils.sha256(installed)}\n" +
-                            "Providers: ${providers.joinToString { it.name }}\n",
+                            "Providers: ${providers.joinToString { it.name }}\n" + liveReport,
                     )
                 } finally {
                     ExtensionLoader.unloadPlugin(installed.absolutePath)

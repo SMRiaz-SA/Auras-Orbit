@@ -4,6 +4,50 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
+Local stabilization candidate 1.0.0.35 (not published).
+
+- Windows: preserve caller cancellation during browser requests and prevent unrelated hosts from activating a pending browser session.
+- Windows: retire replaced pending browser sessions without closing promoted sessions.
+- Windows: retry torrent retirement safely and normalize mixed-case magnet links.
+- Windows: clean download staging without following directory links.
+
+- Windows: retry failed torrent cleanup without interrupting another stream.
+- Windows: keep local download paths and titles out of diagnostic logs.
+- Windows: retain the correct plugin owner when selecting providers with identical names.
+
+- Windows: prevent TVmaze from applying metadata for a conflicting IMDb title or premiere year.
+- Windows: avoid accessing the native window peer after fullscreen disposal.
+- Windows: bind browser debugging to protected temporary profiles and verify the launched browser identity.
+- Windows: prevent WebView warmup from starting after shutdown.
+
+- Windows: apply provider overrides from their descriptors without starting every plugin worker again during startup.
+- Windows: retire independent plugin workers concurrently during application shutdown.
+
+- Android: require encrypted transport for Jellyfin credentials and playback except on literal loopback addresses.
+- Windows: redact private network URLs from download, browser and plugin diagnostics, and retain ownership of replacement browser sessions.
+
+- Windows: keep the player source picker synchronized with current playback links when the WebView becomes ready.
+
+- Windows: load the player and WebView libraries from bundled locations only.
+- Windows: prevent requests from retaining workers during retirement.
+- Windows: bound release metadata and executable downloads before verification.
+
+- Windows: support application information and lifecycle callback types used by additional community extensions.
+
+- Windows: wait for advancing playback before reporting readiness and recover from premature stream endings.
+- Windows: validate the pinned MPV library before packaging.
+- Windows: avoid recompressing single-DEX plugin conversions during installation.
+- Windows: prevent plugin cleanup and removal from following directory links or junctions outside the intended folders.
+- Windows: defer factory reset until the application exits and prevent other instances from accessing data during reset.
+- Android: validate update download size and digest before syncing the installer session.
+- Android: coalesce update notifications, reject duplicate progress and avoid redundant installer reconciliation while downloading.
+- Android: use one reconciled update UI snapshot and recover worker startup failure.
+- Android: signal shared Stremio extraction subscribers on progress, completion and cancellation instead of polling every 50 ms.
+- Android: bound repeated remote VOD HTTP failures, detect stuck playback and measure source recovery without logging stream URLs.
+- Android TV: respect logical rail and sidebar directions in right-to-left layouts.
+- Android: reject duplicate and stale installer callbacks and abandon sessions with missing confirmation.
+- Documentation: reconcile Android download links with published 1.0.0.34.
+
 ## [1.0.0.34](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.34) — 2026-12-20
 
 - Android: improve update-state persistence responsiveness and refresh supporting libraries.

@@ -11,6 +11,25 @@ import kotlin.test.assertTrue
 
 class DatabaseMigrationTest {
     @Test
+    fun versionFiveHistoryMigratesAndPersistsSourceIdentity() {
+        val file = Files.createTempDirectory("auras-source-migration").resolve("v5.db").toFile()
+        createVersionedHistoryDatabase(file, 5, "fixture://one")
+        DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}").use { connection ->
+            connection.createStatement().use { it.execute("ALTER TABLE WatchHistory DROP COLUMN sourcePluginId") }
+        }
+        val database = DatabaseFactory.open(file)
+        val row = database.cloudstreamDBQueries.selectAllWatchHistory().executeAsOne()
+        assertEquals(null, row.sourcePluginId)
+        database.cloudstreamDBQueries.insertWatchHistory(
+            row.parentId, row.episodeId, row.showName, row.showUrl, row.apiName,
+            row.posterUrl, row.episodeThumbnailUrl, row.screenshotUrl, row.episode,
+            row.season, row.position, row.duration, row.updateTime, row.episodeName,
+            row.episodeDescription, "fixture-source",
+        )
+        assertEquals("fixture-source", database.cloudstreamDBQueries.selectAllWatchHistory().executeAsOne().sourcePluginId)
+    }
+
+    @Test
     fun legacyBookmarkSchemaPreservesRowsAndCreatesBackup() {
         val directory = Files.createTempDirectory("auras-migration").toFile()
         val file = directory.resolve("legacy.db")
@@ -24,12 +43,12 @@ class DatabaseMigrationTest {
         val saved = database.cloudstreamDBQueries.selectAllBookmarks().executeAsOne()
         assertEquals("Saved title", saved.name)
         assertEquals(0L, saved.watchType)
-        assertTrue(directory.listFiles().orEmpty().any { it.name.startsWith("legacy.db.before-v5-") })
+        assertTrue(directory.listFiles().orEmpty().any { it.name.startsWith("legacy.db.before-v6-") })
         DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}").use { connection ->
             connection.createStatement().use { statement ->
                 statement.executeQuery("PRAGMA user_version").use { result ->
                     result.next()
-                    assertEquals(5, result.getInt(1))
+                    assertEquals(6, result.getInt(1))
                 }
             }
         }
@@ -69,13 +88,13 @@ class DatabaseMigrationTest {
             assertEquals(setOf(firstUrl, secondUrl), rows.map { it.showUrl }.toSet())
             assertEquals(2, rows.map { it.parentId }.toSet().size)
             assertTrue(rows.all { it.parentId.startsWith("p42_") })
-            assertNotNull(directory.listFiles().orEmpty().find { it.name.startsWith("v$version.db.before-v5-") })
+            assertNotNull(directory.listFiles().orEmpty().find { it.name.startsWith("v$version.db.before-v6-") })
 
             DriverManager.getConnection("jdbc:sqlite:${file.absolutePath}").use { connection ->
                 connection.createStatement().use { statement ->
                     statement.executeQuery("PRAGMA user_version").use { result ->
                         result.next()
-                        assertEquals(5, result.getInt(1))
+                        assertEquals(6, result.getInt(1))
                     }
                     statement.executeQuery("SELECT COUNT(*) FROM EpisodeWatchMarks").use { result ->
                         result.next()
@@ -115,7 +134,7 @@ class DatabaseMigrationTest {
                 }
             }
         }
-        assertNotNull(directory.listFiles().orEmpty().find { it.name.startsWith("rollback.db.before-v5-") })
+        assertNotNull(directory.listFiles().orEmpty().find { it.name.startsWith("rollback.db.before-v6-") })
     }
 
     private fun createVersionedHistoryDatabase(

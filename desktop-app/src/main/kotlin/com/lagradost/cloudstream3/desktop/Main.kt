@@ -58,6 +58,11 @@ import java.awt.Toolkit
  * Single unified entry point for Auras Orbit.
  */
 fun main(args: Array<String> = emptyArray()) {
+    if (args.firstOrNull() == com.lagradost.cloudstream3.desktop.reset.FactoryResetWorker.MODE) {
+        val complete = com.lagradost.cloudstream3.desktop.reset.FactoryResetWorker.run(args.drop(1).toTypedArray())
+        kotlin.system.exitProcess(if (complete) 0 else 1)
+    }
+
     if (args.firstOrNull() == "--auras-dex-conversion-worker") {
         com.lagradost.runtime.loader.DexConversionWorker.main(args.drop(1).toTypedArray())
         return
@@ -68,6 +73,19 @@ fun main(args: Array<String> = emptyArray()) {
         // Worker RPC and owned browser cleanup are finished. Do not let
         // abandoned plugin-owned non-daemon threads hold the child alive.
         kotlin.system.exitProcess(0)
+    }
+
+    try {
+        com.lagradost.cloudstream3.desktop.reset.AppDataLifecycle.enterApplication()?.let { warning ->
+            javax.swing.JOptionPane.showMessageDialog(null, warning, "Auras Orbit", javax.swing.JOptionPane.WARNING_MESSAGE)
+        }
+    } catch (failure: Exception) {
+        val message = failure.message ?: "Application data is unavailable"
+        System.err.println(message)
+        runCatching {
+            javax.swing.JOptionPane.showMessageDialog(null, message, "Auras Orbit", javax.swing.JOptionPane.ERROR_MESSAGE)
+        }
+        kotlin.system.exitProcess(1)
     }
 
     System.setProperty("auras.logs.dir", PlatformPaths.logsDir.absolutePath.replace('\\', '/'))

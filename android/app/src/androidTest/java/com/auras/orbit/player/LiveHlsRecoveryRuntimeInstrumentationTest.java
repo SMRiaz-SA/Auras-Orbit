@@ -8,6 +8,8 @@ import android.os.SystemClock;
 import android.widget.TextView;
 
 import androidx.media3.common.Player;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.util.StuckPlayerException;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
@@ -29,7 +31,8 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -176,18 +179,270 @@ public final class LiveHlsRecoveryRuntimeInstrumentationTest {
                 + " pendingRetryCancelled=true requestsAfterExit=" + requestsAfterExit);
     }
 
+    @Test public void slowVodManifestRemainsPlayable() throws Exception {
+        fixture.vodManifestDelayMs = 5_000L;
+        long begin = SystemClock.elapsedRealtime();
+        playerActivity = startPlayer(false);
+        await("slow but progressing VOD starts", () -> observer.startedCount.get() > 0, 30_000L);
+        assertEquals("slow source remains selected", "vod-hls-fixture", currentSourceId(playerActivity));
+        assertEquals("slow manifest is not retried", 1, fixture.playlistRequests());
+        assertEquals(0, observer.errorCount.get());
+        System.out.println("VOD_SLOW_MANIFEST_PASS elapsed_ms=" + (SystemClock.elapsedRealtime() - begin));
+    }
+
+    @Test public void permanentVodManifestErrorsAreNotRetried() throws Exception {
+        verifyVodManifestFailures(new int[]{401, 403, 404, 410}, 1);
+    }
+
+    @Test public void transientVodManifestErrorsHaveTwoRetries() throws Exception {
+        verifyVodManifestFailures(new int[]{500, 502, 503, 504}, 3);
+    }
+
+    @Test public void finishingVodPlayerCancelsDelayedManifest() throws Exception {
+        fixture.vodManifestGate = new CountDownLatch(1);
+        playerActivity = startPlayer(false);
+        await("delayed manifest request arrives", () -> fixture.playlistRequests() == 1, 10_000L);
+        finishPlayer(playerActivity);
+        await("player is destroyed", () -> playerActivity.isDestroyed(), 10_000L);
+        fixture.vodManifestGate.countDown();
+        SystemClock.sleep(6_000L);
+        assertEquals("no repeated manifest requests after cancellation", 1, fixture.playlistRequests());
+        assertEquals("cancelled source never requests video segments", 0, fixture.segmentRequests());
+        assertEquals("cancelled source never starts playback", 0, observer.startedCount.get());
+        System.out.println("VOD_DELAYED_MANIFEST_CANCEL_PASS");
+    }
+
+    @Test public void pausedReadySwitchAndFinishCancelsOldSource() throws Exception {
+        playerActivity = startPlayer(false);
+        await("initial playback starts", () -> observer.startedCount.get() > 0, 15_000L);
+        Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        instrumentation.runOnMainSync(() -> ((Player) objectField(playerActivity, "player")).pause());
+        await("paused source is ready", () -> {
+            AtomicReference<Boolean> ready = new AtomicReference<>(false);
+            instrumentation.runOnMainSync(() -> {
+                Player player = (Player) objectField(playerActivity, "player");
+                ready.set(player.getPlaybackState() == Player.STATE_READY && !player.getPlayWhenReady());
+            });
+            return ready.get();
+        }, 5_000L);
+        long position = currentPositionMs(playerActivity);
+        SystemClock.sleep(1_000L);
+        assertEquals("paused READY position is stable", position, currentPositionMs(playerActivity));
+        PlaybackRequest.Source alternate = new PlaybackRequest.Source("stalled-hls-fixture",
+                "Stalled synthetic HLS", fixture.stalledPlaylistUri(), "application/x-mpegurl",
+                Collections.emptyMap(), Collections.emptyList());
+        instrumentation.runOnMainSync(() -> {
+            try {
+                java.lang.reflect.Method prepare = OrbitPlayerActivity.class.getDeclaredMethod(
+                        "prepareManualSourceSelection", PlaybackRequest.Source.class);
+                java.lang.reflect.Method load = OrbitPlayerActivity.class.getDeclaredMethod(
+                        "loadSource", PlaybackRequest.Source.class, long.class, boolean.class);
+                prepare.setAccessible(true);
+                load.setAccessible(true);
+                prepare.invoke(playerActivity, alternate);
+                load.invoke(playerActivity, alternate, position, true);
+            } catch (ReflectiveOperationException error) {
+                throw new AssertionError(error);
+            }
+        });
+        await("alternate source selected", () -> "stalled-hls-fixture".equals(
+                currentSourceId(playerActivity)), 5_000L);
+        await("alternate source begins loading", () -> fixture.stalledSegmentRequests.get() > 0,
+                10_000L);
+        finishPlayer(playerActivity);
+        await("player destroyed", () -> playerActivity.isDestroyed(), 10_000L);
+        int requests = fixture.totalRequests();
+        SystemClock.sleep(2_000L);
+        assertEquals("no requests after finish", requests, fixture.totalRequests());
+        assertEquals("no terminal error from cancelled source", 0, observer.errorCount.get());
+        System.out.println("VOD_PAUSED_READY_SWITCH_CANCEL_PASS");
+    }
+
+    @Test public void pausedVodDoesNotTriggerStuckPlayingRecovery() throws Exception {
+        playerActivity = startPlayer(false);
+        await("playback started", () -> observer.startedCount.get() > 0, 15_000L);
+        AtomicReference<Long> pausedPosition = new AtomicReference<>();
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            Player player = (Player) objectField(playerActivity, "player");
+            player.pause();
+        });
+        AtomicInteger stableSamples = new AtomicInteger();
+        await("paused playback position stabilizes", () -> {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+                Player player = (Player) objectField(playerActivity, "player");
+                long position = player.getCurrentPosition();
+                Long previous = pausedPosition.getAndSet(position);
+                if (!player.getPlayWhenReady() && player.getPlaybackState() == Player.STATE_READY
+                        && previous != null && previous == position) {
+                    stableSamples.incrementAndGet();
+                } else {
+                    stableSamples.set(0);
+                }
+            });
+            return stableSamples.get() >= 3;
+        }, 5_000L);
+        SystemClock.sleep(PlaybackRecoveryPolicy.NATIVE_PLAYING_LIMIT_MS + 5_000L);
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            Player player = (Player) objectField(playerActivity, "player");
+            long endPosition = player.getCurrentPosition();
+            System.out.println("VOD_PAUSE_STALL_GUARD positionsMs=" + pausedPosition.get() + "," + endPosition
+                    + " playWhenReady=" + player.getPlayWhenReady() + " state=" + player.getPlaybackState());
+            assertFalse("explicit pause persists", player.getPlayWhenReady());
+            assertEquals(Player.STATE_READY, player.getPlaybackState());
+            assertEquals("paused source unchanged", "vod-hls-fixture", currentSourceId(playerActivity));
+            assertTrue("paused position retained", Math.abs(endPosition - pausedPosition.get()) < 250L);
+            assertEquals(0, observer.errorCount.get());
+            assertFalse(booleanField(playerActivity, "lastSourceFailed"));
+            player.play();
+        });
+        await("paused media resumes", () -> currentPositionMs(playerActivity) > pausedPosition.get() + 150L, 5_000L);
+        System.out.println("VOD_PAUSE_STALL_GUARD_PASS");
+    }
+
+    @Test public void activeVodStallRecoversToHealthySource() throws Exception {
+        fixture.healthyStallPrefixSegments = 8;
+        playerActivity = startPlayer(false, true);
+        await("initial playable prefix starts", () -> observer.startedCount.get() > 0
+                && currentPositionMs(playerActivity) > 100L, 15_000L);
+        await("later segment stalls", () -> fixture.stalledSegmentRequests.get() > 0, 10_000L);
+        AtomicReference<StuckPlayerException> nativeError = new AtomicReference<>();
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            Player player = (Player) objectField(playerActivity, "player");
+            player.addListener(new Player.Listener() {
+                @Override public void onPlayerError(PlaybackException error) {
+                    Throwable cause = error;
+                    for (int depth = 0; cause != null && depth < 16; depth++, cause = cause.getCause()) {
+                        if (cause instanceof StuckPlayerException) {
+                            nativeError.set((StuckPlayerException) cause);
+                            break;
+                        }
+                    }
+                }
+            });
+        });
+        await("active playback enters buffering", () -> {
+            AtomicReference<Integer> state = new AtomicReference<>();
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() ->
+                    state.set(((Player) objectField(playerActivity, "player")).getPlaybackState()));
+            return state.get() == Player.STATE_BUFFERING;
+        }, 10_000L);
+        long buffering = SystemClock.elapsedRealtime();
+        await("native active-stream stall error", () -> nativeError.get() != null,
+                PlaybackRecoveryPolicy.NATIVE_BUFFERING_LIMIT_MS + 20_000L);
+        assertEquals(StuckPlayerException.STUCK_BUFFERING_NO_PROGRESS, nativeError.get().stuckType);
+        // The observer reports Started once per queued item, not once per source.
+        // Prove the fallback itself is playing through the actual native player.
+        await("working fallback starts", () -> {
+            AtomicReference<Boolean> playing = new AtomicReference<>(false);
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+                Player player = (Player) objectField(playerActivity, "player");
+                playing.set("vod-hls-fixture".equals(currentSourceId(playerActivity))
+                        && player.isPlaying() && player.getPlaybackState() == Player.STATE_READY);
+            });
+            return playing.get();
+        }, 15_000L);
+        assertEquals("one logical item start", 1, observer.startedCount.get());
+        assertEquals("vod-hls-fixture", currentSourceId(playerActivity));
+        assertEquals(1, fixture.stalledSegmentRequests.get());
+        System.out.println("VOD_ACTIVE_STALL_PASS elapsedMs=" + (SystemClock.elapsedRealtime() - buffering));
+    }
+
+    @Test public void nativeStuckBufferingDetectorRecoversToHealthySource() throws Exception {
+        long begin = SystemClock.elapsedRealtime();
+        playerActivity = startPlayer(false, true);
+        await("trickling segment request", () -> fixture.stalledSegmentRequests.get() > 0, 10_000L);
+        AtomicReference<StuckPlayerException> nativeError = new AtomicReference<>();
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            Player player = (Player) objectField(playerActivity, "player");
+            assertNotNull(player);
+            assertEquals(Player.STATE_BUFFERING, player.getPlaybackState());
+            player.addListener(new Player.Listener() {
+                @Override public void onPlayerError(PlaybackException error) {
+                    Throwable cause = error;
+                    for (int depth = 0; cause != null && depth < 16; depth++, cause = cause.getCause()) {
+                        if (cause instanceof StuckPlayerException) {
+                            nativeError.set((StuckPlayerException) cause);
+                            break;
+                        }
+                    }
+                }
+            });
+        });
+        await("native no-progress buffering error", () -> nativeError.get() != null,
+                PlaybackRecoveryPolicy.NATIVE_BUFFERING_LIMIT_MS + 20_000L);
+        StuckPlayerException stuck = nativeError.get();
+        assertEquals(StuckPlayerException.STUCK_BUFFERING_NO_PROGRESS, stuck.stuckType);
+        assertEquals(PlaybackRecoveryPolicy.NATIVE_BUFFERING_LIMIT_MS, stuck.timeoutMs);
+        long detectedMs = SystemClock.elapsedRealtime() - begin;
+        await("healthy fallback begins playback", () -> observer.startedCount.get() > 0, 15_000L);
+        AtomicReference<String> activeSource = new AtomicReference<>();
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+            activeSource.set(currentSourceId(playerActivity));
+            assertTrue(((java.util.Set<?>) objectField(playerActivity, "failedSourceIds"))
+                    .contains("stalled-hls-fixture"));
+        });
+        assertEquals("vod-hls-fixture", activeSource.get());
+        assertEquals("no repeated attempts at the stalled segment", 1, fixture.stalledSegmentRequests.get());
+        assertTrue("native timeout must not fire prematurely",
+                detectedMs >= PlaybackRecoveryPolicy.NATIVE_BUFFERING_LIMIT_MS - 1000L);
+        assertTrue(fixture.successfulSegments() > 0);
+        System.out.println("VOD_NATIVE_STALL_PASS detectedMs=" + detectedMs
+                + " totalMs=" + (SystemClock.elapsedRealtime() - begin)
+                + " nativeTimeoutMs=" + stuck.timeoutMs + " type=" + stuck.stuckType);
+    }
+
+    private void verifyVodManifestFailures(int[] statuses, int expectedRequests) throws Exception {
+        for (int index = 0; index < statuses.length; index++) {
+            if (index > 0) {
+                finishPlayer(playerActivity);
+                await("prior player destroyed", () -> playerActivity.isDestroyed(), 10_000L);
+                OrbitPlayerActivity.unregisterPlaybackObserver(observerKey);
+                fixture.close();
+                fixture = new LiveHlsFixtureServer(testContext);
+            }
+            int status = statuses[index];
+            fixture.vodManifestStatus = status;
+            long begin = SystemClock.elapsedRealtime();
+            playerActivity = startPlayer(false);
+            await("VOD terminal HTTP " + status, () -> observer.errorCount.get() > 0
+                    && statusText(playerActivity).contains("No playable links available"), 30_000L);
+            assertEquals("request budget for HTTP " + status, expectedRequests, fixture.playlistRequests());
+            SystemClock.sleep(300L);
+            assertEquals("no retry after terminal HTTP " + status, expectedRequests, fixture.playlistRequests());
+            assertEquals(0, observer.startedCount.get());
+            System.out.println("VOD_HTTP_POLICY_PASS status=" + status + " requests="
+                    + fixture.playlistRequests() + " elapsed_ms=" + (SystemClock.elapsedRealtime() - begin));
+        }
+    }
+
     private OrbitPlayerActivity startLivePlayer() throws Exception {
+        return startPlayer(true);
+    }
+
+    private OrbitPlayerActivity startPlayer(boolean live) throws Exception {
+        return startPlayer(live, false);
+    }
+
+    private OrbitPlayerActivity startPlayer(boolean live, boolean stalled) throws Exception {
         observer = new TestPlaybackObserver();
         observerKey = OrbitPlayerActivity.registerPlaybackObserver(observer);
-        PlaybackRequest.Source source = new PlaybackRequest.Source("live-hls-fixture",
-                "Synthetic live HLS", fixture.playlistUri(),
+        PlaybackRequest.Source source = new PlaybackRequest.Source(live ? "live-hls-fixture" : "vod-hls-fixture",
+                "Synthetic HLS", live ? fixture.playlistUri() : fixture.vodPlaylistUri(),
                 "application/x-mpegurl", Collections.emptyMap(), Collections.emptyList());
         PlaybackRequest.MediaMetadata media = new PlaybackRequest.MediaMetadata(
-                "live-fixture-item", "runtime-fixture", "Synthetic live fixture", "LIVE",
+                live ? "live-fixture-item" : "vod-fixture-item", "runtime-fixture",
+                "Synthetic fixture", live ? "LIVE" : "MOVIE",
                 "", "Test-only HLS interruption source.", "");
+        java.util.List<PlaybackRequest.Source> sources = Collections.singletonList(source);
+        if (stalled) {
+            PlaybackRequest.Source slow = new PlaybackRequest.Source("stalled-hls-fixture",
+                    "Stalled synthetic HLS", fixture.stalledPlaylistUri(),
+                    "application/x-mpegurl", Collections.emptyMap(), Collections.emptyList());
+            sources = java.util.Arrays.asList(slow, source);
+        }
         PlaybackRequest request = new PlaybackRequest("live-recovery-fixture-profile",
                 observerKey, media, new PlaybackRequest.EpisodeMetadata("", "", -1, -1),
-                Collections.singletonList(source), source.id, Collections.emptyList(),
+                sources, sources.get(0).id, Collections.emptyList(),
                 Collections.emptyList(), 0L);
 
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
@@ -326,10 +581,16 @@ public final class LiveHlsRecoveryRuntimeInstrumentationTest {
         private final AtomicInteger segmentRequests = new AtomicInteger();
         private final AtomicInteger successfulSegments = new AtomicInteger();
         private final AtomicInteger failedSegments = new AtomicInteger();
-        private final CopyOnWriteArrayList<Thread> clientThreads = new CopyOnWriteArrayList<>();
+        private final AtomicInteger stalledSegmentRequests = new AtomicInteger();
+        private final Object clientLock = new Object();
+        private final ConcurrentHashMap<Thread, Socket> clients = new ConcurrentHashMap<>();
         private final Thread acceptThread;
         private volatile boolean failSegments;
         private volatile boolean closed;
+        private volatile int vodManifestStatus = 200;
+        private volatile long vodManifestDelayMs;
+        private volatile CountDownLatch vodManifestGate;
+        private volatile int healthyStallPrefixSegments;
 
         LiveHlsFixtureServer(Context testContext) throws Exception {
             initializationSegment = readAsset(testContext, "video_init.mp4");
@@ -351,6 +612,8 @@ public final class LiveHlsRecoveryRuntimeInstrumentationTest {
         }
 
         String playlistUri() { return "http://127.0.0.1:" + serverSocket.getLocalPort() + "/live.m3u8"; }
+        String vodPlaylistUri() { return "http://127.0.0.1:" + serverSocket.getLocalPort() + "/vod.m3u8"; }
+        String stalledPlaylistUri() { return "http://127.0.0.1:" + serverSocket.getLocalPort() + "/stalled/vod.m3u8"; }
         int playlistRequests() { return playlistRequests.get(); }
         int segmentRequests() { return segmentRequests.get(); }
         int successfulSegments() { return successfulSegments.get(); }
@@ -364,10 +627,22 @@ public final class LiveHlsRecoveryRuntimeInstrumentationTest {
             while (!closed) {
                 try {
                     Socket socket = serverSocket.accept();
-                    Thread thread = new Thread(() -> serve(socket), "orbit-live-hls-client");
-                    thread.setDaemon(true);
-                    clientThreads.add(thread);
-                    thread.start();
+                    synchronized (clientLock) {
+                        if (closed) {
+                            socket.close();
+                            return;
+                        }
+                        Thread thread = new Thread(() -> {
+                            try {
+                                serve(socket);
+                            } finally {
+                                clients.remove(Thread.currentThread());
+                            }
+                        }, "orbit-live-hls-client");
+                        thread.setDaemon(true);
+                        clients.put(thread, socket);
+                        thread.start();
+                    }
                 } catch (SocketException closedSocket) {
                     if (!closed) System.out.println("LIVE_HLS_FIXTURE_ACCEPT_ERROR type=socket");
                     return;
@@ -388,6 +663,54 @@ public final class LiveHlsRecoveryRuntimeInstrumentationTest {
                 String path = parts.length > 1 ? parts[1] : "";
                 String header;
                 while ((header = reader.readLine()) != null && !header.isEmpty()) { }
+                if (path.startsWith("/stalled/")) {
+                    String relative = path.substring("/stalled".length());
+                    if ("/vod.m3u8".equals(relative)) {
+                        writeResponse(client.getOutputStream(), 200, "application/vnd.apple.mpegurl",
+                                (new String(PLAYLIST, StandardCharsets.UTF_8) + "#EXT-X-ENDLIST\n")
+                                        .getBytes(StandardCharsets.UTF_8));
+                    } else if ("/init.mp4".equals(relative)) {
+                        writeResponse(client.getOutputStream(), 200, "video/mp4", initializationSegment);
+                    } else {
+                        int index = segmentIndex(relative);
+                        if (index < 0) {
+                            writeResponse(client.getOutputStream(), 404, "text/plain", new byte[0]);
+                        } else if (index < healthyStallPrefixSegments) {
+                            writeResponse(client.getOutputStream(), 200, "video/iso.segment", mediaSegments[index]);
+                        } else {
+                            stalledSegmentRequests.incrementAndGet();
+                            trickleSegment(client.getOutputStream(), mediaSegments[index]);
+                        }
+                    }
+                    return;
+                }
+                if ("/vod.m3u8".equals(path)) {
+                    playlistRequests.incrementAndGet();
+                    CountDownLatch gate = vodManifestGate;
+                    if (gate != null) {
+                        try {
+                            if (!gate.await(30, TimeUnit.SECONDS)) return;
+                        } catch (InterruptedException cancelled) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                    if (vodManifestDelayMs > 0) {
+                        try { Thread.sleep(vodManifestDelayMs); }
+                        catch (InterruptedException cancelled) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                    if (closed) return;
+                    int status = vodManifestStatus;
+                    byte[] body = status == 200
+                            ? (new String(PLAYLIST, StandardCharsets.UTF_8) + "#EXT-X-ENDLIST\n")
+                                    .getBytes(StandardCharsets.UTF_8)
+                            : new byte[0];
+                    writeResponse(client.getOutputStream(), status, "application/vnd.apple.mpegurl", body);
+                    return;
+                }
                 if ("/live.m3u8".equals(path)) {
                     playlistRequests.incrementAndGet();
                     writeResponse(client.getOutputStream(), 200,
@@ -422,9 +745,27 @@ public final class LiveHlsRecoveryRuntimeInstrumentationTest {
             }
         }
 
+        // Keep the HTTP connection alive while delivering too little valid media to decode
+        // any sample. The engine, rather than the socket read deadline, must end buffering.
+        private void trickleSegment(OutputStream output, byte[] body) throws IOException {
+            String headers = "HTTP/1.1 200 OK\r\nContent-Type: video/iso.segment\r\n"
+                    + "Content-Length: " + body.length + "\r\nConnection: close\r\n\r\n";
+            output.write(headers.getBytes(StandardCharsets.ISO_8859_1));
+            output.flush();
+            for (int index = 0; !closed && index < body.length; index++) {
+                output.write(body[index]);
+                output.flush();
+                try { Thread.sleep(1_500L); }
+                catch (InterruptedException cancelled) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+
         private static void writeResponse(OutputStream output, int status, String contentType,
                 byte[] body) throws IOException {
-            String reason = status == 200 ? "OK" : status == 503 ? "Service Unavailable" : "Not Found";
+            String reason = status == 200 ? "OK" : "Fixture Error";
             String headers = "HTTP/1.1 " + status + " " + reason + "\r\n"
                     + "Content-Type: " + contentType + "\r\n"
                     + "Content-Length: " + body.length + "\r\n"
@@ -447,16 +788,30 @@ public final class LiveHlsRecoveryRuntimeInstrumentationTest {
         }
 
         @Override public void close() throws IOException {
-            closed = true;
-            serverSocket.close();
-            for (Thread thread : clientThreads) {
-                if (thread.isAlive()) thread.interrupt();
+            synchronized (clientLock) {
+                closed = true;
             }
+            CountDownLatch gate = vodManifestGate;
+            if (gate != null) gate.countDown();
+            serverSocket.close();
             try {
                 acceptThread.join(TimeUnit.SECONDS.toMillis(2));
-                for (Thread thread : clientThreads) thread.join(TimeUnit.SECONDS.toMillis(1));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
+            }
+            for (java.util.Map.Entry<Thread, Socket> client : clients.entrySet()) {
+                try { client.getValue().close(); } catch (IOException ignored) { }
+                client.getKey().interrupt();
+            }
+            long deadline = SystemClock.elapsedRealtime() + TimeUnit.SECONDS.toMillis(2);
+            for (Thread thread : clients.keySet()) {
+                long remaining = deadline - SystemClock.elapsedRealtime();
+                if (remaining <= 0) break;
+                try { thread.join(remaining); }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
         }
 

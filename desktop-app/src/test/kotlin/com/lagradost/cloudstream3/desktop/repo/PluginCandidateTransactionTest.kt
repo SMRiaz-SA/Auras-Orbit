@@ -1,6 +1,7 @@
 package com.lagradost.cloudstream3.desktop.repo
 
 import kotlinx.coroutines.runBlocking
+import com.lagradost.runtime.loader.NoFollowTreeDeletion
 import org.junit.jupiter.api.Test
 import java.io.File
 import java.nio.file.Files
@@ -83,7 +84,7 @@ class PluginCandidateTransactionTest {
             val active = extensions.resolve("fixture.jar").apply { writeText("working") }
             operation(extensions, stage, active)
         } finally {
-            root.deleteRecursively()
+            NoFollowTreeDeletion.deleteIfPossible(root.toPath())
         }
     }
 
@@ -166,6 +167,36 @@ class PluginCandidateTransactionTest {
             )
             assertEquals("keep", sentinel.readText())
             assertFalse(junction!!.exists())
+        } finally {
+            junction?.let { Files.deleteIfExists(it.toPath()) }
+        }
+    }
+
+    @Test fun stageCleanupDoesNotTraverseWindowsJunctions() = fixture { extensions, stage, active ->
+        org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("os.name").startsWith("Windows"))
+        val outside = extensions.resolve("outside").apply { mkdir() }
+        val sentinel = outside.resolve("sentinel").apply { writeText("keep") }
+        var junction: File? = null
+        try {
+            PluginCandidateTransaction.install(
+                active, { active }, stage, extensions,
+                download = { candidate, directory ->
+                    junction = directory.resolve("junction")
+                    val process = ProcessBuilder(
+                        "cmd.exe", "/c", "mklink", "/J",
+                        junction!!.absolutePath, outside.absolutePath,
+                    ).redirectErrorStream(true).start()
+                    val output = process.inputStream.bufferedReader().use { it.readText() }
+                    check(process.waitFor() == 0) { output }
+                    candidate.apply { writeText("candidate") }
+                },
+                validate = { _, _ -> },
+                unload = {},
+                activate = {},
+            )
+            assertEquals("keep", sentinel.readText())
+            assertFalse(junction!!.exists())
+            assertTrue(stage.listFiles().orEmpty().isEmpty())
         } finally {
             junction?.let { Files.deleteIfExists(it.toPath()) }
         }

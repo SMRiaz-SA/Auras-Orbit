@@ -120,11 +120,12 @@ CREATE TABLE IF NOT EXISTS WatchHistory (
     updateTime INTEGER NOT NULL,
     episodeName TEXT,
     episodeDescription TEXT,
+    sourcePluginId TEXT,
     PRIMARY KEY(parentId, episodeId)
 );
 
 insertWatchHistory:
-INSERT OR REPLACE INTO WatchHistory(parentId, episodeId, showName, showUrl, apiName, posterUrl, episodeThumbnailUrl, screenshotUrl, episode, season, position, duration, updateTime, episodeName, episodeDescription) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+INSERT OR REPLACE INTO WatchHistory(parentId, episodeId, showName, showUrl, apiName, posterUrl, episodeThumbnailUrl, screenshotUrl, episode, season, position, duration, updateTime, episodeName, episodeDescription, sourcePluginId) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 deleteWatchHistoryByParent:
 DELETE FROM WatchHistory WHERE parentId = ?;

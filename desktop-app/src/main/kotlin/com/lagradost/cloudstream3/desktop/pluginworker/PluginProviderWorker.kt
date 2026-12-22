@@ -52,7 +52,12 @@ import com.lagradost.runtime.loader.ExtensionLoader
 import com.lagradost.runtime.loader.IsolatedPluginHandle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ThreadContextElement
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Headers
@@ -99,11 +104,74 @@ private const val MAX_VIDEO_INTERCEPTOR_BODY_BYTES = 1024 * 1024
 
 // First load may translate several MiB of DEX before the worker can answer its ready request.
 private const val PROVIDER_WORKER_STARTUP_TIMEOUT_MS = 180_000L
+private const val MAX_CONCURRENT_WORKER_SHUTDOWNS = 8
 private const val MAX_CROSS_PLUGIN_EXTRACTOR_DEPTH = 8
 private const val HOST_EXTERNAL_EXTRACTOR_SOURCE = "__auras_host_external_extractor__"
 
 /** Inert host-side plugin identity; all real plugin construction and lifecycle runs in a worker. */
 internal class IsolatedDesktopPluginHandle : com.lagradost.cloudstream3.plugins.Plugin(), IsolatedPluginHandle
+
+/** Retire independent processes concurrently, with a limit on shutdown resource use. */
+internal fun <T> closeWorkersConcurrently(workers: Collection<T>, close: suspend (T) -> Unit): List<Exception> = runBlocking {
+    val permits = Semaphore(MAX_CONCURRENT_WORKER_SHUTDOWNS)
+    workers.map { worker ->
+        async {
+            permits.withPermit {
+                try {
+                    close(worker)
+                    null
+                } catch (error: Exception) {
+                    error
+                }
+            }
+        }
+    }.awaitAll().filterNotNull()
+}
+
+/** Admission is closed while a key or the entire registry is being retired. */
+internal class RetiringWorkerRegistry<K : Any, V : Any> {
+    private val stateLock = Any()
+    private val retirementLock = Any()
+    private val entries = mutableMapOf<K, V>()
+    private val retiring = mutableSetOf<K>()
+    private var retiringAll = false
+
+    fun getOrCreate(key: K, create: () -> V): V = synchronized(stateLock) {
+        check(!retiringAll && key !in retiring) { "Plugin worker is being closed" }
+        entries.getOrPut(key, create)
+    }
+
+    fun publishIfCurrent(key: K, worker: V, publish: () -> Unit) = synchronized(stateLock) {
+        check(!retiringAll && key !in retiring && entries[key] === worker) {
+            "Plugin worker was closed before publication"
+        }
+        publish()
+    }
+
+    fun retire(key: K, dispose: (V?) -> Unit) = synchronized(retirementLock) {
+        val worker = synchronized(stateLock) {
+            retiring.add(key)
+            entries.remove(key)
+        }
+        try {
+            dispose(worker)
+        } finally {
+            synchronized(stateLock) { retiring.remove(key) }
+        }
+    }
+
+    fun retireAll(dispose: (Map<K, V>) -> Unit) = synchronized(retirementLock) {
+        val workers = synchronized(stateLock) {
+            retiringAll = true
+            entries.toMap().also { entries.clear() }
+        }
+        try {
+            dispose(workers)
+        } finally {
+            synchronized(stateLock) { retiringAll = false }
+        }
+    }
+}
 
 /**
  * Owns the provider workers and replaces installed MainAPI instances with RPC facades. Provider
@@ -114,7 +182,7 @@ object PluginProviderWorkerRegistry {
     private data class WorkerKey(val pluginPath: String)
     private data class ExternalRouteState(val processId: Long, val generation: Long)
 
-    private val workers = ConcurrentHashMap<WorkerKey, RestartablePluginWorker>()
+    private val workers = RetiringWorkerRegistry<WorkerKey, RestartablePluginWorker>()
     private val externalExtractorGeneration = AtomicLong()
     private val externalRouteStates = ConcurrentHashMap<String, ExternalRouteState>()
     private val externalRouteLocks = ConcurrentHashMap<String, Mutex>()
@@ -132,86 +200,97 @@ object PluginProviderWorkerRegistry {
         val pluginDescriptors = requestPluginDescriptors(worker, canonicalPath)
         val providerDescriptors = pluginDescriptors.path("providers").map(ProviderRpcJson::decodeProviderDescriptor)
         val extractorDescriptors = pluginDescriptors.path("extractors").map(ProviderRpcJson::decodeExtractorDescriptor)
-        val hostPlugin = (
-            ExtensionLoader.getPlugin(pluginFile.absolutePath)
-                ?: ExtensionLoader.getPlugin(canonicalPath)
-            ) as? Plugin
-        hostPlugin?.openSettings = if (pluginDescriptors.path("plugin").path("hasOpenSettings").asBoolean(false)) {
-            { _ -> invokePluginCallback(worker, canonicalPath, "openPluginSettings") }
-        } else {
-            null
-        }
-
-        synchronized(VideoClickActionHolder.allVideoClickActions) {
-            VideoClickActionHolder.allVideoClickActions.removeIf { action ->
-                action.sourcePlugin?.let { path -> runCatching { File(path).canonicalPath == canonicalPath }.getOrDefault(false) } == true
+        workers.publishIfCurrent(WorkerKey(canonicalPath), worker) {
+            val hostPlugin = (
+                ExtensionLoader.getPlugin(pluginFile.absolutePath)
+                    ?: ExtensionLoader.getPlugin(canonicalPath)
+                ) as? Plugin
+            hostPlugin?.openSettings = if (pluginDescriptors.path("plugin").path("hasOpenSettings").asBoolean(false)) {
+                { _ -> invokePluginCallback(worker, canonicalPath, "openPluginSettings") }
+            } else {
+                null
             }
-            pluginDescriptors.path("plugin").path("videoClickActions").forEach { descriptor ->
-                val actionId = descriptor.path("id").asInt()
-                VideoClickAction(
-                    name = descriptor.path("name").asText(),
-                    iconId = descriptor.path("iconId").asInt(),
-                    requiresAuthentication = descriptor.path("requiresAuthentication").asBoolean(false),
-                ) {
-                    invokePluginCallback(worker, canonicalPath, "invokeVideoClickAction", ProviderRpcJson.mapper.createObjectNode().put("actionId", actionId))
-                }.also { action ->
-                    action.sourcePlugin = pluginFile.absolutePath
-                    VideoClickActionHolder.allVideoClickActions.add(action)
+
+            synchronized(VideoClickActionHolder.allVideoClickActions) {
+                VideoClickActionHolder.allVideoClickActions.removeIf { action ->
+                    action.sourcePlugin?.let { path -> runCatching { File(path).canonicalPath == canonicalPath }.getOrDefault(false) } == true
+                }
+                pluginDescriptors.path("plugin").path("videoClickActions").forEach { descriptor ->
+                    val actionId = descriptor.path("id").asInt()
+                    VideoClickAction(
+                        name = descriptor.path("name").asText(),
+                        iconId = descriptor.path("iconId").asInt(),
+                        requiresAuthentication = descriptor.path("requiresAuthentication").asBoolean(false),
+                    ) {
+                        invokePluginCallback(worker, canonicalPath, "invokeVideoClickAction", ProviderRpcJson.mapper.createObjectNode().put("actionId", actionId))
+                    }.also { action ->
+                        action.sourcePlugin = pluginFile.absolutePath
+                        VideoClickActionHolder.allVideoClickActions.add(action)
+                    }
                 }
             }
-        }
 
-        val insertionIndex = synchronized(APIHolder.allProviders) {
-            val firstIndex = hostProviders.mapNotNull(APIHolder.allProviders::indexOf).filter { it >= 0 }.minOrNull()
-            hostProviders.forEach(APIHolder::removePluginMapping)
-            APIHolder.allProviders.removeAll(hostProviders.toSet())
-            (firstIndex ?: APIHolder.allProviders.size).coerceAtMost(APIHolder.allProviders.size)
-        }
+            val insertionIndex = synchronized(APIHolder.allProviders) {
+                val firstIndex = hostProviders.mapNotNull(APIHolder.allProviders::indexOf).filter { it >= 0 }.minOrNull()
+                hostProviders.forEach(APIHolder::removePluginMapping)
+                APIHolder.allProviders.removeAll(hostProviders.toSet())
+                (firstIndex ?: APIHolder.allProviders.size).coerceAtMost(APIHolder.allProviders.size)
+            }
 
-        synchronized(APIHolder.allProviders) {
-            providerDescriptors.forEachIndexed { index, descriptor ->
-                val remote = WorkerBackedMainAPI(descriptor, pluginFile, index, worker)
-                remote.sourcePlugin = pluginFile.absolutePath
-                APIHolder.allProviders.add((insertionIndex + index).coerceAtMost(APIHolder.allProviders.size), remote)
-                APIHolder.addPluginMapping(remote)
-            }
-        }
-        synchronized(com.lagradost.cloudstream3.utils.extractorApis) {
-            val hostExtractors = com.lagradost.cloudstream3.utils.extractorApis.filter { extractor ->
-                extractor.sourcePlugin?.let { runCatching { File(it).canonicalPath == canonicalPath }.getOrDefault(false) } == true
-            }
-            hostExtractors.forEach { com.lagradost.cloudstream3.utils.extractorApis.remove(it) }
-            extractorDescriptors.forEachIndexed { index, descriptor ->
-                val remote = WorkerBackedExtractorApi(descriptor, pluginFile, index, worker).also {
-                    it.sourcePlugin = pluginFile.absolutePath
+            synchronized(APIHolder.allProviders) {
+                providerDescriptors.forEachIndexed { index, descriptor ->
+                    val remote = WorkerBackedMainAPI(descriptor, pluginFile, index, worker)
+                    remote.sourcePlugin = pluginFile.absolutePath
+                    APIHolder.allProviders.add((insertionIndex + index).coerceAtMost(APIHolder.allProviders.size), remote)
+                    APIHolder.addPluginMapping(remote)
                 }
-                com.lagradost.cloudstream3.utils.extractorApis.add(remote)
             }
+            synchronized(com.lagradost.cloudstream3.utils.extractorApis) {
+                val hostExtractors = com.lagradost.cloudstream3.utils.extractorApis.filter { extractor ->
+                    extractor.sourcePlugin?.let { runCatching { File(it).canonicalPath == canonicalPath }.getOrDefault(false) } == true
+                }
+                hostExtractors.forEach { com.lagradost.cloudstream3.utils.extractorApis.remove(it) }
+                extractorDescriptors.forEachIndexed { index, descriptor ->
+                    val remote = WorkerBackedExtractorApi(descriptor, pluginFile, index, worker).also {
+                        it.sourcePlugin = pluginFile.absolutePath
+                    }
+                    com.lagradost.cloudstream3.utils.extractorApis.add(remote)
+                }
+            }
+            externalExtractorGeneration.incrementAndGet()
+            AppLogger.i(
+                "PluginProviderWorker",
+                "Installed ${providerDescriptors.size} process-backed provider facade(s) and ${extractorDescriptors.size} extractor facade(s) for ${pluginFile.name}; host registrations replaced: ${hostProviders.size}",
+            )
         }
-        externalExtractorGeneration.incrementAndGet()
-        AppLogger.i(
-            "PluginProviderWorker",
-            "Installed ${providerDescriptors.size} process-backed provider facade(s) and ${extractorDescriptors.size} extractor facade(s) for ${pluginFile.name}; host registrations replaced: ${hostProviders.size}",
-        )
     }
 
     fun closeForPlugin(pluginPath: String) {
         val canonicalPath = runCatching { File(pluginPath).canonicalPath }.getOrDefault(File(pluginPath).absolutePath)
-        workers.entries.removeIf { (key, worker) ->
-            if (key.pluginPath == canonicalPath || key.pluginPath == File(pluginPath).absolutePath) {
-                if (worker.isAlive) {
-                    runCatching {
-                        runBlocking {
-                            worker.request(controlRequest("shutdown"), 5_000L)
-                        }
-                    }
+        workers.retire(WorkerKey(canonicalPath)) { worker ->
+            try {
+                worker?.let {
+                    runBlocking { requestWorkerShutdown(it) }
+                    it.closeGracefully()
                 }
-                worker.closeGracefully()
-                true
-            } else {
-                false
+            } finally {
+                removeWorkerRoutes(canonicalPath)
             }
         }
+    }
+
+    private suspend fun requestWorkerShutdown(worker: RestartablePluginWorker) {
+        if (worker.isAlive) {
+            runCatching { worker.request(controlRequest("shutdown"), 5_000L) }
+        }
+    }
+
+    private suspend fun closeWorker(worker: RestartablePluginWorker) {
+        requestWorkerShutdown(worker)
+        withContext(Dispatchers.IO) { worker.closeGracefully() }
+    }
+
+    private fun removeWorkerRoutes(canonicalPath: String) {
         synchronized(com.lagradost.cloudstream3.utils.extractorApis) {
             com.lagradost.cloudstream3.utils.extractorApis.removeIf { extractor ->
                 extractor.sourcePlugin?.let { samePluginPath(it, canonicalPath) } == true
@@ -222,13 +301,23 @@ object PluginProviderWorkerRegistry {
     }
 
     fun closeAll() {
-        workers.keys.map(WorkerKey::pluginPath).distinct().forEach(::closeForPlugin)
+        workers.retireAll { retiring ->
+            val failures = try {
+                closeWorkersConcurrently(retiring.values, ::closeWorker)
+            } finally {
+                retiring.keys.forEach { removeWorkerRoutes(it.pluginPath) }
+            }
+            failures.firstOrNull()?.let { failure ->
+                failures.drop(1).forEach(failure::addSuppressed)
+                throw failure
+            }
+        }
     }
 
     /** Read StreamPlay's scraper list inside its plugin worker, where its classes are loaded. */
     internal fun describeStreamPlaySources(pluginFile: File): List<WorkerPluginSourceDescriptor> {
         val canonicalPath = pluginFile.canonicalPath
-        val worker = workers[WorkerKey(canonicalPath)] ?: workerFor(pluginFile, PlatformPaths.appDataDir)
+        val worker = workerFor(pluginFile, PlatformPaths.appDataDir)
         val response = runBlocking {
             readSuccess(
                 worker.request(
@@ -247,7 +336,11 @@ object PluginProviderWorkerRegistry {
 
     /** Reapply host override data after repository metadata has finished loading. */
     fun applyProviderOverrides() {
-        APIHolder.allProviders.filterIsInstance<WorkerBackedMainAPI>().forEach { it.applyDelegateOverrides() }
+        // MainAPI.init() only applies process-local override data. Avoid launching a worker
+        // for every installed provider when there is nothing to apply.
+        val overrides = MainAPI.overrideData
+        if (overrides.isNullOrEmpty()) return
+        APIHolder.allProviders.filterIsInstance<WorkerBackedMainAPI>().forEach { it.applyDelegateOverrides(overrides) }
     }
 
     internal suspend fun ensureExternalExtractors(pluginPath: String, worker: RestartablePluginWorker) = worker.withLease {
@@ -400,7 +493,7 @@ object PluginProviderWorkerRegistry {
     private fun workerFor(pluginFile: File, appDataDirectory: File): RestartablePluginWorker {
         val canonicalPath = pluginFile.canonicalPath
         val key = WorkerKey(canonicalPath)
-        return workers.computeIfAbsent(key) {
+        return workers.getOrCreate(key) {
             RestartablePluginWorker(
                 command = { workerCommand(pluginFile, -1, appDataDirectory) },
                 workingDirectory = pluginFile.parentFile,
@@ -618,6 +711,16 @@ private fun decodeExtractorLinkCallback(owner: String, event: JsonNode): Extract
     null
 }
 
+/** Apply the same metadata rules as MainAPI.init() using the worker's original class identity. */
+internal fun applyProviderOverride(
+    provider: MainAPI,
+    classSimpleName: String,
+    overrides: Map<String, com.lagradost.cloudstream3.ProvidersInfoJson>,
+) {
+    if (!provider.canBeOverridden) return
+    overrides[classSimpleName]?.let(provider::overrideWithNewData)
+}
+
 internal class WorkerBackedMainAPI(
     descriptor: WorkerProviderDescriptor,
     private val pluginFile: File,
@@ -626,7 +729,7 @@ internal class WorkerBackedMainAPI(
     private val clonedSite: Boolean = false,
 ) : MainAPI() {
     private var descriptor = descriptor
-    val originalClassSimpleName: String get() = descriptor.className.substringAfterLast('.')
+    val originalClassSimpleName: String get() = descriptor.className.substringAfterLast('.').substringAfterLast('$')
     internal val workerProcessId: Long? get() = worker.processId
     internal val lastWorkerProcessId: Long? get() = worker.lastStartedProcessId
     internal val workerStartCount: Long get() = worker.workerStarts
@@ -634,12 +737,9 @@ internal class WorkerBackedMainAPI(
     private val readinessLock = Mutex()
     private var readyProcessId: Long? = null
 
-    fun applyDelegateOverrides() {
+    fun applyDelegateOverrides(overrides: Map<String, com.lagradost.cloudstream3.ProvidersInfoJson>) {
         if (clonedSite) return
-        runBlocking {
-            val updated = invoke("initializeProvider", ProviderRpcJson.mapper.createObjectNode())
-            if (updated != null) descriptor = ProviderRpcJson.decodeProviderDescriptor(updated)
-        }
+        applyProviderOverride(this, originalClassSimpleName, overrides)
     }
 
     override var name: String
