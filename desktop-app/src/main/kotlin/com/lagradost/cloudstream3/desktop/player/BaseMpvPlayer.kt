@@ -288,263 +288,265 @@ fun BaseMpvPlayer(
 
         val owner = if (com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.isTorrentLink(link)) {
             com.lagradost.cloudstream3.desktop.torrent.TorrentStreamOwner()
-        } else null
+        } else {
+            null
+        }
         torrentOwner = owner
         var loaded = false
         try {
-        val resolvedLink = if (owner != null) {
-            try {
-                com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.transformLink(link, owner)
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (e: Exception) {
-                reportLoadError("Torrent Stream Error: ${e.message}")
-                return@LaunchedEffect
-            }
-        } else {
-            link
-        }
-
-        val isYouTube = DesktopYtDlpBinary.isYouTubeUrl(resolvedLink.url) ||
-            resolvedLink.extractorData == "yt-dlp"
-
-        if (isYouTube) {
-            val ytdlBinary = DesktopYtDlpBinary()
-            if (!ytdlBinary.isInstalled()) {
-                com.lagradost.common.logging.AppLogger.i("BaseMpvPlayer", "YouTube URL detected, downloading yt-dlp binary...")
+            val resolvedLink = if (owner != null) {
                 try {
-                    val job = ytdlBinary.downloadWithManager()
-                    job.join()
-                    if (!ytdlBinary.isInstalled()) {
-                        reportLoadError("Failed to download yt-dlp Stream Resolver")
-                        return@LaunchedEffect
-                    }
-                    engine.configureYtDlpIfInstalled()
+                    com.lagradost.cloudstream3.desktop.torrent.DesktopTorrentEngine.transformLink(link, owner)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (e: Exception) {
-                    reportLoadError("Stream Resolver Error: ${e.message}")
+                    reportLoadError("Torrent Stream Error: ${e.message}")
                     return@LaunchedEffect
                 }
             } else {
-                engine.configureYtDlpIfInstalled()
-            }
-            val isLiveStream = isLive
-            val ytdlFormat = when {
-                isLiveStream -> "best[protocol^=m3u8]/best"
-                resolvedLink.quality > 0 -> "bestvideo[height<=${resolvedLink.quality}][vcodec^=avc1]+bestaudio/bestvideo[height<=${resolvedLink.quality}][vcodec!*=?av01]+bestaudio/best[height<=${resolvedLink.quality}]/best"
-                else -> "bestvideo[vcodec^=avc1]+bestaudio/bestvideo[vcodec!*=?av01]+bestaudio/best"
-            }
-            engine.setPropertyString("ytdl-format", ytdlFormat)
-            com.lagradost.common.logging.AppLogger.i("BaseMpvPlayer", "Configured yt-dlp format: $ytdlFormat for quality ${resolvedLink.quality} (isLive=$isLiveStream)")
-        } else {
-            engine.setPropertyString("ytdl-format", "bestvideo+bestaudio/best")
-            engine.setPropertyString("ytdl-raw-options", "")
-        }
-
-        val validated = PlayerLinkHandler.validate(resolvedLink, title).getOrElse {
-            reportLoadError(it.message ?: "Validation failed")
-            return@LaunchedEffect
-        }
-        activeProxySessionId = validated.proxySessionId
-
-        playerState?.reset()
-
-        // The old media was retired before resolving this link or changing its transport.
-        ensureActive()
-        engine.setPropertyString("http-header-fields", "")
-        engine.setPropertyString("user-agent", com.lagradost.cloudstream3.USER_AGENT)
-        engine.setPropertyString("referrer", "")
-
-        // Clear previous lavf options to prevent bleeding across stream loads
-        engine.setPropertyString("demuxer-lavf-o", "")
-        engine.setPropertyString("stream-lavf-o", "")
-
-        val policy = MpvSourcePolicy.forLink(isLive, resolvedLink.name, resolvedLink.url)
-        val isLiveStream = policy.live
-        val liveCache = policy.liveCache
-
-        if (isYouTube) {
-            // YouTube / yt-dlp streams:
-            // 1. Leave demuxer-lavf-o and stream-lavf-o empty so FFmpeg does not send raw reconnect Range headers to Google CDN.
-            // 2. force-seekable MUST be "no" to prevent Matroska demuxer from seeking to end of file for Cues.
-            // 3. Leave clean transport defaults for yt-dlp to supply its own signed client tokens.
-            // 4. Configure generous MPV RAM caching for instant intra-cache seeking.
-            engine.setPropertyString("cache", "yes")
-            engine.setPropertyString("demuxer-max-bytes", "250000000")
-            engine.setPropertyString("demuxer-max-back-bytes", "100000000")
-            engine.setPropertyString("cache-secs", if (liveCache) "15" else "60")
-            engine.setPropertyString("demuxer-readahead-secs", if (liveCache) "15" else "60")
-            engine.setPropertyString("cache-pause-initial", "no")
-            engine.setPropertyString("cache-pause-wait", if (liveCache) "0.5" else "2")
-            engine.setPropertyString("demuxer-seekable-cache", "yes")
-            engine.setPropertyString("hr-seek", "yes")
-            engine.setPropertyString("hr-seek-framedrop", "yes")
-            engine.setPropertyString("force-seekable", "no")
-            // Reconnect must be set at the stream (transport) layer, not the demuxer layer.
-            // Handles CDN edge-cache 4xx/5xx drops and mid-segment connection resets.
-            engine.setPropertyString("demuxer-lavf-o", "")
-            engine.setPropertyString("stream-lavf-o", "reconnect_on_http_error=4xx,5xx,reconnect_delay_max=30,reconnect_streamed=1,reconnect_on_network_error=1")
-            engine.setPropertyString("referrer", "")
-            engine.setPropertyString("ytdl-raw-options", "")
-        } else {
-            when (validated.streamKind) {
-                PlayerLinkHandler.StreamKind.HLS -> {
-                    engine.setPropertyString("hls-bitrate", "max")
-                    val forwardBuf = if (liveCache) "150000000" else "100000000"
-                    val backBuf = if (liveCache) "80000000" else "30000000"
-                    engine.setPropertyString("demuxer-max-bytes", forwardBuf)
-                    engine.setPropertyString("demuxer-max-back-bytes", backBuf)
-                    engine.setPropertyString("cache", "yes")
-                    engine.setPropertyString("cache-secs", if (liveCache) "15" else "30")
-                    engine.setPropertyString("demuxer-readahead-secs", if (liveCache) "15" else "30")
-                    engine.setPropertyString("cache-pause-initial", "no")
-                    engine.setPropertyString("cache-pause-wait", if (liveCache) "0.5" else "3")
-                    engine.setPropertyString(
-                        "demuxer-lavf-o",
-                        "extension_picky=0,http_persistent=0,fflags=+discardcorrupt,reconnect=1,reconnect_streamed=1,reconnect_delay_max=4",
-                    )
-                    engine.setPropertyString("demuxer-seekable-cache", "yes")
-                    engine.setPropertyString("force-seekable", if (isLiveStream) "no" else "yes")
-                    engine.setPropertyString("demuxer-lavf-probesize", "1048576")
-                }
-                PlayerLinkHandler.StreamKind.DASH -> {
-                    engine.setPropertyString("demuxer-max-bytes", "100000000")
-                    engine.setPropertyString("demuxer-max-back-bytes", "30000000")
-                    engine.setPropertyString("cache", "yes")
-                    engine.setPropertyString("cache-secs", "30")
-                    engine.setPropertyString("demuxer-readahead-secs", "30")
-                    engine.setPropertyString("cache-pause-initial", "no")
-                    engine.setPropertyString("cache-pause-wait", "3")
-                    engine.setPropertyString("demuxer-lavf-o", "http_persistent=0,fflags=+discardcorrupt,reconnect=1,reconnect_streamed=1,reconnect_delay_max=4")
-                    engine.setPropertyString("demuxer-seekable-cache", "yes")
-                    engine.setPropertyString("force-seekable", "yes")
-                    engine.setPropertyString("demuxer-lavf-probesize", "1048576")
-                }
-                PlayerLinkHandler.StreamKind.PROGRESSIVE -> {
-                    engine.setPropertyString("demuxer-max-bytes", "100000000")
-                    engine.setPropertyString("demuxer-max-back-bytes", "30000000")
-                    engine.setPropertyString("cache", "yes")
-                    engine.setPropertyString("cache-secs", "30")
-                    engine.setPropertyString("demuxer-readahead-secs", "30")
-                    engine.setPropertyString("cache-pause-initial", "no")
-                    engine.setPropertyString("cache-pause-wait", "3")
-                    engine.setPropertyString("demuxer-lavf-o", "http_persistent=0,reconnect=1,reconnect_streamed=1,reconnect_delay_max=4")
-                    engine.setPropertyString("demuxer-seekable-cache", "yes")
-                    engine.setPropertyString("force-seekable", "yes")
-                }
+                link
             }
 
-            val referer = validated.headers.entries.firstOrNull {
-                it.key.equals("referer", ignoreCase = true) || it.key.equals("referrer", ignoreCase = true)
-            }?.value
-            val userAgent = validated.headers.entries.firstOrNull {
-                it.key.equals("user-agent", ignoreCase = true)
-            }?.value
+            val isYouTube = DesktopYtDlpBinary.isYouTubeUrl(resolvedLink.url) ||
+                resolvedLink.extractorData == "yt-dlp"
 
-            engine.setPropertyString("referrer", referer ?: "")
-            engine.setPropertyString("user-agent", userAgent ?: com.lagradost.cloudstream3.USER_AGENT)
-
-            val headersStr = validated.headers.entries.joinToString(",") { "${it.key}: ${it.value.replace(",", "\\,")}" }
-            engine.setPropertyString("http-header-fields", headersStr)
-        }
-
-        val effectiveStartPositionMs = restoreSnapshot?.positionMs ?: startPositionMs
-        val startSec = effectiveStartPositionMs / 1000.0
-        restoreSnapshot?.let { restore ->
-            playerState?._positionMs?.value = restore.positionMs
-            playerState?._volume?.value = restore.volume
-            playerState?._playbackSpeed?.value = restore.playbackSpeed
-            playerState?._isMuted?.value = restore.isMuted
-            playerState?._isPaused?.value = restore.isPaused
-            playerState?._subtitleDelayMs?.value = restore.subtitleDelayMs
-            playerState?._isSubtitleVisible?.value = restore.subtitlesVisible
-            playerState?._isAudioMode?.value = restore.isAudioMode
-            engine.setPropertyString("volume", restore.volume.toString())
-            engine.setPropertyString("speed", restore.playbackSpeed.toString())
-            engine.setPropertyString("mute", if (restore.isMuted) "yes" else "no")
-            engine.setPropertyString("sub-delay", (restore.subtitleDelayMs / 1000.0).toString())
-            engine.setPropertyString("sub-visibility", if (restore.subtitlesVisible) "yes" else "no")
-        }
-        engine.setPropertyString("start", if (startSec > 0 && !isLiveStream) startSec.toString() else "none")
-
-        // Reset video track selection so new video files don't inherit disabled video
-        engine.setPropertyString("vid", "auto")
-
-        if (validated.displayTitle.isNotBlank()) {
-            engine.setPropertyString("force-media-title", validated.displayTitle)
-            engine.setPropertyString("title", validated.displayTitle)
-        }
-
-        val cleanUrl = if (isYouTube) validated.url.substringBefore("#q=") else validated.url
-        val urlTarget = if (validated.useUrlFile) {
-            PlayerLinkHandler.writeUrlListFile("cloudstream_mpv_url_", validated.displayTitle, cleanUrl).absolutePath
-        } else {
-            cleanUrl
-        }
-
-        val safeUrl = urlTarget.replace("\\", "/")
-        com.lagradost.common.logging.AppLogger.i("Loading embedded MPV media")
-
-        ensureActive()
-
-        val cmdResult = try {
-            engine.loadSource(isLiveStream, safeUrl, playbackGeneration)
-        } catch (_: Throwable) {
-            -1
-        }
-
-        if (cmdResult < 0) {
-            reportLoadError("MPV rejected the media load command")
-            return@LaunchedEffect
-        }
-        loaded = true
-
-        val shouldPause = restoreSnapshot?.isPaused ?: (shouldPauseForResume && startSec > 0)
-        engine.setPropertyString("pause", if (shouldPause) "yes" else "no")
-        playerState?._isPaused?.value = shouldPause
-
-        val sessionId = validated.proxySessionId
-        val videoUrlHost = extractVideoHost(link.url)
-
-        val finalSubtitles = subtitles.map { sub ->
-            var fixedUrl = sub.url
-            if (fixedUrl.contains("*") && videoUrlHost != null) {
-                try {
-                    val subUri = java.net.URI(fixedUrl)
-                    if (subUri.host?.contains("*") == true) {
-                        fixedUrl = fixedUrl.replace(subUri.host, videoUrlHost)
-                    }
-                } catch (e: Exception) {
-                    com.lagradost.common.logging.AppLogger.w("Failed to parse subtitle URI")
-                }
-            }
-            if (sessionId != null) {
-                sub.copy(url = com.lagradost.player.impl.proxy.LocalStreamProxy.buildProxyUrl(sessionId, fixedUrl))
-            } else {
-                sub.copy(url = fixedUrl)
-            }
-        }
-
-        engine.setPropertyString("network-timeout", "20")
-
-        val subtitleEngine = engine
-        withContext(kotlinx.coroutines.Dispatchers.IO) {
-            finalSubtitles.forEach { sub ->
-                ensureActive()
-                if (subtitleEngine.isHandleValid()) {
+            if (isYouTube) {
+                val ytdlBinary = DesktopYtDlpBinary()
+                if (!ytdlBinary.isInstalled()) {
+                    com.lagradost.common.logging.AppLogger.i("BaseMpvPlayer", "YouTube URL detected, downloading yt-dlp binary...")
                     try {
-                        val subEnabled = com.lagradost.common.storage.DesktopDataStore.getKey<Boolean>(PlayerConfig.PREF_SUB_ENABLED)
-                            ?: (com.lagradost.common.storage.DesktopDataStore.getKey<String>(PlayerConfig.PREF_PREFERRED_SUB_LANG) != "off")
-                        val flag = if (!subEnabled) "no" else "auto"
-                        ensureActive()
-                        subtitleEngine.executeCommandArray(arrayOf("sub-add", sub.url, flag, sub.lang, null))
+                        val job = ytdlBinary.downloadWithManager()
+                        job.join()
+                        if (!ytdlBinary.isInstalled()) {
+                            reportLoadError("Failed to download yt-dlp Stream Resolver")
+                            return@LaunchedEffect
+                        }
+                        engine.configureYtDlpIfInstalled()
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        reportLoadError("Stream Resolver Error: ${e.message}")
+                        return@LaunchedEffect
+                    }
+                } else {
+                    engine.configureYtDlpIfInstalled()
+                }
+                val isLiveStream = isLive
+                val ytdlFormat = when {
+                    isLiveStream -> "best[protocol^=m3u8]/best"
+                    resolvedLink.quality > 0 -> "bestvideo[height<=${resolvedLink.quality}][vcodec^=avc1]+bestaudio/bestvideo[height<=${resolvedLink.quality}][vcodec!*=?av01]+bestaudio/best[height<=${resolvedLink.quality}]/best"
+                    else -> "bestvideo[vcodec^=avc1]+bestaudio/bestvideo[vcodec!*=?av01]+bestaudio/best"
+                }
+                engine.setPropertyString("ytdl-format", ytdlFormat)
+                com.lagradost.common.logging.AppLogger.i("BaseMpvPlayer", "Configured yt-dlp format: $ytdlFormat for quality ${resolvedLink.quality} (isLive=$isLiveStream)")
+            } else {
+                engine.setPropertyString("ytdl-format", "bestvideo+bestaudio/best")
+                engine.setPropertyString("ytdl-raw-options", "")
+            }
+
+            val validated = PlayerLinkHandler.validate(resolvedLink, title).getOrElse {
+                reportLoadError(it.message ?: "Validation failed")
+                return@LaunchedEffect
+            }
+            activeProxySessionId = validated.proxySessionId
+
+            playerState?.reset()
+
+            // The old media was retired before resolving this link or changing its transport.
+            ensureActive()
+            engine.setPropertyString("http-header-fields", "")
+            engine.setPropertyString("user-agent", com.lagradost.cloudstream3.USER_AGENT)
+            engine.setPropertyString("referrer", "")
+
+            // Clear previous lavf options to prevent bleeding across stream loads
+            engine.setPropertyString("demuxer-lavf-o", "")
+            engine.setPropertyString("stream-lavf-o", "")
+
+            val policy = MpvSourcePolicy.forLink(isLive, resolvedLink.name, resolvedLink.url)
+            val isLiveStream = policy.live
+            val liveCache = policy.liveCache
+
+            if (isYouTube) {
+                // YouTube / yt-dlp streams:
+                // 1. Leave demuxer-lavf-o and stream-lavf-o empty so FFmpeg does not send raw reconnect Range headers to Google CDN.
+                // 2. force-seekable MUST be "no" to prevent Matroska demuxer from seeking to end of file for Cues.
+                // 3. Leave clean transport defaults for yt-dlp to supply its own signed client tokens.
+                // 4. Configure generous MPV RAM caching for instant intra-cache seeking.
+                engine.setPropertyString("cache", "yes")
+                engine.setPropertyString("demuxer-max-bytes", "250000000")
+                engine.setPropertyString("demuxer-max-back-bytes", "100000000")
+                engine.setPropertyString("cache-secs", if (liveCache) "15" else "60")
+                engine.setPropertyString("demuxer-readahead-secs", if (liveCache) "15" else "60")
+                engine.setPropertyString("cache-pause-initial", "no")
+                engine.setPropertyString("cache-pause-wait", if (liveCache) "0.5" else "2")
+                engine.setPropertyString("demuxer-seekable-cache", "yes")
+                engine.setPropertyString("hr-seek", "yes")
+                engine.setPropertyString("hr-seek-framedrop", "yes")
+                engine.setPropertyString("force-seekable", "no")
+                // Reconnect must be set at the stream (transport) layer, not the demuxer layer.
+                // Handles CDN edge-cache 4xx/5xx drops and mid-segment connection resets.
+                engine.setPropertyString("demuxer-lavf-o", "")
+                engine.setPropertyString("stream-lavf-o", "reconnect_on_http_error=4xx,5xx,reconnect_delay_max=30,reconnect_streamed=1,reconnect_on_network_error=1")
+                engine.setPropertyString("referrer", "")
+                engine.setPropertyString("ytdl-raw-options", "")
+            } else {
+                when (validated.streamKind) {
+                    PlayerLinkHandler.StreamKind.HLS -> {
+                        engine.setPropertyString("hls-bitrate", "max")
+                        val forwardBuf = if (liveCache) "150000000" else "100000000"
+                        val backBuf = if (liveCache) "80000000" else "30000000"
+                        engine.setPropertyString("demuxer-max-bytes", forwardBuf)
+                        engine.setPropertyString("demuxer-max-back-bytes", backBuf)
+                        engine.setPropertyString("cache", "yes")
+                        engine.setPropertyString("cache-secs", if (liveCache) "15" else "30")
+                        engine.setPropertyString("demuxer-readahead-secs", if (liveCache) "15" else "30")
+                        engine.setPropertyString("cache-pause-initial", "no")
+                        engine.setPropertyString("cache-pause-wait", if (liveCache) "0.5" else "3")
+                        engine.setPropertyString(
+                            "demuxer-lavf-o",
+                            "extension_picky=0,http_persistent=0,fflags=+discardcorrupt,reconnect=1,reconnect_streamed=1,reconnect_delay_max=4",
+                        )
+                        engine.setPropertyString("demuxer-seekable-cache", "yes")
+                        engine.setPropertyString("force-seekable", if (isLiveStream) "no" else "yes")
+                        engine.setPropertyString("demuxer-lavf-probesize", "1048576")
+                    }
+                    PlayerLinkHandler.StreamKind.DASH -> {
+                        engine.setPropertyString("demuxer-max-bytes", "100000000")
+                        engine.setPropertyString("demuxer-max-back-bytes", "30000000")
+                        engine.setPropertyString("cache", "yes")
+                        engine.setPropertyString("cache-secs", "30")
+                        engine.setPropertyString("demuxer-readahead-secs", "30")
+                        engine.setPropertyString("cache-pause-initial", "no")
+                        engine.setPropertyString("cache-pause-wait", "3")
+                        engine.setPropertyString("demuxer-lavf-o", "http_persistent=0,fflags=+discardcorrupt,reconnect=1,reconnect_streamed=1,reconnect_delay_max=4")
+                        engine.setPropertyString("demuxer-seekable-cache", "yes")
+                        engine.setPropertyString("force-seekable", "yes")
+                        engine.setPropertyString("demuxer-lavf-probesize", "1048576")
+                    }
+                    PlayerLinkHandler.StreamKind.PROGRESSIVE -> {
+                        engine.setPropertyString("demuxer-max-bytes", "100000000")
+                        engine.setPropertyString("demuxer-max-back-bytes", "30000000")
+                        engine.setPropertyString("cache", "yes")
+                        engine.setPropertyString("cache-secs", "30")
+                        engine.setPropertyString("demuxer-readahead-secs", "30")
+                        engine.setPropertyString("cache-pause-initial", "no")
+                        engine.setPropertyString("cache-pause-wait", "3")
+                        engine.setPropertyString("demuxer-lavf-o", "http_persistent=0,reconnect=1,reconnect_streamed=1,reconnect_delay_max=4")
+                        engine.setPropertyString("demuxer-seekable-cache", "yes")
+                        engine.setPropertyString("force-seekable", "yes")
+                    }
+                }
+
+                val referer = validated.headers.entries.firstOrNull {
+                    it.key.equals("referer", ignoreCase = true) || it.key.equals("referrer", ignoreCase = true)
+                }?.value
+                val userAgent = validated.headers.entries.firstOrNull {
+                    it.key.equals("user-agent", ignoreCase = true)
+                }?.value
+
+                engine.setPropertyString("referrer", referer ?: "")
+                engine.setPropertyString("user-agent", userAgent ?: com.lagradost.cloudstream3.USER_AGENT)
+
+                val headersStr = validated.headers.entries.joinToString(",") { "${it.key}: ${it.value.replace(",", "\\,")}" }
+                engine.setPropertyString("http-header-fields", headersStr)
+            }
+
+            val effectiveStartPositionMs = restoreSnapshot?.positionMs ?: startPositionMs
+            val startSec = effectiveStartPositionMs / 1000.0
+            restoreSnapshot?.let { restore ->
+                playerState?._positionMs?.value = restore.positionMs
+                playerState?._volume?.value = restore.volume
+                playerState?._playbackSpeed?.value = restore.playbackSpeed
+                playerState?._isMuted?.value = restore.isMuted
+                playerState?._isPaused?.value = restore.isPaused
+                playerState?._subtitleDelayMs?.value = restore.subtitleDelayMs
+                playerState?._isSubtitleVisible?.value = restore.subtitlesVisible
+                playerState?._isAudioMode?.value = restore.isAudioMode
+                engine.setPropertyString("volume", restore.volume.toString())
+                engine.setPropertyString("speed", restore.playbackSpeed.toString())
+                engine.setPropertyString("mute", if (restore.isMuted) "yes" else "no")
+                engine.setPropertyString("sub-delay", (restore.subtitleDelayMs / 1000.0).toString())
+                engine.setPropertyString("sub-visibility", if (restore.subtitlesVisible) "yes" else "no")
+            }
+            engine.setPropertyString("start", if (startSec > 0 && !isLiveStream) startSec.toString() else "none")
+
+            // Reset video track selection so new video files don't inherit disabled video
+            engine.setPropertyString("vid", "auto")
+
+            if (validated.displayTitle.isNotBlank()) {
+                engine.setPropertyString("force-media-title", validated.displayTitle)
+                engine.setPropertyString("title", validated.displayTitle)
+            }
+
+            val cleanUrl = if (isYouTube) validated.url.substringBefore("#q=") else validated.url
+            val urlTarget = if (validated.useUrlFile) {
+                PlayerLinkHandler.writeUrlListFile("cloudstream_mpv_url_", validated.displayTitle, cleanUrl).absolutePath
+            } else {
+                cleanUrl
+            }
+
+            val safeUrl = urlTarget.replace("\\", "/")
+            com.lagradost.common.logging.AppLogger.i("Loading embedded MPV media")
+
+            ensureActive()
+
+            val cmdResult = try {
+                engine.loadSource(isLiveStream, safeUrl, playbackGeneration)
+            } catch (_: Throwable) {
+                -1
+            }
+
+            if (cmdResult < 0) {
+                reportLoadError("MPV rejected the media load command")
+                return@LaunchedEffect
+            }
+            loaded = true
+
+            val shouldPause = restoreSnapshot?.isPaused ?: (shouldPauseForResume && startSec > 0)
+            engine.setPropertyString("pause", if (shouldPause) "yes" else "no")
+            playerState?._isPaused?.value = shouldPause
+
+            val sessionId = validated.proxySessionId
+            val videoUrlHost = extractVideoHost(link.url)
+
+            val finalSubtitles = subtitles.map { sub ->
+                var fixedUrl = sub.url
+                if (fixedUrl.contains("*") && videoUrlHost != null) {
+                    try {
+                        val subUri = java.net.URI(fixedUrl)
+                        if (subUri.host?.contains("*") == true) {
+                            fixedUrl = fixedUrl.replace(subUri.host, videoUrlHost)
+                        }
+                    } catch (e: Exception) {
+                        com.lagradost.common.logging.AppLogger.w("Failed to parse subtitle URI")
+                    }
+                }
+                if (sessionId != null) {
+                    sub.copy(url = com.lagradost.player.impl.proxy.LocalStreamProxy.buildProxyUrl(sessionId, fixedUrl))
+                } else {
+                    sub.copy(url = fixedUrl)
                 }
             }
-        }
+
+            engine.setPropertyString("network-timeout", "20")
+
+            val subtitleEngine = engine
+            withContext(kotlinx.coroutines.Dispatchers.IO) {
+                finalSubtitles.forEach { sub ->
+                    ensureActive()
+                    if (subtitleEngine.isHandleValid()) {
+                        try {
+                            val subEnabled = com.lagradost.common.storage.DesktopDataStore.getKey<Boolean>(PlayerConfig.PREF_SUB_ENABLED)
+                                ?: (com.lagradost.common.storage.DesktopDataStore.getKey<String>(PlayerConfig.PREF_PREFERRED_SUB_LANG) != "off")
+                            val flag = if (!subEnabled) "no" else "auto"
+                            ensureActive()
+                            subtitleEngine.executeCommandArray(arrayOf("sub-add", sub.url, flag, sub.lang, null))
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {}
+                    }
+                }
+            }
         } finally {
             if (!loaded) {
                 owner?.release()

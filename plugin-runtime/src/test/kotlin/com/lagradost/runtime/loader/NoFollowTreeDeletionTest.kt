@@ -6,8 +6,8 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 
 class NoFollowTreeDeletionTest {
     @Test fun deletesWindowsJunctionsWithoutTraversingTargets() {
@@ -19,7 +19,12 @@ class NoFollowTreeDeletionTest {
             val owned = Files.createDirectory(root.resolve("owned"))
             fun junction(link: java.nio.file.Path) {
                 val process = ProcessBuilder(
-                    "cmd.exe", "/c", "mklink", "/J", link.toString(), outside.toString(),
+                    "cmd.exe",
+                    "/c",
+                    "mklink",
+                    "/J",
+                    link.toString(),
+                    outside.toString(),
                 ).redirectErrorStream(true).start()
                 val output = process.inputStream.bufferedReader().use { it.readText() }
                 check(process.waitFor() == 0) { output }
@@ -81,6 +86,7 @@ class NoFollowTreeDeletionTest {
             NoFollowTreeDeletion.deleteIfPossible(root)
         }
     }
+
     @Test fun deletesOrdinaryNestedFiles() {
         val root = Files.createTempDirectory("orbit-cleanup-test-")
         try {

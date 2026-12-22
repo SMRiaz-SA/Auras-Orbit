@@ -599,8 +599,6 @@ object LocalStreamProxy {
                 }
             }
 
-
-
             if (sessionId.isNullOrBlank() || encodedUrl.isNullOrBlank() || encodedUrl.length > MAX_ENCODED_PROXY_URL_LENGTH) {
                 call.respond(HttpStatusCode.BadRequest)
                 return

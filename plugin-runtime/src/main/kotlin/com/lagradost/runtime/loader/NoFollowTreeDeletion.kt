@@ -1,7 +1,7 @@
 package com.lagradost.runtime.loader
 
-import com.sun.jna.Platform
 import com.sun.jna.Memory
+import com.sun.jna.Platform
 import com.sun.jna.platform.win32.Kernel32
 import com.sun.jna.platform.win32.WinBase
 import com.sun.jna.platform.win32.WinDef
@@ -10,11 +10,11 @@ import java.io.IOException
 import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.SecureDirectoryStream
-import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.attribute.BasicFileAttributeView
-import java.nio.file.NoSuchFileException
 import java.nio.file.attribute.BasicFileAttributes
 
 /** Deletes an owned tree without enumerating symbolic links or Windows reparse points. */
@@ -26,7 +26,9 @@ object NoFollowTreeDeletion {
             val flags = Kernel32.INSTANCE.GetFileAttributes(path.toAbsolutePath().toString())
             if (flags == -1) throw IOException("Cannot inspect cleanup path: $path")
             flags and WinNT.FILE_ATTRIBUTE_REPARSE_POINT != 0
-        } else false
+        } else {
+            false
+        }
         return attrs.isDirectory && !attrs.isSymbolicLink && !attrs.isOther && !reparse
     }
 
@@ -69,7 +71,9 @@ object NoFollowTreeDeletion {
                 val attrs = parent.getFileAttributeView(name, BasicFileAttributeView::class.java, NOFOLLOW_LINKS).readAttributes()
                 if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.isOther) throw IOException("Not a regular cleanup file: $path")
                 parent.deleteFile(name)
-            } else deleteSecureEntry(parent, name, 0)
+            } else {
+                deleteSecureEntry(parent, name, 0)
+            }
         }
     }
 
@@ -116,14 +120,21 @@ object NoFollowTreeDeletion {
 
     private fun openWindows(path: Path, delete: Boolean): WinNT.HANDLE? {
         val absolute = path.toString()
-        val nativePath = if (absolute.startsWith("\\\\?\\")) absolute
-            else if (absolute.startsWith("\\\\")) "\\\\?\\UNC\\" + absolute.substring(2)
-            else "\\\\?\\" + absolute
+        val nativePath = if (absolute.startsWith("\\\\?\\")) {
+            absolute
+        } else if (absolute.startsWith("\\\\")) {
+            "\\\\?\\UNC\\" + absolute.substring(2)
+        } else {
+            "\\\\?\\" + absolute
+        }
         val handle = Kernel32.INSTANCE.CreateFile(
             nativePath,
             0x80 or 0x1 or (if (delete) 0x10000 else 0), // READ_ATTRIBUTES, LIST_DIRECTORY, DELETE
             0x1, // FILE_SHARE_READ only
-            null, 3, 0x02000000 or 0x00200000, null, // OPEN_EXISTING, BACKUP_SEMANTICS, OPEN_REPARSE_POINT
+            null,
+            3,
+            0x02000000 or 0x00200000,
+            null, // OPEN_EXISTING, BACKUP_SEMANTICS, OPEN_REPARSE_POINT
         )
         if (handle == WinBase.INVALID_HANDLE_VALUE) {
             val error = Kernel32.INSTANCE.GetLastError()

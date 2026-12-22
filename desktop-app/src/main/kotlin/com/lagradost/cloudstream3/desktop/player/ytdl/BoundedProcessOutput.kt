@@ -177,6 +177,7 @@ internal class WindowsJobProcess private constructor(
         @com.sun.jna.Structure.FieldOrder("startup", "attributes")
         class StartupInfoEx : com.sun.jna.Structure() {
             @JvmField var startup = com.sun.jna.platform.win32.WinBase.STARTUPINFO()
+
             @JvmField var attributes: com.sun.jna.Pointer? = null
         }
 
@@ -185,16 +186,25 @@ internal class WindowsJobProcess private constructor(
             fun SetInformationJobObject(job: com.sun.jna.platform.win32.WinNT.HANDLE, infoClass: Int, info: com.sun.jna.Pointer, size: Int): Boolean
             fun InitializeProcThreadAttributeList(list: com.sun.jna.Pointer?, count: Int, flags: Int, size: com.sun.jna.Pointer): Boolean
             fun UpdateProcThreadAttribute(
-                list: com.sun.jna.Pointer, flags: Int, attribute: com.sun.jna.platform.win32.BaseTSD.ULONG_PTR,
-                value: com.sun.jna.Pointer, size: com.sun.jna.platform.win32.BaseTSD.SIZE_T,
-                previous: com.sun.jna.Pointer?, returned: com.sun.jna.Pointer?,
+                list: com.sun.jna.Pointer,
+                flags: Int,
+                attribute: com.sun.jna.platform.win32.BaseTSD.ULONG_PTR,
+                value: com.sun.jna.Pointer,
+                size: com.sun.jna.platform.win32.BaseTSD.SIZE_T,
+                previous: com.sun.jna.Pointer?,
+                returned: com.sun.jna.Pointer?,
             ): Boolean
             fun DeleteProcThreadAttributeList(list: com.sun.jna.Pointer)
             fun CreateProcessW(
-                application: com.sun.jna.WString, command: CharArray,
-                processAttributes: com.sun.jna.Pointer?, threadAttributes: com.sun.jna.Pointer?,
-                inheritHandles: Boolean, flags: Int, environment: com.sun.jna.Pointer?,
-                directory: com.sun.jna.WString?, startup: com.sun.jna.Pointer,
+                application: com.sun.jna.WString,
+                command: CharArray,
+                processAttributes: com.sun.jna.Pointer?,
+                threadAttributes: com.sun.jna.Pointer?,
+                inheritHandles: Boolean,
+                flags: Int,
+                environment: com.sun.jna.Pointer?,
+                directory: com.sun.jna.WString?,
+                startup: com.sun.jna.Pointer,
                 result: com.sun.jna.platform.win32.WinBase.PROCESS_INFORMATION,
             ): Boolean
         }
@@ -228,6 +238,7 @@ internal class WindowsJobProcess private constructor(
                 val one = ByteArray(1)
                 return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 255
             }
+
             @Synchronized override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
                 require(offset >= 0 && length >= 0 && offset <= buffer.size - length)
                 if (length == 0) return 0
@@ -243,6 +254,7 @@ internal class WindowsJobProcess private constructor(
                 if (offset != 0) target.copyInto(buffer, offset, 0, count.value)
                 return count.value
             }
+
             @Synchronized override fun close() {
                 if (closed.compareAndSet(false, true)) kernel.CloseHandle(handle)
             }
@@ -270,7 +282,10 @@ internal class WindowsJobProcess private constructor(
             try {
                 val job = own(api.CreateJobObjectW(null, null))
                 // Win64 JOBOBJECT_EXTENDED_LIMIT_INFORMATION, with LimitFlags at offset 16.
-                val limits = com.sun.jna.Memory(144).apply { clear(); setInt(16, 0x2000) }
+                val limits = com.sun.jna.Memory(144).apply {
+                    clear()
+                    setInt(16, 0x2000)
+                }
                 checkCall(api.SetInformationJobObject(job, 9, limits, 144), "Setting job limits")
                 fun pipe(): Pair<com.sun.jna.platform.win32.WinNT.HANDLE, com.sun.jna.platform.win32.WinNT.HANDLE> {
                     val read = com.sun.jna.platform.win32.WinNT.HANDLEByReference()
@@ -298,9 +313,18 @@ internal class WindowsJobProcess private constructor(
                 }
                 try {
                     fun attribute(id: Long, value: com.sun.jna.Pointer, bytes: Long) {
-                        checkCall(api.UpdateProcThreadAttribute(attributeList, 0,
-                            com.sun.jna.platform.win32.BaseTSD.ULONG_PTR(id), value,
-                            com.sun.jna.platform.win32.BaseTSD.SIZE_T(bytes), null, null), "Setting process attribute")
+                        checkCall(
+                            api.UpdateProcThreadAttribute(
+                                attributeList,
+                                0,
+                                com.sun.jna.platform.win32.BaseTSD.ULONG_PTR(id),
+                                value,
+                                com.sun.jna.platform.win32.BaseTSD.SIZE_T(bytes),
+                                null,
+                                null,
+                            ),
+                            "Setting process attribute",
+                        )
                     }
                     attribute(0x2000d, jobs, 8)
                     attribute(0x20002, handles, 24)
@@ -315,8 +339,10 @@ internal class WindowsJobProcess private constructor(
                     }
                     val result = com.sun.jna.platform.win32.WinBase.PROCESS_INFORMATION()
                     val command = (args.joinToString(" ", transform = ::quoteArgument) + 0.toChar()).toCharArray()
-                    val started = api.CreateProcessW(com.sun.jna.WString(args[0]), command, null, null, true,
-                        0x80000 or 0x08000000, null, null, startup.pointer, result)
+                    val started = api.CreateProcessW(
+                        com.sun.jna.WString(args[0]), command, null, null, true,
+                        0x80000 or 0x08000000, null, null, startup.pointer, result,
+                    )
                     checkCall(started, "Starting contained metadata process")
                     val process = own(result.hProcess)
                     own(result.hThread)

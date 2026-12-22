@@ -1,7 +1,7 @@
 package com.lagradost.cloudstream3.desktop.repo
 
-import kotlinx.coroutines.runBlocking
 import com.lagradost.runtime.loader.NoFollowTreeDeletion
+import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Test
 import java.io.File
 import java.nio.file.Files
@@ -179,12 +179,19 @@ class PluginCandidateTransactionTest {
         var junction: File? = null
         try {
             PluginCandidateTransaction.install(
-                active, { active }, stage, extensions,
+                active,
+                { active },
+                stage,
+                extensions,
                 download = { candidate, directory ->
                     junction = directory.resolve("junction")
                     val process = ProcessBuilder(
-                        "cmd.exe", "/c", "mklink", "/J",
-                        junction!!.absolutePath, outside.absolutePath,
+                        "cmd.exe",
+                        "/c",
+                        "mklink",
+                        "/J",
+                        junction!!.absolutePath,
+                        outside.absolutePath,
                     ).redirectErrorStream(true).start()
                     val output = process.inputStream.bufferedReader().use { it.readText() }
                     check(process.waitFor() == 0) { output }

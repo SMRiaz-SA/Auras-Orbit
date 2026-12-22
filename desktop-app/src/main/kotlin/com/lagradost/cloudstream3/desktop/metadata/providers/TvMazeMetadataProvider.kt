@@ -177,7 +177,8 @@ object TvMazeMetadataProvider : MetadataProvider {
                         val candName = cand.name ?: ""
                         val candYear = cand.premiered?.substringBefore("-")?.toIntOrNull()
                         if (acceptsTvMazeIdentity(null, cand.externals?.imdb, targetYear, candYear) &&
-                            StringUtils.isTitleMatch(cleanName, candName, targetYear, candYear, isTv = true)) {
+                            StringUtils.isTitleMatch(cleanName, candName, targetYear, candYear, isTv = true)
+                        ) {
                             show = cand
                         } else {
                             show = null
@@ -280,7 +281,10 @@ object TvMazeMetadataProvider : MetadataProvider {
 
                 val imdb = context.directImdbId ?: match?.imdbId
                 fun accepts(show: TvMazeShow): Boolean = acceptsTvMazeIdentity(
-                    imdb, show.externals?.imdb, loaded.year, show.premiered?.substringBefore("-")?.toIntOrNull(),
+                    imdb,
+                    show.externals?.imdb,
+                    loaded.year,
+                    show.premiered?.substringBefore("-")?.toIntOrNull(),
                 )
                 if (showData != null && !accepts(showData)) showData = null
                 if (!imdb.isNullOrBlank()) {

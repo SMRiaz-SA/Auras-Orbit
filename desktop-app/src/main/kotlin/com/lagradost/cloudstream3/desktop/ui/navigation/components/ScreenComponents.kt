@@ -116,7 +116,10 @@ class DetailsComponent(
     val config: Config.Details,
 ) : ComponentContext by componentContext {
     val api: MainAPI? = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
-        null, config.providerName, config.sourcePluginId, APIHolder.allProviders,
+        null,
+        config.providerName,
+        config.sourcePluginId,
+        APIHolder.allProviders,
     )
 
     val viewModel = instanceKeeper.getOrCreate(key = "Details_${config.providerName}_${config.sourcePluginId}_${config.url}") {

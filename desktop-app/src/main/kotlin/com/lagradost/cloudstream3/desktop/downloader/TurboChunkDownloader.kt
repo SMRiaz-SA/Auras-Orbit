@@ -1,8 +1,8 @@
 package com.lagradost.cloudstream3.desktop.downloader
 
-import com.lagradost.runtime.loader.NoFollowTreeDeletion
 import com.lagradost.common.logging.AppLogger
 import com.lagradost.player.impl.proxy.CrossOriginRedirectHeaderInterceptor
+import com.lagradost.runtime.loader.NoFollowTreeDeletion
 import kotlinx.coroutines.*
 import kotlinx.coroutines.CancellableContinuation
 import okhttp3.Call
@@ -19,9 +19,9 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
-import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -830,7 +830,9 @@ internal fun validateStagingFiles(part: File) {
             val flags = com.sun.jna.platform.win32.Kernel32.INSTANCE.GetFileAttributes(file.path)
             if (flags == -1) throw IOException("Cannot inspect download staging file")
             flags and com.sun.jna.platform.win32.WinNT.FILE_ATTRIBUTE_REPARSE_POINT != 0
-        } else false
+        } else {
+            false
+        }
         if (!attrs.isRegularFile || attrs.isSymbolicLink || attrs.isOther || reparse || file.canonicalFile != file) {
             throw IOException("Redirected download staging file: $file")
         }

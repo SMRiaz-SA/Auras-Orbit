@@ -1,13 +1,13 @@
 package com.lagradost.runtime.loader
 
+import com.googlecode.d2j.dex.writer.DexFileWriter
 import org.junit.jupiter.api.Test
 import org.objectweb.asm.MethodTooLargeException
-import com.googlecode.d2j.dex.writer.DexFileWriter
 import java.nio.file.Files
 import java.util.zip.ZipFile
 import kotlin.test.assertContentEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull

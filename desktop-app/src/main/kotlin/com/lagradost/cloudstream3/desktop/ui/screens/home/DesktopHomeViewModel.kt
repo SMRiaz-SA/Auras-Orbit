@@ -510,7 +510,8 @@ class DesktopHomeViewModel(
         val items = visibleSections.flatMap { section ->
             section.list.map {
                 HomeDiscoveryItem(
-                    source.provider.name, it,
+                    source.provider.name,
+                    it,
                     com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.sourceId(source.provider),
                 )
             }

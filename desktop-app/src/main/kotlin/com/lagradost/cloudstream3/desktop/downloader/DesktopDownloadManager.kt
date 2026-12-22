@@ -75,31 +75,36 @@ object DesktopDownloadManager {
         if (!runCatching {
                 NoFollowTreeDeletion.isDirectoryWithoutLinks(root) && root.toRealPath() == root
             }.getOrDefault(false)
-        ) return 0L
+        ) {
+            return 0L
+        }
 
         // Count regular files for the storage display. Deletion itself uses locked,
         // no-follow traversal, independently of this best-effort measurement.
         var bytes = 0L
         runCatching {
-            Files.walkFileTree(root, object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
-                override fun preVisitDirectory(
-                    dir: java.nio.file.Path,
-                    attrs: java.nio.file.attribute.BasicFileAttributes,
-                ): java.nio.file.FileVisitResult =
-                    if (NoFollowTreeDeletion.isDirectoryWithoutLinks(dir)) {
-                        java.nio.file.FileVisitResult.CONTINUE
-                    } else {
-                        java.nio.file.FileVisitResult.SKIP_SUBTREE
-                    }
+            Files.walkFileTree(
+                root,
+                object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
+                    override fun preVisitDirectory(
+                        dir: java.nio.file.Path,
+                        attrs: java.nio.file.attribute.BasicFileAttributes,
+                    ): java.nio.file.FileVisitResult =
+                        if (NoFollowTreeDeletion.isDirectoryWithoutLinks(dir)) {
+                            java.nio.file.FileVisitResult.CONTINUE
+                        } else {
+                            java.nio.file.FileVisitResult.SKIP_SUBTREE
+                        }
 
-                override fun visitFile(
-                    file: java.nio.file.Path,
-                    attrs: java.nio.file.attribute.BasicFileAttributes,
-                ): java.nio.file.FileVisitResult {
-                    if (attrs.isRegularFile && !attrs.isSymbolicLink) bytes += attrs.size()
-                    return java.nio.file.FileVisitResult.CONTINUE
-                }
-            })
+                    override fun visitFile(
+                        file: java.nio.file.Path,
+                        attrs: java.nio.file.attribute.BasicFileAttributes,
+                    ): java.nio.file.FileVisitResult {
+                        if (attrs.isRegularFile && !attrs.isSymbolicLink) bytes += attrs.size()
+                        return java.nio.file.FileVisitResult.CONTINUE
+                    }
+                },
+            )
         }.getOrElse { bytes = 0L }
         NoFollowTreeDeletion.delete(root)
         return bytes

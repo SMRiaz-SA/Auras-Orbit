@@ -1,12 +1,12 @@
 package com.lagradost.cloudstream3.desktop.downloader
 
 import com.lagradost.runtime.loader.NoFollowTreeDeletion
+import org.junit.jupiter.api.Assumptions
+import org.junit.jupiter.api.Test
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.util.UUID
-import org.junit.jupiter.api.Assumptions
-import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 

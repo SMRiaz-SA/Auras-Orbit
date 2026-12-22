@@ -4,7 +4,8 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
-Local stabilization candidate 1.0.0.35 (not published).
+
+## [1.0.0.35](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.35) — 2026-12-23
 
 - Android: require HTTPS for Jellyfin credentials and playback except on literal loopback addresses.
 
@@ -15,7 +16,7 @@ Local stabilization candidate 1.0.0.35 (not published).
 - Android: bound repeated remote VOD HTTP failures, detect stuck playback and measure source recovery without logging stream URLs.
 - Android TV: respect logical rail and sidebar directions in right-to-left layouts.
 - Android: reject duplicate and stale installer callbacks and abandon sessions with missing confirmation.
-- Documentation: reconcile Android download links with published 1.0.0.34.
+- Documentation: update Android download links for 1.0.0.35.
 
 ## [1.0.0.34](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.34) — 2026-12-20
 

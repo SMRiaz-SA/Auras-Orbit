@@ -17,8 +17,10 @@ internal fun bundledWindowsMpv(resources: String?): File {
     require(root.isAbsolute) { "Application resources must be an absolute path" }
     val directory = root.resolve("mpv")
     val library = directory.resolve("libmpv-2.dll")
-    require(Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS) &&
-        Files.isRegularFile(library.toPath(), LinkOption.NOFOLLOW_LINKS) && library.length() > 0) {
+    require(
+        Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+            Files.isRegularFile(library.toPath(), LinkOption.NOFOLLOW_LINKS) && library.length() > 0,
+    ) {
         "Bundled Windows MPV runtime is missing"
     }
     return library.canonicalFile

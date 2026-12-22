@@ -1,7 +1,7 @@
 package com.lagradost.cloudstream3.desktop.download
 
-import kotlin.test.assertFailsWith
 import kotlin.test.Test
+import kotlin.test.assertFailsWith
 
 class DownloadSizeLimitsTest {
     @Test fun declaredAndStreamingLimitsAreEnforced() {

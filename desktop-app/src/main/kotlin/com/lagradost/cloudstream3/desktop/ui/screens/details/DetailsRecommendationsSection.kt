@@ -108,7 +108,10 @@ fun DetailsRecommendationsSection(
             ) { index ->
                 val rec = displayRecs[index]
                 val recProvider = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
-                    null, rec.apiName, null, com.lagradost.cloudstream3.APIHolder.allProviders,
+                    null,
+                    rec.apiName,
+                    null,
+                    com.lagradost.cloudstream3.APIHolder.allProviders,
                 )
                 if (recProvider != null) {
                     PosterCard(

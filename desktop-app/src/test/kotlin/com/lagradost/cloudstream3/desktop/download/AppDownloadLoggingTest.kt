@@ -15,8 +15,10 @@ class AppDownloadLoggingTest {
         val logStatements = source.lineSequence().filter { "AppLogger." in it }.toList()
         assertTrue(logStatements.any { "Download completed" in it })
         assertTrue(logStatements.any { "Download cancelled" in it })
-        assertFalse(logStatements.any { line ->
-            listOf("targetFile", "tempFile", "title", "absolutePath", "url").any { it in line }
-        })
+        assertFalse(
+            logStatements.any { line ->
+                listOf("targetFile", "tempFile", "title", "absolutePath", "url").any { it in line }
+            },
+        )
     }
 }

@@ -25,7 +25,12 @@ class DexConversionWorkerTest {
             val marker = Files.writeString(outside.resolve(PluginArchiveFilter.TRANSIENT_WORK_MARKER), "keep")
             val junction = root.resolve("work")
             val process = ProcessBuilder(
-                "cmd.exe", "/c", "mklink", "/J", junction.toString(), outside.toString(),
+                "cmd.exe",
+                "/c",
+                "mklink",
+                "/J",
+                junction.toString(),
+                outside.toString(),
             ).redirectErrorStream(true).start()
             val output = process.inputStream.bufferedReader().use { it.readText() }
             check(process.waitFor() == 0) { output }

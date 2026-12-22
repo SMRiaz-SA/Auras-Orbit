@@ -163,10 +163,14 @@ class DesktopMpvEngine(
     private var lastPos = 0.0
     private var lastDur = 0.0
     private val liveRecovery = MpvLiveEofRecovery()
+
     @Volatile private var liveReloadTarget: String? = null
+
     @Volatile private var sourceGeneration = 0L
     private var attemptGeneration = -1L
+
     @Volatile private var sourceEntryId: Long? = null
+
     @Volatile private var sourceStarted = false
 
     /** Invalidate queued events before stopping or replacing the current source. */
@@ -333,42 +337,42 @@ class DesktopMpvEngine(
 
             fun handleEof(generation: Long = sourceGeneration) {
                 synchronized(this@DesktopMpvEngine) {
-                if (!sourceStarted || generation != sourceGeneration) return
-                if (isLive) {
-                    val target = liveReloadTarget
-                    if (target == null) {
-                        if (completion.reportError()) reportPlaybackError("Live stream cannot be reconnected")
-                        return
-                    }
-                    when (liveRecovery.onEof(System.nanoTime() / 1_000_000)) {
-                        MpvLiveEofRecovery.Action.RELOAD -> {
-                            pendingLiveRetry.cancel()
-                            AppLogger.i("DesktopMpvEngine", "Reconnecting live stream after EOF")
-                            if (loadEntry(target) < 0 && completion.reportError()) {
-                                reportPlaybackError("MPV rejected the live reconnect")
+                    if (!sourceStarted || generation != sourceGeneration) return
+                    if (isLive) {
+                        val target = liveReloadTarget
+                        if (target == null) {
+                            if (completion.reportError()) reportPlaybackError("Live stream cannot be reconnected")
+                            return
+                        }
+                        when (liveRecovery.onEof(System.nanoTime() / 1_000_000)) {
+                            MpvLiveEofRecovery.Action.RELOAD -> {
+                                pendingLiveRetry.cancel()
+                                AppLogger.i("DesktopMpvEngine", "Reconnecting live stream after EOF")
+                                if (loadEntry(target) < 0 && completion.reportError()) {
+                                    reportPlaybackError("MPV rejected the live reconnect")
+                                }
+                            }
+                            MpvLiveEofRecovery.Action.FAILED -> {
+                                if (completion.reportError()) reportPlaybackError("Live stream ended after reconnect attempts")
+                            }
+                            MpvLiveEofRecovery.Action.WAIT -> {
+                                liveRecovery.retryAt()?.let { pendingLiveRetry.schedule(sourceGeneration, it) }
                             }
                         }
-                        MpvLiveEofRecovery.Action.FAILED -> {
-                            if (completion.reportError()) reportPlaybackError("Live stream ended after reconnect attempts")
+                        return
+                    }
+                    when (completion.eof(lastPos, lastDur)) {
+                        MpvPlaybackCompletion.Decision.FAILED -> {
+                            val reason = lastStreamErrorReason ?: "Stream ended before playback completed"
+                            AppLogger.w("DesktopMpvEngine", "Premature EOF at ${lastPos}s of ${lastDur}s: $reason")
+                            reportPlaybackError(reason)
                         }
-                        MpvLiveEofRecovery.Action.WAIT -> {
-                            liveRecovery.retryAt()?.let { pendingLiveRetry.schedule(sourceGeneration, it) }
+                        MpvPlaybackCompletion.Decision.FINISHED -> {
+                            AppLogger.i("DesktopMpvEngine", "Stream reached genuine EOF.")
+                            onFinished()
                         }
+                        null -> Unit
                     }
-                    return
-                }
-                when (completion.eof(lastPos, lastDur)) {
-                    MpvPlaybackCompletion.Decision.FAILED -> {
-                        val reason = lastStreamErrorReason ?: "Stream ended before playback completed"
-                        AppLogger.w("DesktopMpvEngine", "Premature EOF at ${lastPos}s of ${lastDur}s: $reason")
-                        reportPlaybackError(reason)
-                    }
-                    MpvPlaybackCompletion.Decision.FINISHED -> {
-                        AppLogger.i("DesktopMpvEngine", "Stream reached genuine EOF.")
-                        onFinished()
-                    }
-                    null -> Unit
-                }
                 }
             }
 
@@ -572,51 +576,51 @@ class DesktopMpvEngine(
                                 break
                             }
                             6 -> { // MPV_EVENT_START_FILE
-                              synchronized(this@DesktopMpvEngine) {
-                                val entryId = event.data?.getLong(0)
-                                if (entryId != null && entryId == sourceEntryId) {
-                                sourceStarted = true
-                                AppLogger.i("DesktopMpvEngine", "Starting new media stream (MPV_EVENT_START_FILE)")
-                                lastStreamErrorReason = null
-                                waitingForTimePosReset = false
-                                hasEverPlayed = false
-                                lastPos = 0.0
-                                lastDur = 0.0
-                                playbackStartedAt = 0L
-                                diagnosticLogged = false
-                                hasAutoSwitchedAudio = false
-                                completion.reset()
-                                playerState?._isAudioOnlyStream?.value = false
+                                synchronized(this@DesktopMpvEngine) {
+                                    val entryId = event.data?.getLong(0)
+                                    if (entryId != null && entryId == sourceEntryId) {
+                                        sourceStarted = true
+                                        AppLogger.i("DesktopMpvEngine", "Starting new media stream (MPV_EVENT_START_FILE)")
+                                        lastStreamErrorReason = null
+                                        waitingForTimePosReset = false
+                                        hasEverPlayed = false
+                                        lastPos = 0.0
+                                        lastDur = 0.0
+                                        playbackStartedAt = 0L
+                                        diagnosticLogged = false
+                                        hasAutoSwitchedAudio = false
+                                        completion.reset()
+                                        playerState?._isAudioOnlyStream?.value = false
+                                    }
                                 }
-                              }
                             }
                             7 -> { // MPV_EVENT_END_FILE
                                 val endFilePtr = event.data
                                 if (endFilePtr != null) {
                                     val endFile = MpvLibrary.MpvEventEndFile(endFilePtr)
-                                  synchronized(this@DesktopMpvEngine) {
-                                    if (endFile.playlist_entry_id != sourceEntryId) return@synchronized
-                                    AppLogger.i("DesktopMpvEngine", "Media ended (reason=${endFile.reason}, error=${endFile.error})")
-                                    if (endFile.reason == 4) { // MPV_END_FILE_REASON_ERROR
-                                        val errDesc = lastStreamErrorReason ?: when (endFile.error) {
-                                            -2 -> "Failed to load stream (Dead link or HTTP Error)"
-                                            -3 -> "Stream format unsupported"
-                                            -4 -> "No audio/video streams found"
-                                            -8 -> "Connection timed out"
-                                            else -> "Stream playback error (code ${endFile.error})"
+                                    synchronized(this@DesktopMpvEngine) {
+                                        if (endFile.playlist_entry_id != sourceEntryId) return@synchronized
+                                        AppLogger.i("DesktopMpvEngine", "Media ended (reason=${endFile.reason}, error=${endFile.error})")
+                                        if (endFile.reason == 4) { // MPV_END_FILE_REASON_ERROR
+                                            val errDesc = lastStreamErrorReason ?: when (endFile.error) {
+                                                -2 -> "Failed to load stream (Dead link or HTTP Error)"
+                                                -3 -> "Stream format unsupported"
+                                                -4 -> "No audio/video streams found"
+                                                -8 -> "Connection timed out"
+                                                else -> "Stream playback error (code ${endFile.error})"
+                                            }
+                                            if (completion.reportError()) {
+                                                AppLogger.e("DesktopMpvEngine", "Stream error: $errDesc")
+                                                reportPlaybackError(errDesc)
+                                            }
+                                        } else if (endFile.reason == 0) { // MPV_END_FILE_REASON_EOF
+                                            handleEof()
+                                        } else if (endFile.reason == 5 && endFile.playlist_insert_num_entries > 0) {
+                                            // MPV expanded a playlist entry into a new entry.
+                                            sourceEntryId = endFile.playlist_insert_id
+                                            sourceStarted = false
                                         }
-                                        if (completion.reportError()) {
-                                            AppLogger.e("DesktopMpvEngine", "Stream error: $errDesc")
-                                            reportPlaybackError(errDesc)
-                                        }
-                                    } else if (endFile.reason == 0) { // MPV_END_FILE_REASON_EOF
-                                        handleEof()
-                                    } else if (endFile.reason == 5 && endFile.playlist_insert_num_entries > 0) {
-                                        // MPV expanded a playlist entry into a new entry.
-                                        sourceEntryId = endFile.playlist_insert_id
-                                        sourceStarted = false
                                     }
-                                  }
                                 }
                             }
                             2 -> { // MPV_EVENT_LOG_MESSAGE
@@ -651,106 +655,105 @@ class DesktopMpvEngine(
                                 waitingForTimePosReset = false
                                 lastTrackPollMs = System.currentTimeMillis()
                                 pollTracksAndChapters(handle)
-
                             }
                             22 -> { // MPV_EVENT_PROPERTY_CHANGE
-                              synchronized(this@DesktopMpvEngine) {
-                                val propPtr = event.data
-                                if (propPtr != null) {
-                                    val prop = MpvLibrary.MpvEventProperty(propPtr)
-                                    val name = prop.name
-                                    if (name != null && prop.format != 0 && prop.data != null) {
-                                        if (!sourceStarted && (name == "time-pos" || name == "duration" || name == "eof-reached")) return@synchronized
-                                        when (name) {
-                                            "time-pos" -> {
-                                                if (prop.format == 5) {
-                                                    val newPos = prop.data!!.getDouble(0)
-                                                    if (newPos >= 0.0) {
-                                                        lastPos = newPos
-                                                        observePlaybackPosition(newPos)
-                                                    }
-                                                    if (lastPos > 0.1) waitingForTimePosReset = false
+                                synchronized(this@DesktopMpvEngine) {
+                                    val propPtr = event.data
+                                    if (propPtr != null) {
+                                        val prop = MpvLibrary.MpvEventProperty(propPtr)
+                                        val name = prop.name
+                                        if (name != null && prop.format != 0 && prop.data != null) {
+                                            if (!sourceStarted && (name == "time-pos" || name == "duration" || name == "eof-reached")) return@synchronized
+                                            when (name) {
+                                                "time-pos" -> {
+                                                    if (prop.format == 5) {
+                                                        val newPos = prop.data!!.getDouble(0)
+                                                        if (newPos >= 0.0) {
+                                                            lastPos = newPos
+                                                            observePlaybackPosition(newPos)
+                                                        }
+                                                        if (lastPos > 0.1) waitingForTimePosReset = false
 
-                                                    // 30s diagnostic
-                                                    if (!diagnosticLogged && playbackStartedAt > 0 &&
-                                                        System.currentTimeMillis() - playbackStartedAt > 30_000
-                                                    ) {
-                                                        diagnosticLogged = true
-                                                        val dVo = MpvLibrary.getPropertyString(handle, "current-vo")
-                                                        val dHwdec = MpvLibrary.getPropertyString(handle, "hwdec-current")
-                                                        val dCodec = MpvLibrary.getPropertyString(handle, "video-codec")
-                                                        val dFps = MpvLibrary.getPropertyString(handle, "estimated-vf-fps")
-                                                        val dW = MpvLibrary.getPropertyString(handle, "width")
-                                                        val dH = MpvLibrary.getPropertyString(handle, "height")
-                                                        AppLogger.i("DesktopMpvEngine", "MPV 30s Diag -> VO: $dVo, HWDEC: $dHwdec, Codec: $dCodec, FPS: $dFps, Res: ${dW}x$dH")
-                                                    }
+                                                        // 30s diagnostic
+                                                        if (!diagnosticLogged && playbackStartedAt > 0 &&
+                                                            System.currentTimeMillis() - playbackStartedAt > 30_000
+                                                        ) {
+                                                            diagnosticLogged = true
+                                                            val dVo = MpvLibrary.getPropertyString(handle, "current-vo")
+                                                            val dHwdec = MpvLibrary.getPropertyString(handle, "hwdec-current")
+                                                            val dCodec = MpvLibrary.getPropertyString(handle, "video-codec")
+                                                            val dFps = MpvLibrary.getPropertyString(handle, "estimated-vf-fps")
+                                                            val dW = MpvLibrary.getPropertyString(handle, "width")
+                                                            val dH = MpvLibrary.getPropertyString(handle, "height")
+                                                            AppLogger.i("DesktopMpvEngine", "MPV 30s Diag -> VO: $dVo, HWDEC: $dHwdec, Codec: $dCodec, FPS: $dFps, Res: ${dW}x$dH")
+                                                        }
 
-                                                    val now = System.currentTimeMillis()
-                                                    if (now - lastUiPositionEmit >= 100) {
-                                                        lastUiPositionEmit = now
-                                                        val posMs = (lastPos * 1000).toLong()
-                                                        playerState?.updatePositionFromPlayer(posMs)
-                                                        onPositionChange(posMs, (lastDur * 1000).toLong())
+                                                        val now = System.currentTimeMillis()
+                                                        if (now - lastUiPositionEmit >= 100) {
+                                                            lastUiPositionEmit = now
+                                                            val posMs = (lastPos * 1000).toLong()
+                                                            playerState?.updatePositionFromPlayer(posMs)
+                                                            onPositionChange(posMs, (lastDur * 1000).toLong())
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            "duration" -> {
-                                                if (prop.format == 5) {
-                                                    lastDur = prop.data!!.getDouble(0)
-                                                    playerState?._durationMs?.value = (lastDur * 1000).toLong()
+                                                "duration" -> {
+                                                    if (prop.format == 5) {
+                                                        lastDur = prop.data!!.getDouble(0)
+                                                        playerState?._durationMs?.value = (lastDur * 1000).toLong()
+                                                    }
                                                 }
-                                            }
-                                            "pause" -> {
-                                                if (prop.format == 3) {
-                                                    val paused = prop.data!!.getInt(0) != 0
-                                                    _isPaused.value = paused
-                                                    playerState?._isPaused?.value = paused
+                                                "pause" -> {
+                                                    if (prop.format == 3) {
+                                                        val paused = prop.data!!.getInt(0) != 0
+                                                        _isPaused.value = paused
+                                                        playerState?._isPaused?.value = paused
+                                                    }
                                                 }
-                                            }
-                                            "paused-for-cache" -> {
-                                                if (prop.format == 3) playerState?._isBuffering?.value = prop.data!!.getInt(0) != 0
-                                            }
-                                            "mute" -> {
-                                                if (prop.format == 3) playerState?._isMuted?.value = prop.data!!.getInt(0) != 0
-                                            }
-                                            "sub-visibility" -> {
-                                                if (prop.format == 3) playerState?._isSubtitleVisible?.value = prop.data!!.getInt(0) != 0
-                                            }
-                                            "volume" -> {
-                                                if (prop.format == 5) {
-                                                    val vol = prop.data!!.getDouble(0).toFloat()
-                                                    _volume.value = vol.toDouble()
-                                                    playerState?._volume?.value = vol
+                                                "paused-for-cache" -> {
+                                                    if (prop.format == 3) playerState?._isBuffering?.value = prop.data!!.getInt(0) != 0
                                                 }
-                                            }
-                                            "speed" -> {
-                                                if (prop.format == 5) {
-                                                    val sp = prop.data!!.getDouble(0).toFloat()
-                                                    _speed.value = sp.toDouble()
-                                                    playerState?._playbackSpeed?.value = sp
+                                                "mute" -> {
+                                                    if (prop.format == 3) playerState?._isMuted?.value = prop.data!!.getInt(0) != 0
                                                 }
-                                            }
-                                            "core-idle" -> {
-                                                if (prop.format == 3 && !hasEverPlayed) {
-                                                    playerState?._isProbing?.value = prop.data!!.getInt(0) != 0
+                                                "sub-visibility" -> {
+                                                    if (prop.format == 3) playerState?._isSubtitleVisible?.value = prop.data!!.getInt(0) != 0
                                                 }
-                                            }
-                                            "eof-reached" -> {
-                                                if (prop.format == 3) {
-                                                    val isEof = prop.data!!.getInt(0) != 0
-                                                    if (isEof && !waitingForTimePosReset &&
-                                                        MpvLibrary.getPropertyString(handle, "eof-reached") == "yes"
-                                                    ) {
-                                                        handleEof(sourceGeneration)
-                                                    } else if (!isEof && lastDur > 0 && lastPos < lastDur - 5.0) {
-                                                        completion.allowNextEof()
+                                                "volume" -> {
+                                                    if (prop.format == 5) {
+                                                        val vol = prop.data!!.getDouble(0).toFloat()
+                                                        _volume.value = vol.toDouble()
+                                                        playerState?._volume?.value = vol
+                                                    }
+                                                }
+                                                "speed" -> {
+                                                    if (prop.format == 5) {
+                                                        val sp = prop.data!!.getDouble(0).toFloat()
+                                                        _speed.value = sp.toDouble()
+                                                        playerState?._playbackSpeed?.value = sp
+                                                    }
+                                                }
+                                                "core-idle" -> {
+                                                    if (prop.format == 3 && !hasEverPlayed) {
+                                                        playerState?._isProbing?.value = prop.data!!.getInt(0) != 0
+                                                    }
+                                                }
+                                                "eof-reached" -> {
+                                                    if (prop.format == 3) {
+                                                        val isEof = prop.data!!.getInt(0) != 0
+                                                        if (isEof && !waitingForTimePosReset &&
+                                                            MpvLibrary.getPropertyString(handle, "eof-reached") == "yes"
+                                                        ) {
+                                                            handleEof(sourceGeneration)
+                                                        } else if (!isEof && lastDur > 0 && lastPos < lastDur - 5.0) {
+                                                            completion.allowNextEof()
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                              }
                             }
                         }
                     }

@@ -537,7 +537,10 @@ fun CloudstreamApp(rootComponent: RootComponent) {
                                                     }
                                                     is RootComponent.Child.CategoryGrid -> {
                                                         val api = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
-                                                            null, child.component.providerName, null, com.lagradost.cloudstream3.APIHolder.allProviders,
+                                                            null,
+                                                            child.component.providerName,
+                                                            null,
+                                                            com.lagradost.cloudstream3.APIHolder.allProviders,
                                                         )
                                                         if (api != null) {
                                                             val content = com.lagradost.cloudstream3.desktop.ui.screens.CategoryGridCache.getContent(child.component.providerName, child.component.title)

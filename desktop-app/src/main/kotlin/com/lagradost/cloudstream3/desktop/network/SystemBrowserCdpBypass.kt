@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.desktop.network
 
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
+import com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerDirectory
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.common.logging.AppLogger
 import com.lagradost.common.net.readBoundedBytes
@@ -10,7 +11,6 @@ import kotlinx.coroutines.*
 import okhttp3.*
 import java.io.File
 import java.net.URI
-import com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerDirectory
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.util.concurrent.ConcurrentHashMap
@@ -330,7 +330,7 @@ object SystemBrowserCdpBypass {
                 processArgs.add("--dns-over-https-templates=$dohUrl")
                 processArgs.add("--force-fieldtrials=DoHTrial/Group1")
                 processArgs.add("--force-fieldtrial-params=DoHTrial.Group1:Fallback/false/Templates/$encodedDoh")
-            AppLogger.i("$TAG: Configured Chromium solver with DoH")
+                AppLogger.i("$TAG: Configured Chromium solver with DoH")
             }
 
             val process = ProcessBuilder(processArgs).start()
@@ -394,7 +394,7 @@ object SystemBrowserCdpBypass {
                             cookieManager.setCookie(targetUrl, "${cookie.name}=${cookie.value}")
                         }
                     } catch (e: Exception) {
-                AppLogger.w("$TAG: Failed to sync cookies to CookieManager (${e.javaClass.simpleName})")
+                        AppLogger.w("$TAG: Failed to sync cookies to CookieManager (${e.javaClass.simpleName})")
                     }
 
                     // Hold session as pending — will be closed immediately when cache or OkHttp succeeds,
@@ -423,7 +423,6 @@ object SystemBrowserCdpBypass {
                 deferred.complete(false)
                 throw e
             }
-
         } finally {
             runCatching { profileToClean?.let { NoFollowTreeDeletion.deleteIfPossible(it.toPath()) } }
             deferred.complete(false)
@@ -800,7 +799,7 @@ object SystemBrowserCdpBypass {
                             if (id == 9003 && tree.has("result")) {
                                 val ua = tree.get("result")?.get("userAgent")?.asText() ?: ""
                                 capturedUa = ua
-                                    AppLogger.i("$TAG: Captured browser User-Agent.")
+                                AppLogger.i("$TAG: Captured browser User-Agent.")
                                 checkCompletion()
                                 return
                             }
@@ -1325,7 +1324,7 @@ object SystemBrowserCdpBypass {
         } else {
             "https://$host/"
         }
-            AppLogger.i("$TAG: Navigating active session...")
+        AppLogger.i("$TAG: Navigating active session...")
         val navExpr = "(function(){ location.href = " + mapper.writeValueAsString(rootUrl) + "; return 'navigating'; })()"
         evaluateJs(session, navExpr, 3000L)
 

@@ -13,8 +13,10 @@ internal fun bundledWindowsPlayerBridge(resources: String?): File {
     require(root.isAbsolute) { "Application resources must be an absolute path" }
     val directory = root.resolve("jni")
     val library = directory.resolve("player_bridge.dll")
-    require(Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS) &&
-        Files.isRegularFile(library.toPath(), LinkOption.NOFOLLOW_LINKS) && library.length() > 0) {
+    require(
+        Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+            Files.isRegularFile(library.toPath(), LinkOption.NOFOLLOW_LINKS) && library.length() > 0,
+    ) {
         "Bundled Windows player bridge is missing"
     }
     return library.canonicalFile
@@ -199,7 +201,6 @@ object NativePlayerBridge {
             isDaemon = true
             start()
         }
-
     }
 
     /**

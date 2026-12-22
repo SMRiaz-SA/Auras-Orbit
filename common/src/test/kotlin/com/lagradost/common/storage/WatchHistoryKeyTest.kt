@@ -40,6 +40,7 @@ class WatchHistoryKeyTest {
             ),
         )
     }
+
     @Test
     fun providerOwnersHaveDistinctKeysAndLegacyKeysRemainStable() {
         val url = "https://fixture.invalid/shared"

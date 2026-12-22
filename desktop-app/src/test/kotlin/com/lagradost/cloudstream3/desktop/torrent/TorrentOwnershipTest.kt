@@ -21,11 +21,16 @@ class TorrentOwnershipTest {
         val events = mutableListOf<String>()
         var attempts = 0
         val ownership = TorrentOwnership(
-            add = { _, _ -> events += "add"; "hash" },
+            add = { _, _ ->
+                events += "add"
+                "hash"
+            },
             drop = {
                 attempts++
                 events += "drop"
-                if (attempts == 1) false else {
+                if (attempts == 1) {
+                    false
+                } else {
                     retryStarted.complete(Unit)
                     finishRetry.await()
                     true
@@ -49,7 +54,10 @@ class TorrentOwnershipTest {
         var attempts = 0
         val ownership = TorrentOwnership(
             add = { _, _ -> "hash" },
-            drop = { attempts++; throw IllegalStateException("fixture failure") },
+            drop = {
+                attempts++
+                throw IllegalStateException("fixture failure")
+            },
         )
         val owner = TorrentStreamOwner()
         ownership.acquire(owner, "link", "title")
@@ -64,7 +72,10 @@ class TorrentOwnershipTest {
         val drops = mutableListOf<String>()
         val ownership = TorrentOwnership(
             add = { link, _ -> link },
-            drop = { hash -> drops += hash; hash != "old" || drops.count { it == "old" } >= 3 },
+            drop = { hash ->
+                drops += hash
+                hash != "old" || drops.count { it == "old" } >= 3
+            },
         )
         val old = TorrentStreamOwner()
         val live = TorrentStreamOwner()
@@ -93,7 +104,10 @@ class TorrentOwnershipTest {
         val finishDrop = CompletableDeferred<Unit>()
         val events = mutableListOf<String>()
         val ownership = TorrentOwnership(
-            add = { _, _ -> events += "add"; "hash" },
+            add = { _, _ ->
+                events += "add"
+                "hash"
+            },
             drop = {
                 events += "drop-start"
                 dropping.complete(Unit)
@@ -118,7 +132,10 @@ class TorrentOwnershipTest {
     @Test
     fun overlappingConsumersKeepTorrentUntilLastRelease() = runBlocking {
         val drops = mutableListOf<String>()
-        val ownership = TorrentOwnership({ _, _ -> "hash" }, { drops += it; true })
+        val ownership = TorrentOwnership({ _, _ -> "hash" }, {
+            drops += it
+            true
+        })
         val playback = TorrentStreamOwner()
         val download = TorrentStreamOwner()
         ownership.acquire(playback, "link", "title")
@@ -136,8 +153,15 @@ class TorrentOwnershipTest {
         val finishAdd = CompletableDeferred<Unit>()
         val drops = mutableListOf<String>()
         val ownership = TorrentOwnership(
-            add = { _, _ -> adding.complete(Unit); finishAdd.await(); "hash" },
-            drop = { drops += it; true },
+            add = { _, _ ->
+                adding.complete(Unit)
+                finishAdd.await()
+                "hash"
+            },
+            drop = {
+                drops += it
+                true
+            },
         )
         val owner = TorrentStreamOwner()
         val job = launch {

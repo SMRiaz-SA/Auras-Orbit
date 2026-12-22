@@ -23,9 +23,13 @@ internal object AppDataLifecycle {
         return root.parent.resolve(".auras-$digest.$suffix")
     }
     private fun channel(suffix: String): FileChannel = FileChannel.open(
-        sidecar(suffix), StandardOpenOption.CREATE, StandardOpenOption.READ,
-        StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS,
+        sidecar(suffix),
+        StandardOpenOption.CREATE,
+        StandardOpenOption.READ,
+        StandardOpenOption.WRITE,
+        LinkOption.NOFOLLOW_LINKS,
     )
+
     @Synchronized
     private fun <T> guarded(action: () -> T): T {
         Files.createDirectories(root.parent)
@@ -65,8 +69,14 @@ internal object AppDataLifecycle {
         return Files.readString(path)
     }
     private fun writePending(value: String) {
-        Files.writeString(pending(), value, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
-            StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+        Files.writeString(
+            pending(),
+            value,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.TRUNCATE_EXISTING,
+            StandardOpenOption.WRITE,
+            LinkOption.NOFOLLOW_LINKS,
+        )
     }
 
     /** Returns a warning if an earlier reset worker terminated without finishing. */

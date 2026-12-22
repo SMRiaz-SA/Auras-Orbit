@@ -420,7 +420,7 @@ internal object PluginFileUtils {
                     break
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                AppLogger.w("Plugin download failed (${e.javaClass.simpleName}). Trying next mirror if available...")
+                    AppLogger.w("Plugin download failed (${e.javaClass.simpleName}). Trying next mirror if available...")
                 }
             }
 
@@ -483,7 +483,7 @@ internal object PluginFileUtils {
                     }
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                AppLogger.i("Failed to download pre-compiled JVM jar (${e.javaClass.simpleName})")
+                    AppLogger.i("Failed to download pre-compiled JVM jar (${e.javaClass.simpleName})")
                 }
             }
 
@@ -528,7 +528,7 @@ internal object PluginFileUtils {
         } catch (e: ConversionFailure) {
             throw e
         } catch (e: Exception) {
-        AppLogger.e("Failed to download or unzip plugin (${e.javaClass.simpleName})")
+            AppLogger.e("Failed to download or unzip plugin (${e.javaClass.simpleName})")
             return@withContext null
         } finally {
             if (tempFile.exists()) tempFile.delete()

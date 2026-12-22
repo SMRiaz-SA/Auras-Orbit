@@ -1,7 +1,7 @@
 package com.lagradost.cloudstream3.desktop.repo
 
-import com.lagradost.runtime.loader.NoFollowTreeDeletion
 import com.lagradost.cloudstream3.desktop.pluginbrowser.BrowserWorkerDirectory
+import com.lagradost.runtime.loader.NoFollowTreeDeletion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay

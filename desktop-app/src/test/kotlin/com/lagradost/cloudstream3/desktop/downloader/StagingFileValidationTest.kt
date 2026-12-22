@@ -1,10 +1,10 @@
 package com.lagradost.cloudstream3.desktop.downloader
 
 import com.lagradost.runtime.loader.NoFollowTreeDeletion
-import java.io.IOException
-import java.nio.file.Files
 import org.junit.jupiter.api.Assumptions
 import org.junit.jupiter.api.Test
+import java.io.IOException
+import java.nio.file.Files
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 

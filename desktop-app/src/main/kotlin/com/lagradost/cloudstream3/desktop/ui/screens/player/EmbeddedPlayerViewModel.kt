@@ -64,6 +64,7 @@ class EmbeddedPlayerViewModel(
     private val scrapeAttemptGeneration = AtomicLong(0L)
 
     private val linkRetries = mutableMapOf<String, Int>()
+
     @Volatile private var pendingFailureGeneration: Long? = null
     companion object {
         private const val MAX_RETRIES = 2
@@ -291,7 +292,7 @@ class EmbeddedPlayerViewModel(
         val previousPhase = uiState.value.phase
         val newAttempt = phase is PlayerPhase.Probing && (
             previousPhase !is PlayerPhase.Probing || previousPhase.link.url != phase.link.url || phase.isRetry
-        )
+            )
         val attemptGeneration = uiState.value.playbackGeneration + if (newAttempt) 1L else 0L
         if (newAttempt) pendingFailureGeneration = null
 

@@ -98,7 +98,10 @@ fun HomeHistoryRow(
                         null
                     } else {
                         com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
-                            null, history.apiName, history.sourcePluginId, providers,
+                            null,
+                            history.apiName,
+                            history.sourcePluginId,
+                            providers,
                         )
                     }
                 }

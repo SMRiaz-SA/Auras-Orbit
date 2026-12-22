@@ -1,10 +1,10 @@
 package com.lagradost.cloudstream3.desktop.player
 
-import com.lagradost.cloudstream3.desktop.ui.screens.player.contract.PlayerPhase
-import com.lagradost.cloudstream3.desktop.ui.screens.player.isCurrentSource
-import com.lagradost.cloudstream3.desktop.ui.screens.player.isCurrentProbe
 import com.lagradost.cloudstream3.desktop.ui.screens.player.acceptsPlaybackAttempt
+import com.lagradost.cloudstream3.desktop.ui.screens.player.contract.PlayerPhase
 import com.lagradost.cloudstream3.desktop.ui.screens.player.contract.PlayerUiState
+import com.lagradost.cloudstream3.desktop.ui.screens.player.isCurrentProbe
+import com.lagradost.cloudstream3.desktop.ui.screens.player.isCurrentSource
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import org.junit.jupiter.api.Test
@@ -14,8 +14,12 @@ import kotlin.test.assertTrue
 class PlayerSourceSelectionTest {
     @Suppress("DEPRECATION")
     private val link = ExtractorLink(
-        source = "Test", name = "Source", url = "https://example.test/a.m3u8",
-        referer = "", quality = 0, type = ExtractorLinkType.M3U8,
+        source = "Test",
+        name = "Source",
+        url = "https://example.test/a.m3u8",
+        referer = "",
+        quality = 0,
+        type = ExtractorLinkType.M3U8,
     )
 
     @Test fun repeatedSelectionIsIgnoredWhileProbingOrPlaying() {
@@ -37,8 +41,10 @@ class PlayerSourceSelectionTest {
         )
         assertFalse(retry.acceptsPlaybackAttempt(11L))
         assertTrue(retry.acceptsPlaybackAttempt(12L))
-        assertFalse(retry.copy(phase = PlayerPhase.Exhausted("failed", emptyMap(), ""))
-            .acceptsPlaybackAttempt(12L))
+        assertFalse(
+            retry.copy(phase = PlayerPhase.Exhausted("failed", emptyMap(), ""))
+                .acceptsPlaybackAttempt(12L),
+        )
     }
 
     @Test fun timeoutOnlyAppliesToTheCurrentProbingAttempt() {

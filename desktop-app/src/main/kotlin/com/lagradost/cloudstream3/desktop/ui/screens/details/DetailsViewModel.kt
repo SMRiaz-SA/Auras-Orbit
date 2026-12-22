@@ -94,7 +94,9 @@ class DetailsViewModel(
                 val legacyHistory = if (com.lagradost.cloudstream3.APIHolder.allProviders.count { it.name == provider.name } == 1) {
                     val legacyIds = listOf(currentDataUrl, url).distinct().map { DesktopDataStore.watchHistoryId(provider.name, it) }
                     legacyIds.flatMap { getWatchHistory.awaitByParent(it) }.filter { it.sourcePluginId == null }
-                } else emptyList()
+                } else {
+                    emptyList()
+                }
                 val historyMap = (
                     getWatchHistory.awaitByParent(currentParentId) +
                         getWatchHistory.awaitByParent(fallbackParentId) + legacyHistory

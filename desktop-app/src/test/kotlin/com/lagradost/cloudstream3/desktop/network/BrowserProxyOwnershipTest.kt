@@ -72,7 +72,9 @@ class BrowserProxyOwnershipTest {
     fun browserNetworkFailureDoesNotExportSignedUrl() {
         val url = "https://example.test/PATH_CANARY?signature=SIGNATURE_CANARY"
         val entry = LogBuffer.record(
-            LogLevel.ERROR, "SystemBrowserCdpBypass", "Browser request failed",
+            LogLevel.ERROR,
+            "SystemBrowserCdpBypass",
+            "Browser request failed",
             IllegalStateException("Failed to fetch $url"),
         )
         val exported = LogBuffer.exportLogsAsText(listOf(entry))

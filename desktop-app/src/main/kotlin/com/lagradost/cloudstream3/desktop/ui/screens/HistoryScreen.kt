@@ -97,7 +97,10 @@ fun ComposeHistoryScreen(
                         null
                     } else {
                         com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
-                            null, item.apiName, item.sourcePluginId, providers,
+                            null,
+                            item.apiName,
+                            item.sourcePluginId,
+                            providers,
                         )
                     }
                     item.parentId to resolved

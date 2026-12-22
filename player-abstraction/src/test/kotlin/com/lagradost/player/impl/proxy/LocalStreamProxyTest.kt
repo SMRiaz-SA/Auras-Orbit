@@ -132,6 +132,7 @@ class LocalStreamProxyTest {
             origin.stop(0)
         }
     }
+
     @Test
     fun validSessionStreamsAndRedirectLoopsTerminateWithinBoundedRetries() {
         val redirectCount = AtomicInteger()

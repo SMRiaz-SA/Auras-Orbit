@@ -83,20 +83,22 @@ object DexToJvmTranslator {
                 // A single translated JAR already contains only class entries.
                 // Avoid inflating and recompressing every entry a second time.
                 Files.move(translatedJars.single().toPath(), stagedJar.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            } else ZipOutputStream(stagedJar.outputStream().buffered()).use { output ->
-                val writtenEntries = mutableSetOf<String>()
-                translatedJars.forEach { translatedJar ->
-                    ZipFile(translatedJar).use { zip ->
-                        val entries = zip.entries()
-                        while (entries.hasMoreElements()) {
-                            val entry = entries.nextElement()
-                            if (entry.isDirectory || entry.name.equals("META-INF/MANIFEST.MF", ignoreCase = true)) continue
-                            if (!writtenEntries.add(entry.name)) {
-                                throw IllegalStateException("Duplicate entry while merging DEX files: ${entry.name}")
+            } else {
+                ZipOutputStream(stagedJar.outputStream().buffered()).use { output ->
+                    val writtenEntries = mutableSetOf<String>()
+                    translatedJars.forEach { translatedJar ->
+                        ZipFile(translatedJar).use { zip ->
+                            val entries = zip.entries()
+                            while (entries.hasMoreElements()) {
+                                val entry = entries.nextElement()
+                                if (entry.isDirectory || entry.name.equals("META-INF/MANIFEST.MF", ignoreCase = true)) continue
+                                if (!writtenEntries.add(entry.name)) {
+                                    throw IllegalStateException("Duplicate entry while merging DEX files: ${entry.name}")
+                                }
+                                output.putNextEntry(java.util.zip.ZipEntry(entry.name))
+                                zip.getInputStream(entry).use { it.copyTo(output) }
+                                output.closeEntry()
                             }
-                            output.putNextEntry(java.util.zip.ZipEntry(entry.name))
-                            zip.getInputStream(entry).use { it.copyTo(output) }
-                            output.closeEntry()
                         }
                     }
                 }

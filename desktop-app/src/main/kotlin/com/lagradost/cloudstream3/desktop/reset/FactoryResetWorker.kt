@@ -67,7 +67,9 @@ internal object FactoryResetWorker {
                 check(java.isFile) { "Cannot locate reset worker Java runtime" }
                 val custom = System.getProperty("auras.data.dir")?.let { listOf("-Dauras.data.dir=$it") }.orEmpty()
                 listOf(java.absolutePath) + custom + listOf(
-                    "-cp", System.getProperty("java.class.path"), "com.lagradost.cloudstream3.desktop.MainKt",
+                    "-cp",
+                    System.getProperty("java.class.path"),
+                    "com.lagradost.cloudstream3.desktop.MainKt",
                 )
             } + listOf(MODE, parent.pid().toString(), started.toString(), token)
             process = ProcessBuilder(command).directory(File(System.getProperty("user.dir")))

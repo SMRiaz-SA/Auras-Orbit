@@ -12,8 +12,11 @@ internal object ProviderOwnership {
         val path = provider.sourcePlugin?.takeIf { it.isNotBlank() } ?: return null
         val file = File(path)
         val parent = file.parentFile?.name
-        val identity = if (path == "built-in") "builtin:built-in"
-            else (parent ?: return null) + "/" + file.name
+        val identity = if (path == "built-in") {
+            "builtin:built-in"
+        } else {
+            (parent ?: return null) + "/" + file.name
+        }
         return MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
@@ -26,8 +29,11 @@ internal object ProviderOwnership {
     internal fun resolve(selected: MainAPI?, name: String?, sourceId: String?, registered: List<MainAPI>): MainAPI? {
         if (selected != null) return selected.takeIf { owner -> registered.any { it === owner } }
         val candidates = registered.filter { it.name == name }
-        return if (sourceId != null) candidates.filter { this.sourceId(it) == sourceId }.singleOrNull()
-        else candidates.singleOrNull()
+        return if (sourceId != null) {
+            candidates.filter { this.sourceId(it) == sourceId }.singleOrNull()
+        } else {
+            candidates.singleOrNull()
+        }
     }
     fun markName(provider: MainAPI): String =
         com.lagradost.common.storage.EpisodeMarkOwner.name(provider.name, sourceId(provider))

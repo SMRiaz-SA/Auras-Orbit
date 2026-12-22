@@ -315,7 +315,10 @@ fun HomeDashboardRows(
                     onRefresh = { viewModel.onEvent(HomeUiEvent.OnRefreshUpcoming) },
                     onOpenEpisode = { episode ->
                         val provider = com.lagradost.cloudstream3.desktop.ui.screens.player.ProviderOwnership.resolve(
-                            null, episode.providerName, null, APIHolder.allProviders,
+                            null,
+                            episode.providerName,
+                            null,
+                            APIHolder.allProviders,
                         )
                         if (provider != null) {
                             onNavigate(
