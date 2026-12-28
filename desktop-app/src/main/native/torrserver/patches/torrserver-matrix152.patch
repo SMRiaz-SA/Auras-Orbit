@@ -1,0 +1,849 @@
+diff --git a/server/settings/waf_migrate.go b/server/settings/waf_migrate.go
+index 482a52e..d5e3040 100644
+--- a/server/settings/waf_migrate.go
++++ b/server/settings/waf_migrate.go
+@@ -19,6 +19,10 @@ const (
+ // object exists yet. After a successful write, each source file is renamed
+ // to *.bak and is not read again.
+ func MigrateWAFLists() {
++	migrateWAFLists(SetWAFConfig)
++}
++
++func migrateWAFLists(writeConfig func(WAFConfig) error) {
+ 	if ReadOnly {
+ 		return
+ 	}
+@@ -51,7 +55,7 @@ func MigrateWAFLists() {
+ 		return
+ 	}
+ 
+-	if err := SetWAFConfig(WAFConfig{
++	if err := writeConfig(WAFConfig{
+ 		Version:   WAFConfigVersion,
+ 		Whitelist: whitelist,
+ 		Blacklist: blacklist,
+diff --git a/server/settings/waf_migrate_test.go b/server/settings/waf_migrate_test.go
+index 7795937..623ba47 100644
+--- a/server/settings/waf_migrate_test.go
++++ b/server/settings/waf_migrate_test.go
+@@ -1,6 +1,7 @@
+ package settings
+ 
+ import (
++	"errors"
+ 	"os"
+ 	"path/filepath"
+ 	"slices"
+@@ -143,12 +144,18 @@ func TestMigrateWAFListsWriteFailureKeepsFiles(t *testing.T) {
+ 	if err := os.WriteFile(wip, []byte("127.0.0.1\n"), 0o600); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if err := os.Chmod(Path, 0o555); err != nil {
+-		t.Fatal(err)
++	writeErr := errors.New("injected settings write failure")
++	called := false
++	migrateWAFLists(func(cfg WAFConfig) error {
++		called = true
++		if len(cfg.Whitelist) != 1 || cfg.Whitelist[0] != "127.0.0.1" {
++			t.Fatalf("write config = %+v, want imported whitelist", cfg)
++		}
++		return writeErr
++	})
++	if !called {
++		t.Fatal("settings writer was not called")
+ 	}
+-	t.Cleanup(func() { _ = os.Chmod(Path, 0o755) })
+-
+-	MigrateWAFLists()
+ 
+ 	if !fileExists(wip) {
+ 		t.Fatal("source file must not be renamed when write fails")
+@@ -157,8 +164,8 @@ func TestMigrateWAFListsWriteFailureKeepsFiles(t *testing.T) {
+ 		t.Fatal("backup must not be created when write fails")
+ 	}
+ 	_, ok, err := GetWAFConfig()
+-	if err == nil && ok {
+-		t.Fatal("waf should not have been written when directory is not writable")
++	if err != nil || ok {
++		t.Fatal("waf should not have been written when settings persistence fails")
+ 	}
+ }
+ 
+diff --git a/server/torr/btserver.go b/server/torr/btserver.go
+index e31e153..5106773 100644
+--- a/server/torr/btserver.go
++++ b/server/torr/btserver.go
+@@ -116,6 +116,7 @@ func (bt *BTServer) configure() {
+ 	bt.config.DisablePEX = settings.BTsets.DisablePEX
+ 	bt.config.NoUpload = settings.BTsets.DisableUpload
+ 	bt.config.IPBlocklist = blocklist
++	bt.config.TrackerDialContext = utils.NewTrackerDialContext(blocklist, !settings.BTsets.EnableIPv6, nil, nil)
+ 	bt.config.Bep20 = peerID
+ 	bt.config.PeerID = utils.PeerIDRandom(peerID)
+ 	bt.config.UpnpID = upnpID
+diff --git a/server/torr/torrent.go b/server/torr/torrent.go
+index b6ea0e8..27cacfe 100644
+--- a/server/torr/torrent.go
++++ b/server/torr/torrent.go
+@@ -58,31 +58,42 @@ type Torrent struct {
+ 	progressTicker *time.Ticker
+ }
+ 
+-func NewTorrent(spec *torrent.TorrentSpec, bt *BTServer) (*Torrent, error) {
+-	// https://github.com/anacrolix/torrent/issues/747
+-	if bt == nil || bt.client == nil {
+-		return nil, errors.New("BT client not connected")
++func configureTorrentTrackers(spec *torrent.TorrentSpec, mode int, defaultTrackers, fileTrackers []string) {
++	// Magnets have no metainfo yet, so their private/public status is unknown.
++	// Preserve their explicit tracker set until complete metainfo is available.
++	if spec == nil || len(spec.InfoBytes) == 0 {
++		return
+ 	}
+-	switch settings.BTsets.RetrackersMode {
++	info, err := (metainfo.MetaInfo{InfoBytes: spec.InfoBytes}).UnmarshalInfo()
++	if err != nil || (info.Private != nil && *info.Private) {
++		// Private torrents retain only metainfo trackers. Invalid or incomplete
++		// info bytes are treated as unknown and fail closed.
++		return
++	}
++
++	switch mode {
+ 	case 1:
+-		spec.Trackers = append(spec.Trackers, [][]string{utils.GetDefTrackers()}...)
++		spec.Trackers = append(spec.Trackers, [][]string{defaultTrackers}...)
+ 	case 2:
+ 		spec.Trackers = nil
+ 	case 3:
+-		spec.Trackers = [][]string{utils.GetDefTrackers()}
++		spec.Trackers = [][]string{defaultTrackers}
+ 	}
+-
+-	trackers := utils.GetTrackerFromFile()
+-	if len(trackers) > 0 {
+-		spec.Trackers = append(spec.Trackers, [][]string{trackers}...)
++	if len(fileTrackers) > 0 {
++		spec.Trackers = append(spec.Trackers, [][]string{fileTrackers}...)
++	}
++}
++func NewTorrent(spec *torrent.TorrentSpec, bt *BTServer) (*Torrent, error) {
++	// https://github.com/anacrolix/torrent/issues/747
++	if bt == nil || bt.client == nil {
++		return nil, errors.New("BT client not connected")
+ 	}
+-
+ 	if len(spec.InfoBytes) == 0 {
+ 		if db := GetTorrentDB(spec.InfoHash); db != nil && db.TorrentSpec != nil {
+ 			spec.InfoBytes = db.TorrentSpec.InfoBytes
+ 		}
+ 	}
+-
++	configureTorrentTrackers(spec, settings.BTsets.RetrackersMode, utils.GetDefTrackers(), utils.GetTrackerFromFile())
+ 	// The read lock is taken and released explicitly, NOT with defer: the code below
+ 	// takes bt.mu.Lock() for the torrents map, and sync.RWMutex is not reentrant,
+ 	// so holding an RLock across that would self-deadlock.
+diff --git a/server/torr/torrent_tracker_policy_test.go b/server/torr/torrent_tracker_policy_test.go
+new file mode 100644
+index 0000000..f43abb2
+--- /dev/null
++++ b/server/torr/torrent_tracker_policy_test.go
+@@ -0,0 +1,76 @@
++package torr
++
++import (
++	"os"
++	"path/filepath"
++	"reflect"
++	"testing"
++
++	"github.com/anacrolix/torrent"
++	"github.com/anacrolix/torrent/bencode"
++	"github.com/anacrolix/torrent/metainfo"
++
++	"server/settings"
++	"server/torr/utils"
++)
++
++func TestConfigureTorrentTrackersProtectsPrivateAndUnknownSpecs(t *testing.T) {
++	oldPath := settings.Path
++	settings.Path = t.TempDir()
++	defer func() { settings.Path = oldPath }()
++
++	fileTrackers := []string{"https://trackers-file.example:443/announce"}
++	if err := os.WriteFile(filepath.Join(settings.Path, "trackers.txt"), []byte(fileTrackers[0]+"\n"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	defaults := []string{"udp://configured-default.example:6969/announce"}
++	loadedFileTrackers := utils.GetTrackerFromFile()
++	if !reflect.DeepEqual(loadedFileTrackers, fileTrackers) {
++		t.Fatalf("trackers.txt parsed as %#v, want %#v", loadedFileTrackers, fileTrackers)
++	}
++
++	for _, mode := range []int{1, 2, 3} {
++		private := true
++		info := metainfo.Info{Name: "private", PieceLength: 1024, Length: 1024, Pieces: make([]byte, 20), Private: &private}
++		infoBytes := bencode.MustMarshal(info)
++		privateSpec := &torrent.TorrentSpec{
++			InfoBytes: infoBytes,
++			Trackers:  [][]string{{"udp://private.example:6969/announce"}},
++		}
++		configureTorrentTrackers(privateSpec, mode, defaults, loadedFileTrackers)
++		if want := [][]string{{"udp://private.example:6969/announce"}}; !reflect.DeepEqual(privateSpec.Trackers, want) {
++			t.Errorf("private mode %d trackers = %#v, want only metainfo trackers %#v", mode, privateSpec.Trackers, want)
++		}
++
++		magnetSpec := &torrent.TorrentSpec{
++			Trackers: [][]string{{"udp://magnet.example:6969/announce"}},
++		}
++		configureTorrentTrackers(magnetSpec, mode, defaults, loadedFileTrackers)
++		if want := [][]string{{"udp://magnet.example:6969/announce"}}; !reflect.DeepEqual(magnetSpec.Trackers, want) {
++			t.Errorf("metadata-less magnet mode %d trackers = %#v, want only explicit trackers %#v", mode, magnetSpec.Trackers, want)
++		}
++	}
++}
++
++func TestConfigureTorrentTrackersKeepsPublicTorrentFallbackBehavior(t *testing.T) {
++	private := false
++	info := metainfo.Info{Name: "public", PieceLength: 1024, Length: 1024, Pieces: make([]byte, 20), Private: &private}
++	infoBytes := bencode.MustMarshal(info)
++	spec := &torrent.TorrentSpec{
++		InfoBytes: infoBytes,
++		Trackers:  [][]string{{"udp://public-meta.example:6969/announce"}},
++	}
++	defaults := []string{"udp://configured-default.example:6969/announce"}
++	fileTrackers := []string{"https://trackers-file.example:443/announce"}
++
++	configureTorrentTrackers(spec, 1, defaults, fileTrackers)
++
++	want := [][]string{
++		{"udp://public-meta.example:6969/announce"},
++		{"udp://configured-default.example:6969/announce"},
++		{"https://trackers-file.example:443/announce"},
++	}
++	if !reflect.DeepEqual(spec.Trackers, want) {
++		t.Fatalf("public trackers = %#v, want %#v", spec.Trackers, want)
++	}
++}
+diff --git a/server/torr/utils/tracker_dial.go b/server/torr/utils/tracker_dial.go
+new file mode 100644
+index 0000000..c0839fb
+--- /dev/null
++++ b/server/torr/utils/tracker_dial.go
+@@ -0,0 +1,120 @@
++package utils
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"strconv"
++	"time"
++
++	"github.com/anacrolix/torrent/iplist"
++)
++
++// TrackerIPResolver resolves tracker hosts before a connection is opened.
++type TrackerIPResolver interface {
++	LookupIPAddr(context.Context, string) ([]net.IPAddr, error)
++}
++
++// TrackerContextDialer dials a previously validated numeric address.
++type TrackerContextDialer interface {
++	DialContext(context.Context, string, string) (net.Conn, error)
++}
++
++// NewTrackerDialContext revalidates every HTTP(S) tracker connection, including
++// redirects, and dials only an allowed numeric IP so the transport cannot resolve
++// the hostname again after validation. Blocked answers in a mixed DNS response
++// are skipped while valid public answers remain usable.
++func NewTrackerDialContext(blocklist iplist.Ranger, disableIPv6 bool, resolver TrackerIPResolver,
++	dialer TrackerContextDialer) func(context.Context, string, string) (net.Conn, error) {
++	if resolver == nil {
++		resolver = net.DefaultResolver
++	}
++	if dialer == nil {
++		dialer = &net.Dialer{Timeout: 15 * time.Second}
++	}
++	return func(ctx context.Context, network, address string) (net.Conn, error) {
++		if network != "tcp" && network != "tcp4" && network != "tcp6" {
++			return nil, fmt.Errorf("unsupported tracker dial network %q", network)
++		}
++		host, port, err := net.SplitHostPort(address)
++		if err != nil || host == "" {
++			return nil, errors.New("invalid tracker dial address")
++		}
++		if number, parseErr := strconv.Atoi(port); parseErr != nil || number < 1 || number > 65535 {
++			return nil, errors.New("invalid tracker dial port")
++		}
++
++		var addresses []net.IPAddr
++		if literal := net.ParseIP(host); literal != nil {
++			addresses = []net.IPAddr{{IP: literal}}
++		} else {
++			addresses, err = resolver.LookupIPAddr(ctx, host)
++			if err != nil {
++				return nil, fmt.Errorf("resolve tracker destination: %w", err)
++			}
++		}
++		if len(addresses) == 0 {
++			return nil, errors.New("tracker destination has no addresses")
++		}
++
++		candidates := make([]net.IP, 0, len(addresses))
++		for _, resolved := range addresses {
++			if resolved.Zone != "" || resolved.IP == nil || resolved.IP.To16() == nil {
++				return nil, errors.New("tracker destination returned an invalid address")
++			}
++			ip := append(net.IP(nil), resolved.IP...)
++			if trackerAddressBlocked(ip, blocklist) {
++				continue
++			}
++			if disableIPv6 && ip.To4() == nil {
++				continue
++			}
++			if (network == "tcp4" && ip.To4() == nil) || (network == "tcp6" && ip.To4() != nil) {
++				continue
++			}
++			duplicate := false
++			for _, candidate := range candidates {
++				if candidate.Equal(ip) {
++					duplicate = true
++					break
++				}
++			}
++			if !duplicate {
++				candidates = append(candidates, ip)
++			}
++		}
++		if len(candidates) == 0 {
++			return nil, fmt.Errorf("tracker destination has no allowed address for dial network %q", network)
++		}
++
++		var lastErr error
++		for _, candidate := range candidates {
++			if trackerAddressBlocked(candidate, blocklist) {
++				continue
++			}
++			conn, dialErr := dialer.DialContext(ctx, network,
++				net.JoinHostPort(candidate.String(), port))
++			if dialErr == nil {
++				return conn, nil
++			}
++			lastErr = dialErr
++		}
++		if lastErr == nil {
++			return nil, errors.New("tracker destination is blocked")
++		}
++		return nil, fmt.Errorf("dial validated tracker destination: %w", lastErr)
++	}
++}
++
++func trackerAddressBlocked(ip net.IP, blocklist iplist.Ranger) bool {
++	if ip == nil || ip.To16() == nil || ip.IsUnspecified() || ip.IsLoopback() ||
++		ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
++		return true
++	}
++	if blocklist == nil {
++		return false
++	}
++	_, blocked := blocklist.Lookup(ip)
++	return blocked
++}
+diff --git a/server/torr/utils/tracker_dial_test.go b/server/torr/utils/tracker_dial_test.go
+new file mode 100644
+index 0000000..7eae2e7
+--- /dev/null
++++ b/server/torr/utils/tracker_dial_test.go
+@@ -0,0 +1,176 @@
++package utils
++
++import (
++	"context"
++	"net"
++	"reflect"
++	"strings"
++	"testing"
++
++	"github.com/anacrolix/torrent/iplist"
++)
++
++type trackerTestResolver map[string][]net.IPAddr
++
++func (r trackerTestResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
++	return r[host], nil
++}
++
++type trackerTestDialer struct {
++	addresses []string
++}
++
++func (d *trackerTestDialer) DialContext(_ context.Context, network, address string) (net.Conn, error) {
++	if network != "tcp" && network != "tcp4" && network != "tcp6" {
++		return nil, net.InvalidAddrError("unexpected network")
++	}
++	d.addresses = append(d.addresses, address)
++	client, server := net.Pipe()
++	_ = server.Close()
++	return client, nil
++}
++
++func trackerBlocklist(t *testing.T, ranges ...string) *iplist.IPList {
++	t.Helper()
++	parsed := make([]iplist.Range, 0, len(ranges))
++	for _, value := range ranges {
++		ip := net.ParseIP(value)
++		if ip == nil {
++			t.Fatalf("invalid test IP %q", value)
++		}
++		if ip4 := ip.To4(); ip4 != nil {
++			ip = ip4
++		} else {
++			ip = ip.To16()
++		}
++		parsed = append(parsed, iplist.Range{First: ip, Last: ip})
++	}
++	return iplist.New(parsed)
++}
++
++func TestNewTrackerDialContextDialsOnlyValidatedAddress(t *testing.T) {
++	public := net.ParseIP("8.8.8.8")
++	loopback := net.ParseIP("127.0.0.1")
++	resolver := trackerTestResolver{
++		"mixed.test": {{IP: loopback}, {IP: public}},
++	}
++	dialer := &trackerTestDialer{}
++	dial := NewTrackerDialContext(trackerBlocklist(t, "127.0.0.1"), true, resolver, dialer)
++
++	conn, err := dial(context.Background(), "tcp", "mixed.test:443")
++	if err != nil {
++		t.Fatalf("dial public answer from mixed DNS response: %v", err)
++	}
++	_ = conn.Close()
++	if want := []string{"8.8.8.8:443"}; !reflect.DeepEqual(dialer.addresses, want) {
++		t.Fatalf("dial targets = %#v, want %#v", dialer.addresses, want)
++	}
++}
++
++func TestNewTrackerDialContextSkipsIPv6WhenDisabled(t *testing.T) {
++	resolver := trackerTestResolver{
++		"dual-stack.test": {{IP: net.ParseIP("2606:4700:4700::1111")}, {IP: net.ParseIP("8.8.8.8")}},
++	}
++	dialer := &trackerTestDialer{}
++	dial := NewTrackerDialContext(trackerBlocklist(t), true, resolver, dialer)
++
++	conn, err := dial(context.Background(), "tcp", "dual-stack.test:443")
++	if err != nil {
++		t.Fatalf("dial allowed IPv4 answer while IPv6 is disabled: %v", err)
++	}
++	_ = conn.Close()
++	if want := []string{"8.8.8.8:443"}; !reflect.DeepEqual(dialer.addresses, want) {
++		t.Fatalf("dial targets = %#v, want %#v", dialer.addresses, want)
++	}
++}
++
++func TestNewTrackerDialContextRejectsBlockedAndAllowsPublicWithoutOptionalBlocklist(t *testing.T) {
++	dialer := &trackerTestDialer{}
++	dial := NewTrackerDialContext(trackerBlocklist(t, "192.0.2.1"), true, nil, dialer)
++	if _, err := dial(context.Background(), "tcp", "192.0.2.1:443"); err == nil {
++		t.Fatal("user-blocklisted literal was dialed")
++	}
++	if len(dialer.addresses) != 0 {
++		t.Fatalf("blocked literal reached dialer: %#v", dialer.addresses)
++	}
++
++	noOptionalBlocklistDial := NewTrackerDialContext(nil, true, nil, dialer)
++	conn, err := noOptionalBlocklistDial(context.Background(), "tcp", "8.8.8.8:443")
++	if err != nil {
++		t.Fatalf("public tracker without optional blocklist was denied: %v", err)
++	}
++	_ = conn.Close()
++	if want := []string{"8.8.8.8:443"}; !reflect.DeepEqual(dialer.addresses, want) {
++		t.Fatalf("public tracker dial targets = %#v, want %#v", dialer.addresses, want)
++	}
++	if _, err := noOptionalBlocklistDial(context.Background(), "tcp", "127.0.0.1:443"); err == nil {
++		t.Fatal("private destination was allowed without optional blocklist")
++	}
++}
++
++const productionTrackerBlocklist = `Orbit unspecified:0.0.0.0-0.255.255.255
++Orbit private:10.0.0.0-10.255.255.255
++Orbit shared carrier space:100.64.0.0-100.127.255.255
++Orbit loopback:127.0.0.0-127.255.255.255
++Orbit link local:169.254.0.0-169.254.255.255
++Orbit private:172.16.0.0-172.31.255.255
++Orbit protocol assignments:192.0.0.0-192.0.0.8
++Orbit protocol assignments:192.0.0.11-192.0.0.255
++Orbit documentation:192.0.2.0-192.0.2.255
++Orbit deprecated relay:192.88.99.0-192.88.99.255
++Orbit private:192.168.0.0-192.168.255.255
++Orbit benchmark:198.18.0.0-198.19.255.255
++Orbit documentation:198.51.100.0-198.51.100.255
++Orbit documentation:203.0.113.0-203.0.113.255
++Orbit multicast:224.0.0.0-239.255.255.255
++Orbit reserved:240.0.0.0-255.255.255.255
++`
++
++func productionTrackerRanges(t *testing.T) *iplist.IPList {
++	t.Helper()
++	list, err := iplist.NewFromReader(strings.NewReader(productionTrackerBlocklist))
++	if err != nil {
++		t.Fatalf("parse production tracker blocklist: %v", err)
++	}
++	return list
++}
++
++func TestNewTrackerDialContextAllowsPublicIPv4WithProductionBlocklist(t *testing.T) {
++	blocklist := productionTrackerRanges(t)
++	resolver := trackerTestResolver{
++		"tracker.test": {{IP: net.ParseIP("172.67.211.193")}, {IP: net.ParseIP("104.21.85.222")}},
++	}
++	dialer := &trackerTestDialer{}
++	dial := NewTrackerDialContext(blocklist, true, resolver, dialer)
++
++	conn, err := dial(context.Background(), "tcp", "tracker.test:443")
++	if err != nil {
++		t.Fatalf("public IPv4 tracker addresses were rejected: %v", err)
++	}
++	_ = conn.Close()
++	if len(dialer.addresses) != 1 {
++		t.Fatalf("dial targets = %#v, want one public IPv4 address", dialer.addresses)
++	}
++	if got := dialer.addresses[0]; got != "172.67.211.193:443" && got != "104.21.85.222:443" {
++		t.Fatalf("dial target = %q, want one of the resolved public IPv4 addresses", got)
++	}
++}
++
++func TestNewTrackerDialContextStillRejectsReservedIPv4WithProductionBlocklist(t *testing.T) {
++	blocklist := productionTrackerRanges(t)
++	for _, address := range []string{"0.0.0.1", "10.0.0.1", "100.64.0.1", "127.0.0.1", "172.16.0.1", "192.0.2.1", "192.168.0.1", "224.0.0.1", "240.0.0.1"} {
++		dialer := &trackerTestDialer{}
++		dial := NewTrackerDialContext(blocklist, true, nil, dialer)
++		if _, err := dial(context.Background(), "tcp", net.JoinHostPort(address, "443")); err == nil {
++			t.Errorf("reserved IPv4 address %s was allowed", address)
++		}
++		if len(dialer.addresses) != 0 {
++			t.Errorf("reserved IPv4 address %s reached dialer: %#v", address, dialer.addresses)
++		}
++	}
++	for _, address := range []string{"::ffff:0.0.0.1", "::ffff:10.0.0.1", "::ffff:192.0.2.1"} {
++		if !trackerAddressBlocked(net.ParseIP(address), blocklist) {
++			t.Errorf("reserved IPv4-mapped address %s was allowed", address)
++		}
++	}
++}
+diff --git a/server/web/sslcerts/key_permissions_other.go b/server/web/sslcerts/key_permissions_other.go
+new file mode 100644
+index 0000000..d855ec3
+--- /dev/null
++++ b/server/web/sslcerts/key_permissions_other.go
+@@ -0,0 +1,7 @@
++//go:build !windows
++
++package sslcerts
++
++func restrictPrivateFile(string) error {
++	return nil
++}
+diff --git a/server/web/sslcerts/key_permissions_windows.go b/server/web/sslcerts/key_permissions_windows.go
+new file mode 100644
+index 0000000..48e5283
+--- /dev/null
++++ b/server/web/sslcerts/key_permissions_windows.go
+@@ -0,0 +1,34 @@
++//go:build windows
++
++package sslcerts
++
++import "golang.org/x/sys/windows"
++
++func restrictPrivateFile(path string) error {
++	user, err := windows.GetCurrentProcessToken().GetTokenUser()
++	if err != nil {
++		return err
++	}
++	entries := []windows.EXPLICIT_ACCESS{{
++		AccessPermissions: windows.GENERIC_ALL,
++		AccessMode:        windows.SET_ACCESS,
++		Trustee: windows.TRUSTEE{
++			TrusteeForm:  windows.TRUSTEE_IS_SID,
++			TrusteeType:  windows.TRUSTEE_IS_USER,
++			TrusteeValue: windows.TrusteeValueFromSID(user.User.Sid),
++		},
++	}}
++	acl, err := windows.ACLFromEntries(entries, nil)
++	if err != nil {
++		return err
++	}
++	return windows.SetNamedSecurityInfo(
++		path,
++		windows.SE_FILE_OBJECT,
++		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
++		nil,
++		nil,
++		acl,
++		nil,
++	)
++}
+diff --git a/server/web/sslcerts/manage_other_test.go b/server/web/sslcerts/manage_other_test.go
+new file mode 100644
+index 0000000..969e401
+--- /dev/null
++++ b/server/web/sslcerts/manage_other_test.go
+@@ -0,0 +1,19 @@
++//go:build !windows
++
++package sslcerts
++
++import (
++	"os"
++	"testing"
++)
++
++func assertPrivateKeyProtection(t *testing.T, key string) {
++	t.Helper()
++	st, err := os.Stat(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if st.Mode().Perm() != 0o600 {
++		t.Errorf("key mode = %v, want 0600", st.Mode().Perm())
++	}
++}
+diff --git a/server/web/sslcerts/manage_test.go b/server/web/sslcerts/manage_test.go
+index 5bcfc93..140dbd6 100644
+--- a/server/web/sslcerts/manage_test.go
++++ b/server/web/sslcerts/manage_test.go
+@@ -1,6 +1,7 @@
+ package sslcerts
+ 
+ import (
++	"errors"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -22,9 +23,7 @@ func TestSaveUploadedAndInspect(t *testing.T) {
+ 	if !samePath(cert, filepath.Join(dir, uploadDir, uploadCertName)) || !IsUploaded(cert, key) {
+ 		t.Fatalf("unexpected paths %q %q", cert, key)
+ 	}
+-	if st, _ := os.Stat(key); st.Mode().Perm() != 0o600 {
+-		t.Errorf("key mode = %v, want 0600", st.Mode().Perm())
+-	}
++	assertPrivateKeyProtection(t, key)
+ 
+ 	info := Inspect(cert, key)
+ 	if info.Source != SourceUploaded || info.Error != "" {
+@@ -42,6 +41,29 @@ func TestSaveUploadedAndInspect(t *testing.T) {
+ 	}
+ }
+ 
++func TestSaveUploadedFailsWhenPrivateKeyProtectionFails(t *testing.T) {
++	dir := withTempPath(t)
++	src := t.TempDir()
++	srcCert, srcKey := filepath.Join(src, "c.pem"), filepath.Join(src, "k.pem")
++	writeUserCert(t, srcCert, srcKey)
++	certPEM, _ := os.ReadFile(srcCert)
++	keyPEM, _ := os.ReadFile(srcKey)
++
++	protectErr := errors.New("injected private key protection failure")
++	oldProtect := restrictPrivateFilePermissions
++	restrictPrivateFilePermissions = func(string) error { return protectErr }
++	t.Cleanup(func() { restrictPrivateFilePermissions = oldProtect })
++
++	_, _, err := SaveUploaded(certPEM, keyPEM)
++	if !errors.Is(err, protectErr) {
++		t.Fatalf("SaveUploaded error = %v, want %v", err, protectErr)
++	}
++	keyPath := filepath.Join(dir, uploadDir, uploadKeyName)
++	if _, err := os.Stat(keyPath); !os.IsNotExist(err) {
++		t.Fatalf("uploaded key exists after protection failure, stat error = %v", err)
++	}
++}
++
+ func TestSaveUploadedRejectsBadInput(t *testing.T) {
+ 	withTempPath(t)
+ 	src := t.TempDir()
+diff --git a/server/web/sslcerts/manage_windows_test.go b/server/web/sslcerts/manage_windows_test.go
+new file mode 100644
+index 0000000..20c22f7
+--- /dev/null
++++ b/server/web/sslcerts/manage_windows_test.go
+@@ -0,0 +1,47 @@
++//go:build windows
++
++package sslcerts
++
++import (
++	"testing"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++func assertPrivateKeyProtection(t *testing.T, key string) {
++	t.Helper()
++	sd, err := windows.GetNamedSecurityInfo(key, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
++	if err != nil {
++		t.Fatal(err)
++	}
++	dacl, _, err := sd.DACL()
++	if err != nil {
++		t.Fatal(err)
++	}
++	control, _, err := sd.Control()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if control&windows.SE_DACL_PROTECTED == 0 {
++		t.Fatal("private key DACL must be protected from inherited access")
++	}
++	user, err := windows.GetCurrentProcessToken().GetTokenUser()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if dacl.AceCount != 1 {
++		t.Fatalf("private key DACL has %d entries, want only the current user", dacl.AceCount)
++	}
++	var ace *windows.ACCESS_ALLOWED_ACE
++	if err := windows.GetAce(dacl, 0, &ace); err != nil {
++		t.Fatal(err)
++	}
++	if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
++		t.Fatalf("private key DACL ACE type = %d, want allowed", ace.Header.AceType)
++	}
++	principal := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
++	if !principal.Equals(user.User.Sid) {
++		t.Fatalf("private key DACL grants access to %s, want only current user %s", principal, user.User.Sid)
++	}
++}
+diff --git a/server/web/sslcerts/sslcerts.go b/server/web/sslcerts/sslcerts.go
+index becb2f3..f780537 100644
+--- a/server/web/sslcerts/sslcerts.go
++++ b/server/web/sslcerts/sslcerts.go
+@@ -40,6 +40,10 @@ const maxKeptIPs = 16
+ // selfSignedValidity is the lifetime of generated certs (a var so tests can shorten it).
+ var selfSignedValidity = 365 * 24 * time.Hour
+ 
++// restrictPrivateFilePermissions is a seam for testing fail-closed key storage paths.
++var restrictPrivateFilePermissions = restrictPrivateFile
++var chmodPrivateFilePermissions = os.Chmod
++
+ // EnsureCert returns usable cert and key file paths for the HTTPS server.
+ //
+ // If no paths are configured, a self-signed pair is generated. The self-signed pair
+@@ -78,7 +82,9 @@ func EnsureCert(certFile, keyFile string, ips []string) (cert, key string, chang
+ 	case !generated:
+ 		return certFile, keyFile, false, nil
+ 	default:
+-		restrictKeyPerms(keyFile)
++		if err := restrictKeyPerms(keyFile); err != nil {
++			return "", "", false, fmt.Errorf("secure self-signed private key %q: %w", keyFile, err)
++		}
+ 		reason := renewalReason(pair.Leaf, ips)
+ 		if reason == "" {
+ 			return certFile, keyFile, false, nil
+@@ -334,6 +340,12 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+ 		tmp.Close()
+ 		return err
+ 	}
++	if perm == 0o600 {
++		if err = restrictPrivateFilePermissions(tmpName); err != nil {
++			tmp.Close()
++			return fmt.Errorf("restrict private key permissions: %w", err)
++		}
++	}
+ 	if _, err = tmp.Write(data); err != nil {
+ 		tmp.Close()
+ 		return err
+@@ -349,14 +361,20 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+ }
+ 
+ // restrictKeyPerms tightens permissions of key files generated by older versions (0644).
+-func restrictKeyPerms(keyFile string) {
++func restrictKeyPerms(keyFile string) error {
+ 	st, err := os.Stat(keyFile)
+-	if err != nil || st.Mode().Perm()&0o077 == 0 {
+-		return
++	if err != nil {
++		return fmt.Errorf("stat private key: %w", err)
++	}
++	if st.Mode().Perm()&0o077 != 0 {
++		if err := chmodPrivateFilePermissions(keyFile, 0o600); err != nil {
++			return fmt.Errorf("chmod private key: %w", err)
++		}
+ 	}
+-	if err := os.Chmod(keyFile, 0o600); err != nil {
+-		log.TLogln("Error restricting private key permissions:", err)
++	if err := restrictPrivateFilePermissions(keyFile); err != nil {
++		return fmt.Errorf("restrict private key access: %w", err)
+ 	}
++	return nil
+ }
+ 
+ // loadPair loads the cert and key, checks they match and the leaf is currently valid.
+diff --git a/server/web/sslcerts/sslcerts_test.go b/server/web/sslcerts/sslcerts_test.go
+index aad2527..13f2b70 100644
+--- a/server/web/sslcerts/sslcerts_test.go
++++ b/server/web/sslcerts/sslcerts_test.go
+@@ -9,6 +9,7 @@ import (
+ 	"crypto/x509"
+ 	"crypto/x509/pkix"
+ 	"encoding/pem"
++	"errors"
+ 	"math/big"
+ 	"net"
+ 	"os"
+@@ -116,6 +117,54 @@ func TestEnsureCertTightensLegacyKeyPermissions(t *testing.T) {
+ 	}
+ }
+ 
++func TestEnsureCertFailsWhenPrivateKeyProtectionFails(t *testing.T) {
++	withTempPath(t)
++	cert, key, err := MakeCertKeyFiles(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Chmod(key, 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	protectErr := errors.New("injected private key protection failure")
++	oldProtect := restrictPrivateFilePermissions
++	restrictPrivateFilePermissions = func(string) error { return protectErr }
++	t.Cleanup(func() { restrictPrivateFilePermissions = oldProtect })
++
++	gotCert, gotKey, changed, err := EnsureCert(cert, key, nil)
++	if !errors.Is(err, protectErr) {
++		t.Fatalf("EnsureCert error = %v, want %v", err, protectErr)
++	}
++	if gotCert != "" || gotKey != "" || changed {
++		t.Fatalf("EnsureCert = %q, %q, changed %v; want no usable paths", gotCert, gotKey, changed)
++	}
++}
++
++func TestEnsureCertFailsWhenKeyChmodFails(t *testing.T) {
++	withTempPath(t)
++	cert, key, err := MakeCertKeyFiles(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Chmod(key, 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	chmodErr := errors.New("injected chmod failure")
++	oldChmod := chmodPrivateFilePermissions
++	chmodPrivateFilePermissions = func(string, os.FileMode) error { return chmodErr }
++	t.Cleanup(func() { chmodPrivateFilePermissions = oldChmod })
++
++	gotCert, gotKey, changed, err := EnsureCert(cert, key, nil)
++	if !errors.Is(err, chmodErr) {
++		t.Fatalf("EnsureCert error = %v, want %v", err, chmodErr)
++	}
++	if gotCert != "" || gotKey != "" || changed {
++		t.Fatalf("EnsureCert = %q, %q, changed %v; want no usable paths", gotCert, gotKey, changed)
++	}
++}
++
+ func TestEnsureCertKeepsValidUserCert(t *testing.T) {
+ 	withTempPath(t)
+ 	userDir := t.TempDir()

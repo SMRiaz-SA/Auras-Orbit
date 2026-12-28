@@ -1,0 +1,416 @@
+diff --git a/config.go b/config.go
+index 14a2aa9..28d5e0d 100644
+--- a/config.go
++++ b/config.go
+@@ -1,6 +1,7 @@
+ package torrent
+ 
+ import (
++	"context"
+ 	"net"
+ 	"net/http"
+ 	"net/url"
+@@ -99,6 +100,9 @@ type ClientConfig struct {
+ 	// By default, it is composed from ClientConfig.ProxyURL,
+ 	// if not set explicitly in ClientConfig struct
+ 	HTTPProxy func(*http.Request) (*url.URL, error)
++	// TrackerDialContext validates and dials every HTTP(S) tracker destination.
++	// It is called for each request, including HTTP redirects.
++	TrackerDialContext func(context.Context, string, string) (net.Conn, error)
+ 	// HTTPUserAgent changes default UserAgent for HTTP requests
+ 	HTTPUserAgent string
+ 	// Updated occasionally to when there's been some changes to client
+diff --git a/iplist/iplist.go b/iplist/iplist.go
+index d6d70a9..f0c431b 100644
+--- a/iplist/iplist.go
++++ b/iplist/iplist.go
+@@ -59,10 +59,11 @@ func (ipl *IPList) Lookup(ip net.IP) (r Range, ok bool) {
+ 	// memory for IPv4 addresses?
+ 	v4 := ip.To4()
+ 	if v4 != nil {
+-		r, ok = ipl.lookup(v4)
+-		if ok {
+-			return
+-		}
++		// An IPv4 address that is not in an IPv4 range must not be checked
++		// again as its IPv4-mapped IPv6 form. Doing so can compare the mapped
++		// prefix against IPv4 ranges and falsely match the first 0.0.0.0/8
++		// range for every otherwise-unblocked IPv4 address.
++		return ipl.lookup(v4)
+ 	}
+ 	v6 := ip.To16()
+ 	if v6 != nil {
+diff --git a/iplist/iplist_test.go b/iplist/iplist_test.go
+new file mode 100644
+index 0000000..6de4818
+--- /dev/null
++++ b/iplist/iplist_test.go
+@@ -0,0 +1,92 @@
++package iplist
++
++import (
++	"net"
++	"strings"
++	"testing"
++)
++
++const productionIPv4Ranges = `Orbit unspecified:0.0.0.0-0.255.255.255
++Orbit private:10.0.0.0-10.255.255.255
++Orbit shared carrier space:100.64.0.0-100.127.255.255
++Orbit loopback:127.0.0.0-127.255.255.255
++Orbit link local:169.254.0.0-169.254.255.255
++Orbit private:172.16.0.0-172.31.255.255
++Orbit protocol assignments:192.0.0.0-192.0.0.8
++Orbit protocol assignments:192.0.0.11-192.0.0.255
++Orbit documentation:192.0.2.0-192.0.2.255
++Orbit deprecated relay:192.88.99.0-192.88.99.255
++Orbit private:192.168.0.0-192.168.255.255
++Orbit benchmark:198.18.0.0-198.19.255.255
++Orbit documentation:198.51.100.0-198.51.100.255
++Orbit documentation:203.0.113.0-203.0.113.255
++Orbit multicast:224.0.0.0-239.255.255.255
++Orbit reserved:240.0.0.0-255.255.255.255
++`
++
++func TestLookupProductionIPv4RangesDoNotBlockPublicIPv4OrMappedForms(t *testing.T) {
++	list, err := NewFromReader(strings.NewReader(productionIPv4Ranges))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := list.NumRanges(); got != 16 {
++		t.Fatalf("production blocklist has %d ranges, want 16", got)
++	}
++
++	public := []string{
++		"172.67.211.193",
++		"104.21.85.222",
++		"93.158.213.92",
++		"91.216.110.52",
++		"211.75.205.187",
++	}
++	for _, raw := range public {
++		for _, form := range []string{raw, "::ffff:" + raw} {
++			ip := net.ParseIP(form)
++			if ip == nil {
++				t.Fatalf("parse public address %q", form)
++			}
++			if r, blocked := list.Lookup(ip); blocked {
++				t.Errorf("public IPv4 %s was blocked by %s", form, r)
++			}
++		}
++	}
++}
++
++func TestLookupProductionIPv4RangesStillBlockReservedIPv4AndMappedForms(t *testing.T) {
++	list, err := NewFromReader(strings.NewReader(productionIPv4Ranges))
++	if err != nil {
++		t.Fatal(err)
++	}
++	reserved := []string{
++		"0.0.0.1",
++		"10.1.2.3",
++		"100.64.0.1",
++		"127.0.0.1",
++		"169.254.1.2",
++		"172.16.0.1",
++		"192.0.0.1",
++		"192.0.0.11",
++		"192.0.2.1",
++		"192.88.99.1",
++		"192.168.1.1",
++		"198.18.0.1",
++		"198.51.100.1",
++		"203.0.113.1",
++		"224.0.0.1",
++		"240.0.0.1",
++	}
++	for _, raw := range reserved {
++		for _, form := range []string{raw, "::ffff:" + raw} {
++			ip := net.ParseIP(form)
++			if ip == nil {
++				t.Fatalf("parse reserved address %q", form)
++			}
++			if r, blocked := list.Lookup(ip); !blocked {
++				t.Errorf("reserved IPv4 %s was allowed; expected blocklist range", form)
++			} else if r.First == nil || r.Last == nil {
++				t.Errorf("reserved IPv4 %s matched an invalid range %v", form, r)
++			}
++		}
++	}
++}
+diff --git a/tracker/http.go b/tracker/http.go
+index 3a72448..106fa29 100644
+--- a/tracker/http.go
++++ b/tracker/http.go
+@@ -3,6 +3,7 @@ package tracker
+ import (
+ 	"bytes"
+ 	"crypto/tls"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net"
+@@ -106,6 +107,9 @@ func setAnnounceParams(_url *url.URL, ar *AnnounceRequest, opts Announce) {
+ }
+ 
+ func announceHTTP(opt Announce, _url *url.URL) (ret AnnounceResponse, err error) {
++	if opt.TrackerDialContext != nil && opt.HTTPProxy != nil {
++		return ret, errors.New("HTTP tracker proxy is incompatible with destination validation")
++	}
+ 	_url = httptoo.CopyURL(_url)
+ 	setAnnounceParams(_url, &opt.Request, opt)
+ 	req, err := http.NewRequest("GET", _url.String(), nil)
+@@ -114,19 +118,26 @@ func announceHTTP(opt Announce, _url *url.URL) (ret AnnounceResponse, err error)
+ 	if opt.Context != nil {
+ 		req = req.WithContext(opt.Context)
+ 	}
++	dialContext := opt.TrackerDialContext
++	if dialContext == nil {
++		dialer := &net.Dialer{Timeout: 15 * time.Second}
++		dialContext = dialer.DialContext
++	}
++	tlsConfig := &tls.Config{}
++	if opt.TLSClientConfig != nil {
++		tlsConfig = opt.TLSClientConfig.Clone()
++	}
++	if tlsConfig.ServerName == "" {
++		tlsConfig.ServerName = opt.ServerName
++	}
+ 	resp, err := (&http.Client{
+ 		Timeout: time.Second * 15,
+ 		Transport: &http.Transport{
+-			Dial: (&net.Dialer{
+-				Timeout: 15 * time.Second,
+-			}).Dial,
++			DialContext:         dialContext,
+ 			Proxy:               opt.HTTPProxy,
+ 			TLSHandshakeTimeout: 15 * time.Second,
+-			TLSClientConfig: &tls.Config{
+-				InsecureSkipVerify: true,
+-				ServerName:         opt.ServerName,
+-			},
+-			DisableKeepAlives: true,
++			TLSClientConfig:     tlsConfig,
++			DisableKeepAlives:   true,
+ 		},
+ 	}).Do(req)
+ 	if err != nil {
+diff --git a/tracker/http_security_test.go b/tracker/http_security_test.go
+new file mode 100644
+index 0000000..26bc959
+--- /dev/null
++++ b/tracker/http_security_test.go
+@@ -0,0 +1,114 @@
++package tracker
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestAnnounceHTTPRevalidatesRedirectDestination(t *testing.T) {
++	var targetRequests atomic.Int32
++	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		targetRequests.Add(1)
++		w.WriteHeader(http.StatusOK)
++		_, _ = w.Write([]byte("d8:intervali60e5:peers0:e"))
++	}))
++	defer target.Close()
++
++	listener, err := net.Listen("tcp", "127.0.0.2:0")
++	if err != nil {
++		t.Fatalf("listen on second loopback address: %v", err)
++	}
++	redirect := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		http.Redirect(w, r, target.URL+"/announce", http.StatusFound)
++	}))
++	redirect.Listener = listener
++	redirect.Start()
++	defer redirect.Close()
++
++	var attempts []string
++	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
++		attempts = append(attempts, address)
++		host, _, splitErr := net.SplitHostPort(address)
++		if splitErr != nil {
++			return nil, splitErr
++		}
++		if host == "127.0.0.1" {
++			return nil, errors.New("redirect destination is blocked")
++		}
++		return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, network, address)
++	}
++	trackerURL := redirect.URL + "/announce"
++	_, err = (Announce{
++		TrackerUrl:         trackerURL,
++		TrackerDialContext: dial,
++		Request:            AnnounceRequest{Port: 6881, NumWant: -1},
++	}).Do()
++	if err == nil || !strings.Contains(err.Error(), "redirect destination is blocked") {
++		t.Fatalf("announce error = %v, want guarded redirect error", err)
++	}
++	if targetRequests.Load() != 0 {
++		t.Fatalf("redirect target handled %d requests, want 0", targetRequests.Load())
++	}
++	if len(attempts) != 2 || !strings.HasPrefix(attempts[0], "127.0.0.2:") || !strings.HasPrefix(attempts[1], "127.0.0.1:") {
++		t.Fatalf("dial attempts = %#v, want initial and redirected hosts", attempts)
++	}
++}
++
++func TestAnnounceHTTPSUsesURLHostAndVerifiesCertificate(t *testing.T) {
++	var hostSeen, serverNameSeen string
++	var networkSeen string
++	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		hostSeen = r.Host
++		serverNameSeen = r.TLS.ServerName
++		w.WriteHeader(http.StatusOK)
++		_, _ = w.Write([]byte("d8:intervali60e5:peers0:e"))
++	}))
++	defer server.Close()
++	serverURL, err := url.Parse(server.URL)
++	if err != nil {
++		t.Fatal(err)
++	}
++	serverURL.Host = net.JoinHostPort("example.com", serverURL.Port())
++
++	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
++		networkSeen = network
++		host, port, splitErr := net.SplitHostPort(address)
++		if splitErr != nil {
++			return nil, splitErr
++		}
++		if host != "example.com" {
++			return nil, errors.New("unexpected redirect host")
++		}
++		return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
++	}
++	request := Announce{
++		TrackerUrl:         serverURL.String() + "/announce",
++		TrackerDialContext: dial,
++		Request:            AnnounceRequest{Port: 6881, NumWant: -1},
++	}
++	if _, err = request.Do(); err == nil {
++		t.Fatal("self-signed tracker certificate was accepted without trust configuration")
++	}
++	transport := server.Client().Transport.(*http.Transport)
++	request.TLSClientConfig = transport.TLSClientConfig.Clone()
++	if _, err = request.Do(); err != nil {
++		t.Fatalf("trusted HTTPS tracker announce failed: %v", err)
++	}
++	if want := net.JoinHostPort("example.com", serverURL.Port()); hostSeen != want {
++		t.Fatalf("HTTP Host = %q, want %q", hostSeen, want)
++	}
++	if serverNameSeen != "example.com" {
++		t.Fatalf("TLS SNI = %q, want example.com", serverNameSeen)
++	}
++	if networkSeen != "tcp" {
++		t.Fatalf("HTTP tracker dial network = %q, want tcp", networkSeen)
++	}
++}
+diff --git a/tracker/tracker.go b/tracker/tracker.go
+index f028934..5e25a90 100644
+--- a/tracker/tracker.go
++++ b/tracker/tracker.go
+@@ -2,7 +2,9 @@ package tracker
+ 
+ import (
+ 	"context"
++	"crypto/tls"
+ 	"errors"
++	"net"
+ 	"net/http"
+ 	"net/url"
+ 
+@@ -49,13 +51,15 @@ const (
+ var ErrBadScheme = errors.New("unknown scheme")
+ 
+ type Announce struct {
+-	TrackerUrl string
+-	Request    AnnounceRequest
+-	HostHeader string
+-	HTTPProxy  func(*http.Request) (*url.URL, error)
+-	ServerName string
+-	UserAgent  string
+-	UdpNetwork string
++	TrackerUrl         string
++	Request            AnnounceRequest
++	HostHeader         string
++	HTTPProxy          func(*http.Request) (*url.URL, error)
++	TrackerDialContext func(context.Context, string, string) (net.Conn, error)
++	TLSClientConfig    *tls.Config
++	ServerName         string
++	UserAgent          string
++	UdpNetwork         string
+ 	// If the port is zero, it's assumed to be the same as the Request.Port.
+ 	ClientIp4 krpc.NodeAddr
+ 	// If the port is zero, it's assumed to be the same as the Request.Port.
+diff --git a/tracker_scraper.go b/tracker_scraper.go
+index 4b45af4..e7c98d5 100644
+--- a/tracker_scraper.go
++++ b/tracker_scraper.go
+@@ -71,6 +71,9 @@ func (me *trackerScraper) getIp() (ip net.IP, err error) {
+ 		if me.t.cl.ipIsBlocked(ip) {
+ 			continue
+ 		}
++		if me.t.cl.config.DisableIPv6 && ip.To4() == nil {
++			continue
++		}
+ 		switch me.u.Scheme {
+ 		case "udp4":
+ 			if ip.To4() == nil {
+@@ -102,25 +105,34 @@ func (me *trackerScraper) announce() (ret trackerAnnounceResult) {
+ 		ret.Completed = time.Now()
+ 	}()
+ 	ret.Interval = 5 * time.Minute
+-	ip, err := me.getIp()
+-	if err != nil {
+-		ret.Err = fmt.Errorf("error getting ip: %s", err)
+-		return
++	trackerUrl := me.u.String()
++	var hostHeader, serverName string
++	if me.u.Scheme == "udp" || me.u.Scheme == "udp4" || me.u.Scheme == "udp6" {
++		ip, err := me.getIp()
++		if err != nil {
++			ret.Err = fmt.Errorf("error getting ip: %s", err)
++			me.t.logger.WithDefaultLevel(log.Debug).Printf("skipping tracker announce to %q: %v", me.u.String(), ret.Err)
++			return
++		}
++		trackerUrl = me.trackerUrl(ip)
++		hostHeader = me.u.Host
++		serverName = me.u.Hostname()
+ 	}
+ 	me.t.cl.lock()
+ 	req := me.t.announceRequest()
+ 	me.t.cl.unlock()
+ 	me.t.logger.WithDefaultLevel(log.Debug).Printf("announcing to %q: %#v", me.u.String(), req)
+ 	res, err := tracker.Announce{
+-		HTTPProxy:  me.t.cl.config.HTTPProxy,
+-		UserAgent:  me.t.cl.config.HTTPUserAgent,
+-		TrackerUrl: me.trackerUrl(ip),
+-		Request:    req,
+-		HostHeader: me.u.Host,
+-		ServerName: me.u.Hostname(),
+-		UdpNetwork: me.u.Scheme,
+-		ClientIp4:  krpc.NodeAddr{IP: me.t.cl.config.PublicIp4},
+-		ClientIp6:  krpc.NodeAddr{IP: me.t.cl.config.PublicIp6},
++		HTTPProxy:          me.t.cl.config.HTTPProxy,
++		TrackerDialContext: me.t.cl.config.TrackerDialContext,
++		UserAgent:          me.t.cl.config.HTTPUserAgent,
++		TrackerUrl:         trackerUrl,
++		Request:            req,
++		HostHeader:         hostHeader,
++		ServerName:         serverName,
++		UdpNetwork:         me.u.Scheme,
++		ClientIp4:          krpc.NodeAddr{IP: me.t.cl.config.PublicIp4},
++		ClientIp6:          krpc.NodeAddr{IP: me.t.cl.config.PublicIp6},
+ 	}.Do()
+ 	me.t.logger.WithDefaultLevel(log.Debug).Printf("announce to %q returned %#v: %v", me.u.String(), res, err)
+ 	if err != nil {
