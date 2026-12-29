@@ -1,0 +1,39 @@
+name: Publish Local Release Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing validated release tag to publish
+        required: true
+        type: string
+      bundle_directory:
+        description: Absolute path to the locally verified release bundle on the self-hosted runner
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-local-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 60
+    steps:
+      - name: Check out current main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Verify, upload, and publish the local bundle
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          BUNDLE_DIRECTORY: ${{ inputs.bundle_directory }}
+        run: .\.github\scripts\publish-local-release.ps1 -Tag $env:RELEASE_TAG -BundleDirectory $env:BUNDLE_DIRECTORY

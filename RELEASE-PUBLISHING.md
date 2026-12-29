@@ -4,13 +4,13 @@ This runbook publishes the locally qualified Windows and Android deliverables af
 
 ## Candidate qualification — status snapshot, 2026-12-29
 
-The source and Android release version are `1.0.0.37`; GitHub's latest published release is `1.0.0.36`. The local candidate build and automated checks passed. The candidate adds Android provider-source matching by verified IMDb identity after TMDB confirms the typed IMDb-to-TMDB mapping. It accepts title and year differences when provider details carry the same verified IMDb ID, while keeping media type and conflicting-ID checks in place.
+The source and Android release version are `1.0.0.37`; GitHub's latest published release is `1.0.0.36`. The release candidate adds Android provider-source matching by verified IMDb identity after TMDB confirms the typed IMDb-to-TMDB mapping. It accepts title and year differences when provider details carry the same verified IMDb ID, while keeping media type and conflicting-ID checks in place.
 
 The local run passed the Windows TorrServer dependency and server Go suites, Gradle formatting, desktop and library JVM tests, desktop native tests, the desktop runtime verifier, all **517 Android unit tests**, Android release lint, APK signature and 16 KB native alignment checks, Windows distribution and installer creation, source and portable archives, and deliverable integrity checks. The focused source-matching cases cover metadata title/year differences, conflicting IDs, wrong media type, and mixed-kind TMDB `/find` responses.
 
 On the TV emulator, `.37` was installed and exercised with Eclipsia, EclipsiaIMDb, and StreamPlay enabled. Searching The Matrix from EclipsiaIMDb started discovery across all three providers. One observed snapshot showed 90 links: EclipsiaIMDb 10, Eclipsia 11, and StreamPlay 69; StreamPlay was still resolving when the test was stopped before playback. The displayed title/year matched across the results, so this qualifies live multi-provider discovery while the exact title/year-difference case remains covered by the automated matching tests.
 
-GitHub CI run 135 passed for the pushed `main` commit. Release Tag Validation has not run yet; pushing the release tag starts that workflow.
+The source commit `247436618d4d0b79ab63f937c98f2d4911bb44c8` is on `main`. GitHub CI run 136 and Release Tag Validation run 42 passed. The annotated tag `v1.0.0.37` points to the validated release commit. GitHub still has no release for this tag; publish it with the local runner workflow below.
 
 Android signing remains local; do not commit signing properties or keystores. The Windows installer is unsigned, as accepted for this project.
 
@@ -35,12 +35,14 @@ The adjacent `SHA256SUMS.txt` is authoritative for the uploaded deliverables and
 2. Commit the source and refreshed documentation with a commit subject that contains no version number. Push `main`.
 3. Wait for the automatic `CI` workflow on the pushed `main` SHA. It runs formatting; JVM and library tests; desktop plugin-runtime and native tests; a portable distribution build and version/notices verification; and Android debug unit tests. Inspect the uploaded test report if any step fails. Do not create a release tag until this run is green.
 4. Create and push the release tag on the exact current `main` commit. `Release Tag Validation` rejects a new tag that is not on current `main`, checks the tag against `ORBIT_RELEASE_VERSION_NAME`, then runs the formatting, JVM, plugin-runtime, native, distribution, and Android unit checks. Wait for this workflow to pass.
-5. Create a GitHub draft release for the validated tag and upload the verified local assets. The tag workflow validates but does not create or publish a GitHub Release. Do not dispatch `Rebuild Android Release Assets`; it repairs an existing published release.
-6. Compare every uploaded asset name, size, and SHA-256 with the local output and manifest. Publish the draft and verify the release page has both updater APK names plus the Windows installer, portable archive, source archive, and checksum manifest.
+5. On GitHub Actions, dispatch `Publish Local Release Bundle` from `main`. Enter the validated release tag and the absolute path to its verified local bundle on the self-hosted Windows runner. The workflow creates the draft, uploads the assets, compares every GitHub asset name, size, and SHA-256 digest with the local output and manifest, then publishes the stable release. Do not dispatch `Rebuild Android Release Assets`; it repairs an existing published release.
+6. Verify the published release page has both updater APK names plus the Windows installer, portable archive, source archive, checksum manifest, and TorrServer build metadata. Confirm the stable release points at the validated tag.
 
 ## Create and verify the GitHub release
 
-After the release tag workflow passes, create a draft against the existing tag with `gh release create v1.0.0.37 --draft --verify-tag --title "Auras Orbit 1.0.0.37"`. Upload the local bundle from `build/release-bundle-20261229` with `gh release upload v1.0.0.37 <files>`. Include these files:
+After Release Tag Validation passes, use GitHub Actions' `Publish Local Release Bundle` workflow on `main`. The job runs on the registered self-hosted Windows runner and reads the already qualified bundle directly from its local path. The action token grants release-content write access for that job; the local GitHub CLI does not need a separately configured login. The workflow verifies the tag's ancestry and version metadata, checks local files against `SHA256SUMS.txt`, creates or resumes a draft, uploads missing files without replacing existing assets, checks GitHub's reported asset sizes and SHA-256 digests, and publishes only after all seven assets match.
+
+The verified bundle folder for this candidate is `build/release-bundle-20261229`. Include these files:
 
 - `Auras-Orbit-Setup.exe`
 - `Auras-Orbit-Portable-1.0.0.37.zip`
@@ -50,7 +52,7 @@ After the release tag workflow passes, create a draft against the existing tag w
 - `SHA256SUMS.txt`
 - `TorrServer-build.json`
 
-Verify the draft's tag target, asset names, sizes, and SHA-256 values against the local bundle before publishing it. The tag workflow does not create or publish the GitHub Release. Android release signing remains local. `Rebuild Android Release Assets` is a manually dispatched repair workflow for an existing release and is not part of publishing a new release.
+Android release signing remains local. `Rebuild Android Release Assets` is a manually dispatched repair workflow for an existing release and is not part of publishing a new release.
 
 ## Recovery
 
