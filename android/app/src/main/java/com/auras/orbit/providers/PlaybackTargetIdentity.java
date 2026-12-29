@@ -76,8 +76,8 @@ public final class PlaybackTargetIdentity {
         return matches==1?selected.canonicalStremioVideoId:"";
     }
 
-    /** A valid provider ID claim is not verification. Require a unique typed issuer response
-     * and corroborate its title and year with the original details. */
+    /** A valid provider ID claim is verified by one exact, typed TMDB mapping. Provider display
+     * titles and dates are retained as aliases/evidence, but can vary across plugins and locales. */
     public PlaybackTargetIdentity verifyImdb(TmdbTitleMetadataRepository repository) throws IOException {
         if (repository == null || claimedImdbId.isEmpty()) return this;
         PlaybackTargetIdentity verified=verifyRecord(repository.loadFromImdbId(claimedImdbId, kind.name()));
@@ -99,10 +99,8 @@ public final class PlaybackTargetIdentity {
 
     // Package-private deterministic test seam for the lookup response contract.
     PlaybackTargetIdentity verifyRecord(TitleCatalogRecord record) {
-        if (claimedImdbId.isEmpty() || record == null || normalize(title).isEmpty() || !kind.name().equals(record.kind)
-                || record.catalogId <= 0 || year.isEmpty() || !year.equals(premiereYear(record.year, kind))
-                || !(normalize(title).equals(normalize(record.title))
-                    || normalize(title).equals(normalize(record.originalTitle)))) return this;
+        if (claimedImdbId.isEmpty() || record == null || !kind.name().equals(record.kind)
+                || record.catalogId <= 0) return this;
         List<String> titles = new java.util.ArrayList<>();
         for (String value : java.util.Arrays.asList(title, record.title, record.originalTitle)) {
             if (value.isEmpty() || value.length() > 512) continue;
@@ -140,13 +138,13 @@ public final class PlaybackTargetIdentity {
                 episodeNumber,variant,episodeAirDateMs,verifiedCanonicalEpisode,canonicalStremioVideoId,verifiedTitles);
     }
 
-    /** Reject known contradictions. A title and year alone are insufficient. */
+    /** Reject known contradictions. A verified canonical ID takes precedence over display text. */
     public boolean matchesDetails(MediaItem candidate) {
-        if (candidate == null || candidate.kind != kind || !sameTitleYear(candidate.title, candidate.year))
-            return false;
+        if (candidate == null || candidate.kind != kind) return false;
         if (!claimedImdbId.isEmpty() && !candidate.imdbId.isEmpty()
                 && !claimedImdbId.equals(candidate.imdbId)) return false;
         if (!verifiedImdbId.isEmpty() && verifiedImdbId.equals(candidate.imdbId)) return true;
+        if (!sameTitleYear(candidate.title, candidate.year)) return false;
         String normalized = normalize(synopsis);
         return normalized.length() >= 80 && normalized.equals(normalize(candidate.overview));
     }
@@ -174,16 +172,20 @@ public final class PlaybackTargetIdentity {
                 continue;
             }
             String current;
-            if (candidate == null || candidate.kind != kind
-                    || !matchesKnownTitle(candidate.title)) {
+            if (candidate == null || candidate.kind != kind) {
+                current = "Title or type mismatch";
+            } else if (!claimedImdbId.isEmpty() && !candidate.imdbId.isEmpty()
+                    && !claimedImdbId.equals(candidate.imdbId)) {
+                current = "IMDb identity mismatch";
+            } else if (!verifiedImdbId.isEmpty()
+                    && verifiedImdbId.equals(candidate.imdbId)) {
+                current = "Identity could not be verified";
+            } else if (!matchesKnownTitle(candidate.title)) {
                 current = "Title or type mismatch";
             } else if (year.isEmpty() || premiereYear(candidate.year, kind).isEmpty()) {
                 current = "Missing release year";
             } else if (!sameTitleYear(candidate.title, candidate.year)) {
                 current = "Release year mismatch";
-            } else if (!claimedImdbId.isEmpty() && !candidate.imdbId.isEmpty()
-                    && !claimedImdbId.equals(candidate.imdbId)) {
-                current = "IMDb identity mismatch";
             } else {
                 current = "Insufficient identity evidence";
             }
@@ -239,10 +241,14 @@ public final class PlaybackTargetIdentity {
 
     /** A search hit is a locator only; load details before admitting it. */
     boolean plausibleSearchHit(MediaItem hit) {
-        if (hit == null || hit.kind != kind || !matchesKnownTitle(hit.title)) return false;
+        if (hit == null || hit.kind != kind) return false;
+        if (!claimedImdbId.isEmpty() && !hit.imdbId.isEmpty()
+                && !claimedImdbId.equals(hit.imdbId)) return false;
+        if (!verifiedImdbId.isEmpty() && verifiedImdbId.equals(hit.imdbId)) return true;
+        if (!matchesKnownTitle(hit.title)) return false;
         String hitYear=premiereYear(hit.year,kind);
         if (!year.isEmpty() && !hitYear.isEmpty() && !year.equals(hitYear)) return false;
-        return claimedImdbId.isEmpty() || hit.imdbId.isEmpty() || claimedImdbId.equals(hit.imdbId);
+        return true;
     }
 
     private boolean sameTitleYear(String otherTitle, String otherYear) {

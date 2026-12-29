@@ -1,8 +1,8 @@
 # Auras Orbit for Android
 
-**Current source version:** 1.0.0.36. Android currently requires API 26; API 23 restoration is not qualified.
+**Current source version:** 1.0.0.37. Android currently requires API 26; API 23 restoration is not qualified.
 
-The release build passed the full local deliverables closeout and the recorded Windows and Android playback qualifications.
+Version 1.0.0.37 updates provider-source matching to use verified title identity across provider metadata differences. Published APKs are available from the GitHub release page.
 
 Auras Orbit for Android brings your selected extensions to phones and Android TV. Browse provider shelves and catalogs, search for titles and people, play streams, and keep your own library and progress on the device.
 

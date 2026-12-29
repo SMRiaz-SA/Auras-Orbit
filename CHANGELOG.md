@@ -4,6 +4,8 @@ The **Unreleased** section records changes being prepared for the next release. 
 
 ## [Unreleased]
 
+- Android: match provider playback sources by verified title identity when providers use different title or year metadata, while keeping conflicting IDs and media types separate.
+
 ## [1.0.0.36](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.36) — 2026-12-28
 
 - Android: keep playback open when title details refresh during link discovery.

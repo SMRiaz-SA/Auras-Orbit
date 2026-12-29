@@ -37,11 +37,15 @@ class TmdbImdbIdentityResolverTest {
     }
 
     @Test
-    fun rejectsMissingAmbiguousAndWrongKindResults() {
+    fun resolvesUniqueExpectedKindDespiteOtherKindsAndRejectsMissingAmbiguousExpectedKind() {
+        val mixedKinds = FakeSource { _, _ -> success(movie(603), series(1399)) }
+        assertEquals(603, TmdbImdbIdentityResolver(mixedKinds).resolve("tt0133093", MOVIE))
+        assertEquals(1399, TmdbImdbIdentityResolver(mixedKinds).resolve("tt0133093", SERIES))
+
         val cases = listOf(
             emptyList(),
-            listOf(movie(603), series(1399)),
             listOf(series(1399)),
+            listOf(movie(603), movie(604), series(1399)),
         )
 
         cases.forEach { candidates ->
@@ -61,7 +65,7 @@ class TmdbImdbIdentityResolverTest {
         assertEquals(false, compare(series(603)))
         assertNull(compare(movie(0)))
         assertNull(compare())
-        assertNull(compare(movie(603), series(603)))
+        assertEquals(true, compare(movie(603), series(603)))
     }
 
     @Test

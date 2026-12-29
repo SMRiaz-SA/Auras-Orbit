@@ -31,10 +31,18 @@ class TmdbImdbIdentityResolver internal constructor(
     @Throws(IOException::class)
     fun compare(imdbId: String, kind: String, expectedId: Int): Boolean? {
         require(expectedId > 0) { "A positive expected title ID is required" }
-        val candidate = findCandidates(imdbId, kind, null).singleOrNull() ?: return null
-        val id = candidate.id?.takeIf { it > 0 } ?: return null
-        if (candidate.kind != MOVIE && candidate.kind != SERIES) return null
-        return candidate.kind == kind && id == expectedId
+        val typedCandidates = findCandidates(imdbId, kind, null)
+            .asSequence()
+            .filter { (it.kind == MOVIE || it.kind == SERIES) && it.id?.let { id -> id > 0 } == true }
+            .toList()
+        val candidates = typedCandidates
+            .asSequence()
+            .filter { it.kind == kind }
+            .mapNotNull { it.id?.takeIf { id -> id > 0 } }
+            .distinct()
+            .toList()
+        if (candidates.size != 1) return if (candidates.isEmpty() && typedCandidates.isNotEmpty()) false else null
+        return candidates.single() == expectedId
     }
 
     private fun findCandidates(imdbId: String, kind: String,
@@ -54,10 +62,12 @@ class TmdbImdbIdentityResolver internal constructor(
     }
 
     private fun exactTmdbId(candidates: List<TmdbExternalIdCandidate>, kind: String): Int? {
-        if (candidates.size != 1) return null
-        val candidate = candidates.single()
-        if (candidate.kind != kind) return null
-        return candidate.id?.takeIf { it > 0 }
+        val ids = candidates.asSequence()
+            .filter { it.kind == kind }
+            .mapNotNull { it.id?.takeIf { id -> id > 0 } }
+            .distinct()
+            .toList()
+        return ids.singleOrNull()
     }
 
     private companion object {

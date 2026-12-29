@@ -2,30 +2,26 @@
 
 This runbook publishes the locally qualified Windows and Android deliverables after the source reaches `main` and both GitHub workflows pass.
 
-## Candidate qualification — status snapshot before publication, 2026-12-28
+## Candidate qualification — status snapshot, 2026-12-29
 
-At this snapshot, the source and Android release version are `1.0.0.36`, GitHub's latest release is `1.0.0.35`, and publication of the current candidate is pending.
+The source and Android release version are `1.0.0.37`; GitHub's latest published release is `1.0.0.36`. The local candidate build and automated checks passed. The candidate adds Android provider-source matching by verified IMDb identity after TMDB confirms the typed IMDb-to-TMDB mapping. It accepts title and year differences when provider details carry the same verified IMDb ID, while keeping media type and conflicting-ID checks in place.
 
-The current local deliverables run passed **730 JUnit tests** with no failures, errors, or skips, the Go dependency and server suites, formatting, desktop and native tests, JNI compilation, Android release lint and alignment checks, package/archive creation, and integrity checks. The table below records the non-recursive artifact identities; the generated `SHA256SUMS.txt` is authoritative for the full upload bundle, including the source ZIP.
+The local run passed the Windows TorrServer dependency and server Go suites, Gradle formatting, desktop and library JVM tests, desktop native tests, the desktop runtime verifier, all **517 Android unit tests**, Android release lint, APK signature and 16 KB native alignment checks, Windows distribution and installer creation, source and portable archives, and deliverable integrity checks. The focused source-matching cases cover metadata title/year differences, conflicting IDs, wrong media type, and mixed-kind TMDB `/find` responses.
 
-Live qualification passed on Android and Windows. Android checks covered provider attribution/selection, live AurasRepo provider results, Viewpoint magnet playback and seek, cold resume to a matching StreamPlay result, Tamil fixture playback, Back cancellation during active acquisition, and torrent cleanup. Windows portable checks covered magnet playback, seek, cold restart, process/session cleanup, visible cancellation and cache cleanup, provider discovery and manual source switching, and local Tamil playback. The user confirmed the Tamil stereo audio sounded fine and confirmed repeated automatic provider-source failover in the visible player. A failed provider endpoint is recorded as provider availability, not as an app playback failure.
+No interactive TV-emulator run with a real mismatched provider pair was performed for this candidate. The `.36` playback captures remain historical evidence and do not qualify the changed `.37` matching behavior. GitHub CI and release-tag validation for the pushed candidate remain pending.
 
-The fixture attribution for the Android Tamil playback qualification is tracked beside the media in `android/app/src/androidTest/assets/README.md`. Detailed runtime captures and logs are local evidence and are not linked from this repository document.
-
-Historical baseline runs passed: [CI run 51193718937](https://github.com/SMRiaz-SA/Auras-Orbit/actions/runs/51193718937) on the prior remote `main` and [Release Tag Validation run 51196174731](https://github.com/SMRiaz-SA/Auras-Orbit/actions/runs/51196174731) for `1.0.0.35`. They do not validate the current candidate. An earlier CI run failed 19 of 479 desktop tests because temporary paths were resolved inconsistently; the follow-up path fix restored the workflow to green. The candidate push must still pass its own CI run before tagging.
-
-The Windows installer is unsigned under the owner's accepted decision. Android signing remains local; do not commit signing properties or keystores.
+Android signing remains local; do not commit signing properties or keystores. The Windows installer is unsigned, as accepted for this project.
 
 ## Local artifact identities
 
-The verified release bundle folder is `build/release-bundle-20261228`.
+The verified release bundle folder is `build/release-bundle-20261229`.
 
 | File | Size | SHA-256 |
 | --- | ---: | --- |
-| `Auras-Orbit-Setup.exe` | 253,219,567 bytes | `A0447117899126430A93EE0EC9F89FD1C2AFE14CDFFD207A3749ECDE4BA88618` |
-| `Auras-Orbit-Portable-1.0.0.36.zip` | 303,228,027 bytes | `70F7815BD5699E9B9D6D8066D1F38EEF112986D55CD1F901D28C6913B950E2BE` |
-| `1.0.0.36.apk` and `Auras-Orbit.apk` | 130,144,416 bytes each | `1E7420AA3CA5004A91C496EB9D2081B3D85556E10AE95381C6E3F6CF2D3B8416` |
-| `TorrServer-build.json` | 1,386 bytes | `88157062236F68884712C3F27D104ABBA761886117822F075EBE3904BF0A43B8` |
+| `Auras-Orbit-Setup.exe` | 253,215,109 bytes | `3CFB6B970B7AF35C4CCA622C8FD470E00FCAB2E9B0AAB3F4A81E0BAAC7244F4F` |
+| `Auras-Orbit-Portable-1.0.0.37.zip` | 303,234,723 bytes | `DD348EDB3FD286CC25330356FF641ED1BBC989AD631233C13C4D302B9D7823D1` |
+| `1.0.0.37.apk` and `Auras-Orbit.apk` | 128,807,456 bytes each | `446CFFD2A9E986E25152C62AA51D3774CD974022F9583738B6C584BEDD9BEB4D` |
+| `TorrServer-build.json` | 1,386 bytes | `667E671E32741CF19E9DAA8BAE64AEFF1D473BD46287709818CA0B4B5FA9724C` |
 
 The APK signing certificate SHA-256 is `92647a8d29d7eeca8d51ba91344fe1eb46ac46bccb46d2a88be3998a9b39b344`. The portable embeds desktop JAR SHA-256 `1552960948BF48F32936D1E1760D89D1E1DDF955324FADCBE884D9BF4DF69F5F`.
 
@@ -33,7 +29,7 @@ The adjacent `SHA256SUMS.txt` is authoritative for the uploaded deliverables and
 
 ## Publish sequence
 
-1. Confirm `APP_VERSION` in `gradle.properties` and `ORBIT_RELEASE_VERSION_NAME` in `android/gradle.properties` match the release tag without its `v` prefix. Confirm the staged files contain no local evidence, build output, credentials, signing material, or user data.
+1. Confirm `APP_VERSION` in `gradle.properties` and `ORBIT_RELEASE_VERSION_NAME` in `android/gradle.properties` match `1.0.0.37`. Confirm the staged files contain no local evidence, build output, credentials, signing material, or user data.
 2. Commit the source and refreshed documentation with a commit subject that contains no version number. Push `main`.
 3. Wait for the automatic `CI` workflow on the pushed `main` SHA. It runs formatting; JVM and library tests; desktop plugin-runtime and native tests; a portable distribution build and version/notices verification; and Android debug unit tests. Inspect the uploaded test report if any step fails. Do not create a release tag until this run is green.
 4. Create and push the release tag on the exact current `main` commit. `Release Tag Validation` rejects a new tag that is not on current `main`, checks the tag against `ORBIT_RELEASE_VERSION_NAME`, then runs the formatting, JVM, plugin-runtime, native, distribution, and Android unit checks. Wait for this workflow to pass.
@@ -42,12 +38,12 @@ The adjacent `SHA256SUMS.txt` is authoritative for the uploaded deliverables and
 
 ## Create and verify the GitHub release
 
-After the release tag workflow passes, create a draft against the existing tag with `gh release create v1.0.0.36 --draft --verify-tag --title "Auras Orbit 1.0.0.36"`. Upload the local bundle from `build/release-bundle-20261228` with `gh release upload v1.0.0.36 <files>`. Include these files:
+After the release tag workflow passes, create a draft against the existing tag with `gh release create v1.0.0.37 --draft --verify-tag --title "Auras Orbit 1.0.0.37"`. Upload the local bundle from `build/release-bundle-20261229` with `gh release upload v1.0.0.37 <files>`. Include these files:
 
 - `Auras-Orbit-Setup.exe`
-- `Auras-Orbit-Portable-1.0.0.36.zip`
-- `Auras-Orbit-Source-1.0.0.36.zip`
-- `1.0.0.36.apk`
+- `Auras-Orbit-Portable-1.0.0.37.zip`
+- `Auras-Orbit-Source-1.0.0.37.zip`
+- `1.0.0.37.apk`
 - `Auras-Orbit.apk`
 - `SHA256SUMS.txt`
 - `TorrServer-build.json`

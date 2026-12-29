@@ -2,9 +2,9 @@
 
 Auras Orbit for Windows brings your chosen extensions into a desktop app for discovering titles, playing streams, and keeping a local library and watch progress.
 
-**Current source version:** 1.0.0.36.
+**Current source version:** 1.0.0.37.
 
-The release build passed the full local deliverables closeout and the recorded Windows and Android playback qualifications.
+This coordinated version contains an Android provider-source matching change. Windows behavior is unchanged.
 
 **Latest GitHub release:** [Windows downloads](https://github.com/SMRiaz-SA/Auras-Orbit/releases/latest)<br>
 **Supported system:** Windows 10 or 11, 64-bit<br>

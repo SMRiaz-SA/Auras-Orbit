@@ -1,8 +1,8 @@
 # Auras Orbit
 
-**Current source version:** 1.0.0.36. Android currently requires API 26; API 23 restoration is not qualified.
+**Current source version:** 1.0.0.37. Android currently requires API 26; API 23 restoration is not qualified.
 
-The release build passed the full local deliverables closeout and the recorded Windows and Android playback qualifications.
+Version 1.0.0.37 updates Android provider-source matching to use verified title identity across provider metadata differences. Published downloads remain available from the GitHub release page.
 
 ### Your extensions. Your watchlist. Your screen.
 

@@ -44,8 +44,8 @@ public final class UnifiedPlaybackDiscoveryTest {
         assertEquals("local", UnifiedPlaybackDiscovery.resolveAlternative(other, "profile", target).payloadFor(other));
         assertFalse(target.matchesDetails(item("wrong", "Localized Film", "2026", MediaKind.MOVIE,
                 "tt7654321", SYNOPSIS, "wrong")));
-        assertFalse(target.matchesDetails(item("wrong", "Unverified Title", "2026", MediaKind.MOVIE,
-                "tt1234567", SYNOPSIS, "wrong")));
+        assertTrue(target.matchesDetails(item("same-id", "Unverified Title", "2018", MediaKind.MOVIE,
+                "tt1234567", "different description", "same-id-payload")));
     }
 
     @Test public void boundedPaginationCanPreserveStrongIdentityButNeverWeakIdentity() throws Exception {
@@ -142,23 +142,35 @@ public final class UnifiedPlaybackDiscoveryTest {
         }
     }
 
-    @Test public void claimsRemainUnverifiedWithoutCorroboratingIssuerRecord() {
+    @Test public void claimsRemainUnverifiedWithoutIssuerRecord() {
         PlaybackTargetIdentity target = PlaybackTargetIdentity.fromDetails("origin",
                 movie("origin-id", "tt1234567", "", "origin-secret"), null);
         assertEquals("", target.verifiedImdbId);
         assertFalse(target.matchesDetails(movie("other", "tt1234567", "", "other-payload")));
-        PlaybackTargetIdentity rejected = target.verifyRecord(new TitleCatalogRecord(42, "MOVIE",
-                "Different Film", "", "2026", "", ""));
-        assertEquals("", rejected.verifiedImdbId);
+        PlaybackTargetIdentity resolved = target.verifyRecord(new TitleCatalogRecord(42, "MOVIE",
+                "Different Film", "", "2018", "", ""));
+        assertEquals("tt1234567", resolved.verifiedImdbId);
         assertEquals("tt1234567", verifiedMovie().verifiedImdbId);
     }
-    @Test public void rejectsWrongKindYearAndConflictingId() {
+    @Test public void sameVerifiedIdOverridesTitleAndYearButNotKindOrConflictingId() {
         PlaybackTargetIdentity target = verifiedMovie();
         assertFalse(target.matchesDetails(movie("other", "tt7654321", SYNOPSIS, "other")));
-        assertFalse(target.matchesDetails(item("other", "Synthetic Film", "2001",
-                MediaKind.MOVIE, "tt1234567", SYNOPSIS, "other")));
+        assertTrue(target.matchesDetails(item("other", "Unrelated Provider Label", "2001",
+                MediaKind.MOVIE, "tt1234567", "different synopsis", "other")));
         assertFalse(target.matchesDetails(item("other", "Synthetic Film", "2026",
                 MediaKind.SERIES, "tt1234567", SYNOPSIS, "other")));
+    }
+    @Test public void alternativeSearchCanLocateSameVerifiedIdUnderDifferentTitleAndYear() throws Exception {
+        FakeProvider other = new FakeProvider("alternative");
+        other.details = item("other", "Provider Local Label", "2018", MediaKind.MOVIE,
+                "tt1234567", "different synopsis", "own-source-payload");
+
+        ResolvedProviderTarget resolved = UnifiedPlaybackDiscovery.resolveAlternative(
+                other, "profile", verifiedMovie());
+
+        assertNotNull(resolved);
+        assertEquals("own-source-payload", resolved.payloadFor(other));
+        assertEquals("details:other", other.loaded);
     }
     @Test public void titleYearWithoutIdRequiresSubstantialCorroboration() {
         PlaybackTargetIdentity target = verifiedMovie();
@@ -168,7 +180,7 @@ public final class UnifiedPlaybackDiscoveryTest {
     @Test public void rejectionLabelsExplainEvidenceWithoutChangingMatching() {
         PlaybackTargetIdentity target = verifiedMovie();
         MediaItem noYear = item("other", "Synthetic Film", "", MediaKind.MOVIE,
-                "tt1234567", SYNOPSIS, "other");
+                "", SYNOPSIS, "other");
         assertEquals("Missing release year", target.rejectionReason(Collections.singletonList(noYear)));
         assertEquals("IMDb identity mismatch", target.rejectionReason(Collections.singletonList(
                 movie("other", "tt7654321", SYNOPSIS, "other"))));

@@ -108,6 +108,7 @@ class TmdbTitleMetadataRepositoryTest {
         val cases = listOf(
             emptyList(),
             listOf(TmdbExternalIdCandidate(603, "MOVIE"),
+                TmdbExternalIdCandidate(604, "MOVIE"),
                 TmdbExternalIdCandidate(1399, "SERIES")),
             listOf(TmdbExternalIdCandidate(1399, "SERIES")),
         )
@@ -123,6 +124,25 @@ class TmdbTitleMetadataRepositoryTest {
         }
 
         assertTrue(source.requests.isEmpty())
+    }
+
+    @Test
+    fun loadsUniqueRequestedKindWhenFindAlsoReturnsAnotherKind() {
+        val source = FakeSource { _, _, _ -> success(603) }
+        val identitySource = FakeIdentitySource {
+            TmdbExternalIdResponse(200, listOf(
+                TmdbExternalIdCandidate(603, "MOVIE"),
+                TmdbExternalIdCandidate(1399, "SERIES"),
+            ))
+        }
+
+        val record = TmdbTitleMetadataRepository(
+            source, TmdbImdbIdentityResolver(identitySource),
+        ).loadFromImdbId("tt0133093", "MOVIE")
+
+        assertEquals(603, record?.catalogId)
+        assertEquals(listOf("tt0133093"), identitySource.requests)
+        assertEquals(listOf(603), source.requests.map { it.id })
     }
 
     @Test
