@@ -8,7 +8,9 @@ The source and Android release version are `1.0.0.37`; GitHub's latest published
 
 The local run passed the Windows TorrServer dependency and server Go suites, Gradle formatting, desktop and library JVM tests, desktop native tests, the desktop runtime verifier, all **517 Android unit tests**, Android release lint, APK signature and 16 KB native alignment checks, Windows distribution and installer creation, source and portable archives, and deliverable integrity checks. The focused source-matching cases cover metadata title/year differences, conflicting IDs, wrong media type, and mixed-kind TMDB `/find` responses.
 
-No interactive TV-emulator run with a real mismatched provider pair was performed for this candidate. The `.36` playback captures remain historical evidence and do not qualify the changed `.37` matching behavior. GitHub CI and release-tag validation for the pushed candidate remain pending.
+On the TV emulator, `.37` was installed and exercised with Eclipsia, EclipsiaIMDb, and StreamPlay enabled. Searching The Matrix from EclipsiaIMDb started discovery across all three providers. One observed snapshot showed 90 links: EclipsiaIMDb 10, Eclipsia 11, and StreamPlay 69; StreamPlay was still resolving when the test was stopped before playback. The displayed title/year matched across the results, so this qualifies live multi-provider discovery while the exact title/year-difference case remains covered by the automated matching tests.
+
+GitHub CI run 135 passed for the pushed `main` commit. Release Tag Validation has not run yet; pushing the release tag starts that workflow.
 
 Android signing remains local; do not commit signing properties or keystores. The Windows installer is unsigned, as accepted for this project.
 
