@@ -1,10 +1,10 @@
 # Release publishing guide
 
-This runbook publishes the locally qualified Windows and Android deliverables after the source reaches `main` and both GitHub workflows pass.
+This runbook publishes the locally qualified Windows and Android deliverables after the source reaches `main` and both pre-publish gates pass: `CI` and `Release Tag Validation`. The separate local publisher runs after those two workflows.
 
 ## Release qualification and publication — status snapshot, 2026-12-29
 
-`v1.0.0.37` is published as the latest stable GitHub release. Its annotated tag points to source commit `247436618d4d0b79ab63f937c98f2d4911bb44c8`. GitHub Actions CI run 136 and Release Tag Validation run 42 passed for that commit. Local publisher run 8 passed on the self-hosted Windows runner; GitHub reports all seven release assets with the expected names, sizes, and SHA-256 digests.
+`v1.0.0.37` is published as the latest stable GitHub release. Its annotated tag points to source commit `247436618d4d0b79ab63f937c98f2d4911bb44c8`. GitHub Actions CI run 136 and Release Tag Validation run 42 passed for that commit. Local publisher run 8 passed on the self-hosted Windows runner; GitHub reports all seven release assets with the expected names, sizes, and SHA-256 digests. The published release description was checked against the release notes and contains the identity-matching change and qualification summary without private test or workstation details.
 
 The release adds Android provider-source matching by verified IMDb identity after TMDB confirms the typed IMDb-to-TMDB mapping. It accepts title and year differences when provider details carry the same verified IMDb ID, while keeping media type and conflicting-ID checks in place.
 
@@ -31,7 +31,7 @@ The verified release bundle folder is `build/release-bundle-20261229`.
 
 The APK signing certificate SHA-256 is `92647a8d29d7eeca8d51ba91344fe1eb46ac46bccb46d2a88be3998a9b39b344`. The portable embeds desktop JAR SHA-256 `1552960948BF48F32936D1E1760D89D1E1DDF955324FADCBE884D9BF4DF69F5F`.
 
-The adjacent `SHA256SUMS.txt` is authoritative for the uploaded deliverables and includes the source ZIP digest. The source ZIP contains this guide. The manifest does not list its own digest.
+The adjacent `SHA256SUMS.txt` is authoritative for the uploaded deliverables and includes the source ZIP digest. The source ZIP contains the runbook from the release-tag snapshot; it predates this post-publication documentation follow-up. The current runbook is on `main`, and the already published source archive remains unchanged. The manifest does not list its own digest.
 
 ## Publish sequence
 
