@@ -121,18 +121,10 @@ foreach ($name in $assetNames) {
 }
 
 $releaseEndpoint = "repos/$env:GITHUB_REPOSITORY/releases/tags/$Tag"
-$existingReleasesJson = Invoke-Gh -Arguments @('api', "repos/$env:GITHUB_REPOSITORY/releases?per_page=100")
-$existingReleases = @($existingReleasesJson | ConvertFrom-Json)
-$matchingRelease = @($existingReleases | Where-Object { $_.tag_name -ceq $Tag } | Select-Object -First 1)
-if ($matchingRelease.Count -gt 0) {
-    $release = $matchingRelease[0]
-    if ($release.tag_name -cne $Tag) {
-        throw "GitHub returned a release for an unexpected tag: $($release.tag_name)"
-    }
-    if (-not $release.draft) {
-        throw "Release '$Tag' is already public; refusing to modify published assets."
-    }
-} else {
+$releaseListEndpoint = "repos/$env:GITHUB_REPOSITORY/releases?per_page=100"
+$releaseListFilter = '.[] | select(.tag_name == "' + $Tag + '")'
+$releaseJson = Invoke-Gh -Arguments @('api', $releaseListEndpoint, '--jq', $releaseListFilter)
+if (-not $releaseJson) {
     $notes = @'
 ## What's changed
 
@@ -151,13 +143,17 @@ See `SHA256SUMS.txt` for checksums of the downloadable bundle files.
 '@
     $title = "Auras Orbit $version"
     Invoke-Gh -Arguments @('release', 'create', $Tag, '--draft', '--verify-tag', '--title', $title, '--notes', $notes) | Write-Host
-    $createdReleasesJson = Invoke-Gh -Arguments @('api', "repos/$env:GITHUB_REPOSITORY/releases?per_page=100")
-    $createdReleases = @($createdReleasesJson | ConvertFrom-Json)
-    $createdRelease = @($createdReleases | Where-Object { $_.tag_name -ceq $Tag } | Select-Object -First 1)
-    if ($createdRelease.Count -eq 0) {
+    $releaseJson = Invoke-Gh -Arguments @('api', $releaseListEndpoint, '--jq', $releaseListFilter)
+    if (-not $releaseJson) {
         throw "GitHub did not return the new draft release for '$Tag'."
     }
-    $release = $createdRelease[0]
+}
+$release = $releaseJson | ConvertFrom-Json
+if ($release.tag_name -cne $Tag) {
+    throw "GitHub returned a release for an unexpected tag: $($release.tag_name)"
+}
+if (-not $release.draft) {
+    throw "Release '$Tag' is already public; refusing to modify published assets."
 }
 $releaseByIdEndpoint = "repos/$env:GITHUB_REPOSITORY/releases/$($release.id)"
 
