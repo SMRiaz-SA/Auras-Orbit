@@ -121,17 +121,18 @@ foreach ($name in $assetNames) {
 }
 
 $releaseEndpoint = "repos/$env:GITHUB_REPOSITORY/releases/tags/$Tag"
-$releaseJson = & $gh api $releaseEndpoint 2>&1
-$releaseLookupExit = $LASTEXITCODE
-if ($releaseLookupExit -eq 0) {
-    $release = ($releaseJson -join [Environment]::NewLine) | ConvertFrom-Json
+$existingReleasesJson = Invoke-Gh -Arguments @('api', "repos/$env:GITHUB_REPOSITORY/releases?per_page=100")
+$existingReleases = @($existingReleasesJson | ConvertFrom-Json)
+$matchingRelease = @($existingReleases | Where-Object { $_.tag_name -ceq $Tag } | Select-Object -First 1)
+if ($matchingRelease.Count -gt 0) {
+    $release = $matchingRelease[0]
     if ($release.tag_name -cne $Tag) {
         throw "GitHub returned a release for an unexpected tag: $($release.tag_name)"
     }
     if (-not $release.draft) {
         throw "Release '$Tag' is already public; refusing to modify published assets."
     }
-} elseif (($releaseJson -join ' ') -match '(?i)404|not found') {
+} else {
     $notes = @'
 ## What's changed
 
@@ -152,8 +153,6 @@ See `SHA256SUMS.txt` for checksums of the downloadable bundle files.
     Invoke-Gh -Arguments @('release', 'create', $Tag, '--draft', '--verify-tag', '--title', $title, '--notes', $notes) | Write-Host
     $releaseJson = Invoke-Gh -Arguments @('api', $releaseEndpoint)
     $release = $releaseJson | ConvertFrom-Json
-} else {
-    throw "Could not inspect the GitHub release: $($releaseJson -join [Environment]::NewLine)"
 }
 
 $assetsByName = @{}
