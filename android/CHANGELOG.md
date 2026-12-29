@@ -4,7 +4,9 @@ The **Unreleased** section records Android changes being prepared for the next r
 
 ## [Unreleased]
 
-- Android: match provider playback sources by verified title identity when providers use different title or year metadata, while keeping conflicting IDs and media types separate.
+## [1.0.0.37](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.37) — 2026-12-29
+
+- Android: match provider playback sources through verified IMDb identity when title, year, or overview metadata differs, while keeping conflicting IMDb IDs and media types separate.
 
 ## [1.0.0.36](https://github.com/SMRiaz-SA/Auras-Orbit/releases/tag/v1.0.0.36) — 2026-12-28
 
