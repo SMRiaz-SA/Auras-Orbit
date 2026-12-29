@@ -122,7 +122,7 @@ foreach ($name in $assetNames) {
 
 $releaseEndpoint = "repos/$env:GITHUB_REPOSITORY/releases/tags/$Tag"
 $releaseListEndpoint = "repos/$env:GITHUB_REPOSITORY/releases?per_page=100"
-$releaseListFilter = '.[] | select(.tag_name == "' + $Tag + '")'
+$releaseListFilter = '.[] | select(.tag_name == env.RELEASE_TAG)'
 $releaseJson = Invoke-Gh -Arguments @('api', $releaseListEndpoint, '--jq', $releaseListFilter)
 if (-not $releaseJson) {
     $notes = @'
