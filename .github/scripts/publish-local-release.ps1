@@ -151,9 +151,15 @@ See `SHA256SUMS.txt` for checksums of the downloadable bundle files.
 '@
     $title = "Auras Orbit $version"
     Invoke-Gh -Arguments @('release', 'create', $Tag, '--draft', '--verify-tag', '--title', $title, '--notes', $notes) | Write-Host
-    $releaseJson = Invoke-Gh -Arguments @('api', $releaseEndpoint)
-    $release = $releaseJson | ConvertFrom-Json
+    $createdReleasesJson = Invoke-Gh -Arguments @('api', "repos/$env:GITHUB_REPOSITORY/releases?per_page=100")
+    $createdReleases = @($createdReleasesJson | ConvertFrom-Json)
+    $createdRelease = @($createdReleases | Where-Object { $_.tag_name -ceq $Tag } | Select-Object -First 1)
+    if ($createdRelease.Count -eq 0) {
+        throw "GitHub did not return the new draft release for '$Tag'."
+    }
+    $release = $createdRelease[0]
 }
+$releaseByIdEndpoint = "repos/$env:GITHUB_REPOSITORY/releases/$($release.id)"
 
 $assetsByName = @{}
 foreach ($asset in $release.assets) {
@@ -176,11 +182,19 @@ foreach ($name in $assetNames) {
 }
 
 if ($toUpload.Count -gt 0) {
-    $uploadArgs = @('release', 'upload', $Tag) + $toUpload
-    Invoke-Gh -Arguments $uploadArgs | Write-Host
+    $uploadBase = $release.upload_url -replace '\{\?name,label\}$', ''
+    if (-not $uploadBase) {
+        throw "The draft release for '$Tag' has no asset upload URL."
+    }
+    foreach ($path in $toUpload) {
+        $assetName = [IO.Path]::GetFileName($path)
+        $uploadUrl = "${uploadBase}?name=$([uri]::EscapeDataString($assetName))"
+        Invoke-Gh -Arguments @('api', $uploadUrl, '--method', 'POST', '--header', 'Content-Type: application/octet-stream', '--input', $path) | Out-Null
+        Write-Host "Uploaded GitHub asset: $assetName"
+    }
 }
 
-$releaseJson = Invoke-Gh -Arguments @('api', $releaseEndpoint)
+$releaseJson = Invoke-Gh -Arguments @('api', $releaseByIdEndpoint)
 $release = $releaseJson | ConvertFrom-Json
 $remoteAssets = @($release.assets)
 if ($remoteAssets.Count -ne $assetNames.Count) {
@@ -203,7 +217,7 @@ foreach ($name in $assetNames) {
 }
 
 if ($release.draft) {
-    Invoke-Gh -Arguments @('api', "repos/$env:GITHUB_REPOSITORY/releases/$($release.id)", '--method', 'PATCH', '--field', 'draft=false', '--field', 'prerelease=false', '--field', 'make_latest=true') | Out-Null
+    Invoke-Gh -Arguments @('api', $releaseByIdEndpoint, '--method', 'PATCH', '--field', 'draft=false', '--field', 'prerelease=false', '--field', 'make_latest=true') | Out-Null
 }
 $publishedJson = Invoke-Gh -Arguments @('api', $releaseEndpoint)
 $published = $publishedJson | ConvertFrom-Json
