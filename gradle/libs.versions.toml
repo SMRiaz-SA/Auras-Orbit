@@ -7,7 +7,7 @@ animeDb = "1.0.2"
 annotation = "1.11.0"
 appcompat = "1.8.0"
 biometric = "1.4.0"
-buildkonfigGradlePlugin = "0.18.0"
+buildkonfigGradlePlugin = "0.25.0"
 coil = { strictly = "3.7.0" } # Desktop targets JVM 21
 asm = "9.11.1"
 fastutil = "8.5.19"
